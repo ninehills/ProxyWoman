@@ -150,10 +150,12 @@ if [[ "$config" == release ]]; then
   trap 'rm -rf "$stage_dir"' EXIT
   executable="$stage_dir/$name"
   lipo -create "${bin_dirs[0]}/$name" "${bin_dirs[1]}/$name" -output "$executable"
-  lipo "$executable" -verify_arch arm64 x86_64
+  lipo "$executable" -verify_arch arm64
+  lipo "$executable" -verify_arch x86_64
   helper_executable="$stage_dir/$helper"
   lipo -create "${bin_dirs[0]}/$helper" "${bin_dirs[1]}/$helper" -output "$helper_executable"
-  lipo "$helper_executable" -verify_arch arm64 x86_64
+  lipo "$helper_executable" -verify_arch arm64
+  lipo "$helper_executable" -verify_arch x86_64
 fi
 
 app="build/$name.app"
@@ -189,9 +191,9 @@ $localizations    </array>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.3</string>
+    <string>0.1.4</string>
     <key>CFBundleVersion</key>
-    <string>4</string>
+    <string>5</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

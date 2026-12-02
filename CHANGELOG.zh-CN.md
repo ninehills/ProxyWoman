@@ -1,7 +1,12 @@
 # 更新日志
 
 ProxyWoman 是免费开源的 macOS 原生 HTTP/HTTPS 抓包调试工具（Charles / Proxyman / Fiddler 替代品）。
-下载：[GitHub Releases](https://github.com/gzldc/ProxyWoman/releases)。English: [CHANGELOG.md](CHANGELOG.md).
+下载：[GitHub Releases](https://github.com/ninehills/ProxyWoman/releases)。English: [CHANGELOG.md](CHANGELOG.md).
+
+## [0.1.4] - 2026-12-02
+
+### 新增
+- **Stream 替换（按 JSON 字段重组）**：在「编辑响应正文 ▸ Stream 替换」中，支持阻塞等待 SSE / NDJSON 等流式响应完成后，按 JSON 字段路径（支持点号分隔键名、`[]` / `[*]` 数组通配和 `[0]` 下标，如 `response.candidates[].content.parts[].text`）提取并拼接跨帧文本，执行正则替换后再按原字节区间局部写回对应帧，其余字段与非目标帧保持原字节不变。
 
 ## [0.1.3] - 2026-10-29
 
@@ -46,6 +51,7 @@ ProxyWoman 是免费开源的 macOS 原生 HTTP/HTTPS 抓包调试工具（Charl
 - 内置 MCP 服务，供 AI 助手调用。
 - 中英文界面。
 
+[0.1.4]: https://github.com/ninehills/ProxyWoman/releases/tag/v0.1.4
 [0.1.3]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.3
 [0.1.2]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.2
 [0.1.1]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.1

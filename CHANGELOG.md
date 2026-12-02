@@ -1,7 +1,12 @@
 # Changelog
 
 All notable changes to ProxyWoman, a free, open-source native macOS HTTP/HTTPS debugging proxy (Charles / Proxyman / Fiddler alternative).
-Downloads: [GitHub Releases](https://github.com/gzldc/ProxyWoman/releases). 中文版：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
+Downloads: [GitHub Releases](https://github.com/ninehills/ProxyWoman/releases). 中文版：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
+
+## [0.1.4] - 2026-12-02
+
+### Added
+- **Stream Replace (JSON-field reassembly)**: under Edit Response Body ▸ Stream Replace, buffers streaming responses (such as SSE and NDJSON) until completion, extracts and concatenates string values across frames along a JSON field path (supporting dot keys, `[]` / `[*]` array wildcards, and `[0]` indices such as `response.candidates[].content.parts[].text`), applies ICU regex replacement across frame boundaries, and splices only the changed JSON string literals back into their original frames while leaving other fields and control frames untouched.
 
 ## [0.1.3] - 2026-10-29
 
@@ -46,6 +51,7 @@ First public release.
 - Built-in MCP server for AI assistants.
 - English and Simplified Chinese UI.
 
+[0.1.4]: https://github.com/ninehills/ProxyWoman/releases/tag/v0.1.4
 [0.1.3]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.3
 [0.1.2]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.2
 [0.1.1]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.1
