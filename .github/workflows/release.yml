@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (defaults to v<CFBundleShortVersionString>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Matches ci.yml: Package.resolved pins dependencies that require swift-tools 6.2 (Xcode 26).
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: |
+          swift --version
+          xcodebuild -version || true
+
+      - name: Resolve and validate version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          version="$(awk '/<key>CFBundleShortVersionString<\/key>/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' scripts/build-app.sh)"
+          if [[ -z "$version" ]]; then
+            echo "error: failed to read CFBundleShortVersionString from scripts/build-app.sh" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+            if [[ "$tag" != "v${version}" ]]; then
+              echo "error: git tag '$tag' does not match CFBundleShortVersionString '$version' in scripts/build-app.sh" >&2
+              exit 1
+            fi
+          else
+            tag="${INPUT_TAG:-v${version}}"
+          fi
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${is_prerelease}" >> "$GITHUB_OUTPUT"
+
+      - name: Build universal release app and DMGs
+        run: |
+          bash scripts/make-dmg.sh || {
+            echo "make-dmg.sh failed (retrying once in case hdiutil hit a transient busy error)..."
+            sleep 5
+            bash scripts/make-dmg.sh
+          }
+
+      - name: Generate release notes
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          arm_dmg="ProxyWoman-${VERSION}-arm.dmg"
+          intel_dmg="ProxyWoman-${VERSION}-intel.dmg"
+          arm_sha="$(cut -d' ' -f1 "dist/${arm_dmg}.sha256")"
+          intel_sha="$(cut -d' ' -f1 "dist/${intel_dmg}.sha256")"
+
+          extract_notes() {
+            local file="$1"
+            awk -v prefix="## [${VERSION}]" '
+              index($0, prefix) == 1 { found=1; next }
+              found && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+              found { print }
+            ' "$file" | sed -e '1{/^$/d;}'
+          }
+
+          zh_notes="$(extract_notes CHANGELOG.zh-CN.md || true)"
+          en_notes="$(extract_notes CHANGELOG.md || true)"
+
+          {
+            echo "## 下载 / Download"
+            echo ""
+            echo "- Apple 芯片（M1/M2/M3/M4）/ Apple silicon: \`${arm_dmg}\`"
+            echo "- Intel 芯片 / Intel: \`${intel_dmg}\`"
+            echo ""
+            echo "未经 Apple 公证：首次打开请在 Finder 里右键 → 打开。"
+            echo "Not notarized: on first launch, right-click the app in Finder → Open."
+            if [[ -n "$zh_notes" ]]; then
+              echo ""
+              echo "## 更新说明"
+              echo ""
+              printf '%s\n' "$zh_notes"
+            fi
+            if [[ -n "$en_notes" ]]; then
+              echo ""
+              echo "## Changelog"
+              echo ""
+              printf '%s\n' "$en_notes"
+            fi
+            echo ""
+            echo "## SHA-256"
+            echo ""
+            echo "- arm: \`${arm_sha}\`"
+            echo "- intel: \`${intel_sha}\`"
+          } > dist/release-notes.md
+          cat dist/release-notes.md
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProxyWoman-${{ steps.meta.outputs.version }}-dmg
+          path: |
+            dist/ProxyWoman-${{ steps.meta.outputs.version }}-arm.dmg
+            dist/ProxyWoman-${{ steps.meta.outputs.version }}-arm.dmg.sha256
+            dist/ProxyWoman-${{ steps.meta.outputs.version }}-intel.dmg
+            dist/ProxyWoman-${{ steps.meta.outputs.version }}-intel.dmg.sha256
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          assets=(
+            "dist/ProxyWoman-${VERSION}-arm.dmg"
+            "dist/ProxyWoman-${VERSION}-arm.dmg.sha256"
+            "dist/ProxyWoman-${VERSION}-intel.dmg"
+            "dist/ProxyWoman-${VERSION}-intel.dmg.sha256"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --title "ProxyWoman ${VERSION}" --notes-file dist/release-notes.md
+          else
+            flags=(--title "ProxyWoman ${VERSION}" --notes-file dist/release-notes.md)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              flags+=(--prerelease)
+            fi
+            if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+              flags+=(--verify-tag)
+            fi
+            gh release create "$TAG" "${assets[@]}" "${flags[@]}"
+          fi
