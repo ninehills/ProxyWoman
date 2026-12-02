@@ -183,6 +183,12 @@ public enum RulePresentation {
             case .setValue:
                 return localizer.format("rules.actionSummary.rewriteBody.setValue", arguments: [shortened(rewrite.replacement)])
             case .clear: return localizer.string("rules.actionSummary.rewriteBody.clear")
+            case .streamReplace:
+                return localizer.format(
+                    "rules.actionSummary.rewriteBody.streamReplace",
+                    arguments: [
+                        shortened(rewrite.streamJSONPath ?? ""), shortened(rewrite.find), shortened(rewrite.replacement),
+                    ])
             }
         case .returnFile, .returnDirectory, .mapRemote, .breakpoint, .rewriteStatus, .mark, .comment, .hide:
             return nil

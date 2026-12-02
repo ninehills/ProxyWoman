@@ -1608,3 +1608,11 @@
 /* L1-F3 */
 "appModel.restartFailed.notBundle" = "l’app ne s’exécute pas depuis un paquet d’application (emplacement : %1$@)";
 "appModel.restartFailed.helper" = "impossible de lancer l’assistant de redémarrage (%1$@)";
+
+/* Stream body replacement (SSE / JSON field reassembly) */
+"rules.bodyOperation.streamReplace" = "Remplacement de flux";
+"rules.bodyOperation.streamReplace.jsonPath" = "Chemin du champ JSON";
+"rules.bodyOperation.streamReplace.jsonPathPlaceholder" = "Chemin JSON, ex. response.candidates[].content.parts[].text";
+"rules.bodyOperation.streamReplace.help" = "Bloque jusqu’à la fin du flux (SSE, NDJSON), rassemble le texte du champ JSON entre les trames, remplace par expression régulière puis réécrit les trames JSON.";
+"rules.actionSummary.rewriteBody.streamReplace" = "Remplacer « %2$@ » par « %3$@ » dans le flux (%1$@)";
+"rules.issue.invalidStreamJSONPath" = "Le chemin du champ JSON est invalide. Utilisez des clés séparées par des points et des crochets, par exemple response.candidates[].content.parts[].text.";

@@ -75,22 +75,38 @@ private let sixModes = ["设置值", "查找并替换", "正则表达式", "若�
         #expect(descriptor(.editRequestHeaders).modes.count == 6)
     }
 
-    @Test func bodyHasFourModesAndTheBigEditorForSetAndReplace() {
+    @Test func bodyHasFourModesForRequestAndStreamReplaceForResponse() {
+        #expect(titles(descriptor(.rewriteRequestBody).modes) == ["设置值", "查找并替换", "正则表达式", "移除"])
+        #expect(titles(descriptor(.rewriteResponseBody).modes) == ["设置值", "查找并替换", "正则表达式", "Stream 替换", "移除"])
         for type in [ActionType.rewriteRequestBody, .rewriteResponseBody] {
-            #expect(titles(descriptor(type).modes) == ["设置值", "查找并替换", "正则表达式", "移除"])
             #expect(descriptor(type).keyControl == .none)
             let set = descriptor(type) { $0.body.mode = .setValue }
-            #expect(set.value == .bigEditor && set.find == .none && !set.showsValueCase)
+            #expect(set.value == .bigEditor && set.find == .none && !set.showsValueCase && !set.showsStreamJSONPath)
             #expect(set.languages.map(\.title) == ["纯文本", "JSON", "CSS", "XML", "HTML", "JavaScript/TypeScript"])
             #expect(set.selectedLanguage == "plaintext")
             let replace = descriptor(type) { $0.body.mode = .findReplace }
-            #expect(replace.value == .bigEditor && replace.find == .multiLine && replace.showsValueCase)
+            #expect(replace.value == .bigEditor && replace.find == .multiLine && replace.showsValueCase && !replace.showsStreamJSONPath)
             let regex = descriptor(type) { $0.body.mode = .regex }
-            #expect(regex.value == .line(placeholder: "替换为") && regex.find == .multiLine)
+            #expect(regex.value == .line(placeholder: "替换为") && regex.find == .multiLine && !regex.showsStreamJSONPath)
             #expect(regex.languages.isEmpty)
             let remove = descriptor(type) { $0.body.mode = .remove }
-            #expect(remove.value == .none && remove.find == .none)
+            #expect(remove.value == .none && remove.find == .none && !remove.showsStreamJSONPath)
         }
+        let stream = descriptor(.rewriteResponseBody) { $0.body.mode = .streamReplace }
+        #expect(stream.selectedMode == "streamReplace")
+        #expect(stream.showsStreamJSONPath)
+        #expect(stream.find == .multiLine && stream.showsValueCase)
+        #expect(stream.value == .multiLineReplace(placeholder: "替换为"))
+        #expect(stream.languages.isEmpty)
+        // Switching a response streamReplace card to request body falls back to regex.
+        var switched = ActionDraft(type: .rewriteResponseBody)
+        switched.body.mode = .streamReplace
+        switched.body.find = "data: (.+)"
+        switched.body.replacement = "data: [$1]"
+        switched.setType(.rewriteRequestBody)
+        #expect(switched.body.mode == .regex && switched.body.find == "data: (.+)" && switched.body.replacement == "data: [$1]")
+        switched.setMode("streamReplace")
+        #expect(switched.body.mode == .regex)
     }
 
     @Test func theLanguageIsStoredInTheActionAndNothingElseChanges() {
@@ -425,6 +441,12 @@ private let sixModes = ["设置值", "查找并替换", "正则表达式", "若�
                 .rewriteBody(direction: direction, BodyRewriteAction(find: "", replacement: "", operation: .clear)),
             ]
         }
+        result.append(
+            .rewriteBody(
+                direction: .response,
+                BodyRewriteAction(
+                    find: #""severity":\s*\d+"#, replacement: #""severity": 0"#, syntax: .regex, caseSensitive: false,
+                    scope: .all, operation: .streamReplace, streamJSONPath: "response.candidates[].content.parts[].text")))
         // URL.
         for mode in URLEditAction.Mode.allCases {
             let find = mode == .findReplace || mode == .regex ? "a" : ""

@@ -521,7 +521,9 @@ public enum RuleEvaluator {
         /// was, but rules in this run already read it rewritten (spec 5.5.5).
         mutating func settledPeek(limits: RulesLimits, cache: PatternCache) -> BodyPeek {
             if peekRewrites < bodyCandidates.count {
-                peek = peek.applying(bodyCandidates[peekRewrites...].map(\.step), limits: limits, cache: cache)
+                peek = peek.applying(
+                    bodyCandidates[peekRewrites...].map(\.step),
+                    contentType: headers.values(for: "content-type").first, limits: limits, cache: cache)
                 peekRewrites = bodyCandidates.count
             }
             return peek
@@ -661,13 +663,13 @@ public enum RuleEvaluator {
         mutating func settle(response: ResponseFacts?, localRoute: Bool, limits: RulesLimits) throws
             -> [BodyRewriteStep]
         {
-            let skip =
+            let steps =
                 bodyCandidates.isEmpty
-                ? nil
-                : bodySkip(
-                    headers: headers, response: response, upgrade: upgrade, breakpoint: breakpoint != nil,
-                    localRoute: localRoute, limits: limits)
-            let steps = resolve(bodyCandidates, skip: skip, outcomes: &log.outcomes)
+                ? []
+                : resolve(
+                    bodyCandidates, headers: headers, response: response, upgrade: upgrade,
+                    breakpoint: breakpoint != nil, localRoute: localRoute, limits: limits,
+                    outcomes: &log.outcomes)
             if headers != originalHeaders {
                 try HTTPMutationValidator.validateBlock(headers, trailers: false, limits: limits)
             }
@@ -761,18 +763,16 @@ public enum RuleEvaluator {
         return DirectorySubpath.resolve(pathAndQuery: pathAndQuery, prefix: prefix)
     }
 
-    /// Why no body rule of this message can run, from the message alone (the effective headers,
-    /// status and route). Nil: the executor collects the body. The checks are ordered so the most
-    /// specific reason wins; an unknown length is never a reason (the collector enforces the cap).
-    private static func bodySkip(
-        headers: [HeaderField], response: ResponseFacts?, upgrade: Bool, breakpoint: Bool, localRoute: Bool,
-        limits: RulesLimits
+    /// Why no body rule of this message can run regardless of content type (upgrade, breakpoint,
+    /// local route, or a response without a body). Nil: each candidate is checked against
+    /// `Content-Type` (ordinary rewrites skip streams; `streamReplace` allows text streams) and
+    /// declared `Content-Length`.
+    private static func bodyMessageSkip(
+        response: ResponseFacts?, upgrade: Bool, breakpoint: Bool, localRoute: Bool, lengths: [String]
     ) -> RuleOutcomeCode? {
         if upgrade { return .unsupportedUpgradeAction }
         if breakpoint { return .bodySkippedBreakpoint }
         if localRoute { return .bodySkippedLocalRoute }
-        let lengths = headers.values(for: "content-length").map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
         if let response {
             let noStatusBody = (100...199).contains(response.status) || response.status == 204 || response.status == 304
             if response.requestMethod.uppercased() == "HEAD" || noStatusBody
@@ -781,27 +781,45 @@ public enum RuleEvaluator {
                 return .bodySkippedNoBody
             }
         }
-        guard BodyTextCodec.isTextLike(contentType: headers.values(for: "content-type").first) else {
-            return .bodySkippedNotText
-        }
-        // Digits that do not fit an Int are larger than any cap.
-        if lengths.contains(where: { Int($0).map { $0 > limits.rewriteBodyBytes } ?? true }) {
-            return .bodySkippedTooLarge
-        }
         return nil
     }
 
-    /// Applies the message-level verdict to every body candidate: the steps to run, or each action's
-    /// provisional outcome replaced by the skip code.
+    /// Applies the message-level checks to each body candidate: the steps to run, or each skipped
+    /// action's provisional outcome replaced by its skip code.
     private static func resolve(
-        _ candidates: [BodyCandidate], skip: RuleOutcomeCode?, outcomes: inout [RuleOutcome]
+        _ candidates: [BodyCandidate], headers: [HeaderField], response: ResponseFacts?, upgrade: Bool,
+        breakpoint: Bool, localRoute: Bool, limits: RulesLimits, outcomes: inout [RuleOutcome]
     ) -> [BodyRewriteStep] {
-        guard let skip else { return candidates.map(\.step) }
+        let lengths = headers.values(for: "content-length").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }
+        let messageSkip = bodyMessageSkip(
+            response: response, upgrade: upgrade, breakpoint: breakpoint, localRoute: localRoute, lengths: lengths)
+        let contentType = headers.values(for: "content-type").first
+        // Digits that do not fit an Int are larger than any cap.
+        let tooLarge = lengths.contains(where: { Int($0).map { $0 > limits.rewriteBodyBytes } ?? true })
+        var steps: [BodyRewriteStep] = []
+        steps.reserveCapacity(candidates.count)
         for candidate in candidates {
-            outcomes[candidate.outcomeIndex] = RuleOutcome(
-                ruleID: candidate.step.ruleID, code: skip, actionIndex: candidate.step.actionIndex)
+            let skip: RuleOutcomeCode?
+            if let messageSkip {
+                skip = messageSkip
+            } else if !BodyTextCodec.isTextLike(
+                contentType: contentType, allowStreaming: candidate.step.action.allowsStreaming)
+            {
+                skip = .bodySkippedNotText
+            } else if tooLarge {
+                skip = .bodySkippedTooLarge
+            } else {
+                skip = nil
+            }
+            if let skip {
+                outcomes[candidate.outcomeIndex] = RuleOutcome(
+                    ruleID: candidate.step.ruleID, code: skip, actionIndex: candidate.step.actionIndex)
+            } else {
+                steps.append(candidate.step)
+            }
         }
-        return []
+        return steps
     }
 
     /// A failed evaluation never reports an edit as applied: the action whose own edit failed is

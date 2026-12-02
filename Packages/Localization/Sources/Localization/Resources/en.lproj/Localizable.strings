@@ -1391,7 +1391,7 @@
 "rules.actionType.editResponseCookies" = "Edit Response Cookies";
 "rules.actionType.editResponseCookies.hint" = "Edit the Set-Cookie headers in the response. Leave the key empty to match all cookies; you can set a value, find and replace, replace with regex, add if missing, append to the value, or remove.";
 "rules.actionType.rewriteResponseBody" = "Edit Response Body";
-"rules.actionType.rewriteResponseBody.hint" = "Edit the response body returned by the server: set new content, find and replace, replace with regex, or remove.";
+"rules.actionType.rewriteResponseBody.hint" = "Edit the response body returned by the server: set new content, find and replace, replace with regex, stream replace, or remove.";
 "rules.actionType.responseBreakpoint" = "Set Response Breakpoint";
 "rules.actionType.responseBreakpoint.hint" = "Pause before the response is returned to the client so you can inspect and modify it before continuing.";
 "rules.actionType.returnFile" = "Return File";
@@ -2154,3 +2154,11 @@
 "simulator.installed" = "Root certificate installed on: %1$@. Simulators use this Mac’s system proxy, so their HTTPS traffic is captured now.";
 "simulator.installedTurnOnProxy" = "Root certificate installed on: %1$@. Turn on the system proxy to capture the simulator’s HTTPS traffic.";
 "simulator.failed" = "Couldn’t install on the iOS Simulator: %1$@";
+
+/* Stream body replacement (SSE / JSON field reassembly) */
+"rules.bodyOperation.streamReplace" = "Stream Replace";
+"rules.bodyOperation.streamReplace.jsonPath" = "JSON Field Path";
+"rules.bodyOperation.streamReplace.jsonPathPlaceholder" = "JSON field path, e.g. response.candidates[].content.parts[].text";
+"rules.bodyOperation.streamReplace.help" = "Blocks until a streaming response (such as SSE or NDJSON) completes, reassembles text across frames along the JSON field path, replaces regex matches, and writes changes back into the JSON frames. Supports [] / [*] array wildcards and [0] indices.";
+"rules.actionSummary.rewriteBody.streamReplace" = "Stream replace “%2$@” with “%3$@” in %1$@";
+"rules.issue.invalidStreamJSONPath" = "The JSON field path isn’t valid. Use dot-separated keys and brackets such as response.candidates[].content.parts[].text.";

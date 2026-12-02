@@ -275,6 +275,11 @@ private let r5Arguments: [String: [String]] = [
             ])
             // 0.1.3: the warning on an enabled row inside a turned-off group (no arguments).
             .union(["rules.outline.groupOffWarning"])
+            // Stream body replacement (SSE / JSON field reassembly).
+            .union([
+                "rules.bodyOperation.streamReplace", "rules.bodyOperation.streamReplace.jsonPath",
+                "rules.bodyOperation.streamReplace.jsonPathPlaceholder", "rules.bodyOperation.streamReplace.help",
+            ])
         let loose = production.keys.filter { key in families.contains { key.hasPrefix($0) } && !audited.contains(key) }
         #expect(loose.sorted() == [])
     }

@@ -508,11 +508,12 @@ public final class PatternCache: Sendable {
     /// replacement and scope are passed to `replace`). Throws `PatternError` for an empty, too
     /// long, invalid or too complex find text.
     public func bodyPattern(_ action: BodyRewriteAction) throws -> BodySearchPattern {
-        let key = BodyKey(find: action.find, syntax: action.syntax, caseSensitive: action.caseSensitive)
+        let syntax = action.effectiveSyntax
+        let key = BodyKey(find: action.find, syntax: syntax, caseSensitive: action.caseSensitive)
         if let hit = state.withLock({ $0.bodies.lookup(key) }) { return hit }
         let breaker = bodyBreaker(for: key)
         let compiled = try BodySearchPattern(
-            find: action.find, syntax: action.syntax, caseSensitive: action.caseSensitive,
+            find: action.find, syntax: syntax, caseSensitive: action.caseSensitive,
             budget: bodyBudget, breaker: breaker)
         return state.withLock { $0.bodies.insert(compiled, for: key, capacity: capacity) }
     }
@@ -532,13 +533,13 @@ public final class PatternCache: Sendable {
     /// a rule calls this).
     public func prepareBodyPattern(_ action: BodyRewriteAction) throws {
         _ = try bodyPattern(action)
-        let key = BodyKey(find: action.find, syntax: action.syntax, caseSensitive: action.caseSensitive)
+        let key = BodyKey(find: action.find, syntax: action.effectiveSyntax, caseSensitive: action.caseSensitive)
         state.withLock { $0.bodyBreakers.peek(key) }?.reset()
     }
 
     /// True while the body search is switched off by its circuit breaker.
     public func isBodyPatternDisabled(_ action: BodyRewriteAction) -> Bool {
-        let key = BodyKey(find: action.find, syntax: action.syntax, caseSensitive: action.caseSensitive)
+        let key = BodyKey(find: action.find, syntax: action.effectiveSyntax, caseSensitive: action.caseSensitive)
         return state.withLock { $0.bodyBreakers.peek(key) }?.isOpen(limit: bodyBudget.maxStrikes) ?? false
     }
 

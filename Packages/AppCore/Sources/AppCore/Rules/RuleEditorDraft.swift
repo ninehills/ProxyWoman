@@ -293,7 +293,7 @@ public enum RuleDraftField: Hashable, Sendable {
     case directory
     case targetScheme, targetHost, targetPort, targetPath
     case headerOperation(UUID)
-    case bodyFind, bodyReplacement, rewriteStatus
+    case bodyFind, bodyReplacement, streamJSONPath, rewriteStatus
     case markColor, markForeground, markText, commentText, commentFind, commentReplacement
 }
 
@@ -324,6 +324,8 @@ public enum RuleDraftIssue: String, CaseIterable, Equatable, Sendable {
     case invalidMagicString
     /// Rules 2.0 R8F2 T8: the magic string is the path of a local file; a rule holds managed copies, so the card offers Return File.
     case magicStringLocalFile
+    /// Stream body replacement: missing or invalid JSON field path.
+    case invalidStreamJSONPath
 
     public var localizationKey: String {
         switch self {
@@ -372,6 +374,7 @@ public enum RuleDraftIssue: String, CaseIterable, Equatable, Sendable {
         case .invalidPresetField: "rules.issue.invalidPresetField"
         case .invalidMagicString: "rules.issue.invalidMagicString"
         case .magicStringLocalFile: "rules.issue.magicStringLocalFile"
+        case .invalidStreamJSONPath: "rules.issue.invalidStreamJSONPath"
         case .connectActionCondition: "rules.issue.connectActionCondition"
         case .connectActionMixed: "rules.issue.connectActionMixed"
         case .unsupportedStructure: "rules.issue.unsupportedStructure"
@@ -444,6 +447,7 @@ public enum RuleDraftIssue: String, CaseIterable, Equatable, Sendable {
         case .invalidMagicString: self = .invalidMagicString
         case .connectActionCondition: self = .connectActionCondition
         case .connectActionMixed: self = .connectActionMixed
+        case .invalidStreamJSONPath: self = .invalidStreamJSONPath
         case .invalidTarget:
             switch error.field {
             case .targetScheme: self = .invalidTargetScheme
@@ -970,6 +974,7 @@ public struct RuleEditorDraft: Equatable, Sendable, Identifiable {
         case .directory: .directory
         case .bodyFind: .bodyFind
         case .bodyReplacement: .bodyReplacement
+        case .streamJSONPath: .streamJSONPath
         case .rewriteStatus: .rewriteStatus
         case .headerEdit(let index):
             draft.headerOperations.indices.contains(index) ? .headerOperation(draft.headerOperations[index].id) : .name

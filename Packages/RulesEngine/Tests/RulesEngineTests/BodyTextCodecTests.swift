@@ -21,6 +21,24 @@ struct BodyTextCodecTests {
         for type in no { #expect(!BodyTextCodec.isTextLike(contentType: type), "\(String(describing: type))") }
     }
 
+    @Test func allowStreamingAdmitsTextStreamsOnly() {
+        let streams = [
+            "text/event-stream", "Text/Event-Stream; charset=utf-8",
+            "application/x-ndjson", "application/stream+json", "application/ndjson", "application/jsonl",
+            "text/plain", "application/json",
+        ]
+        let rejected = [
+            "multipart/x-mixed-replace; boundary=x", "application/grpc", "application/grpc+proto",
+            "application/grpc-web+proto", "image/png", "application/octet-stream", "application/pdf", "", nil,
+        ]
+        for type in streams {
+            #expect(BodyTextCodec.isTextLike(contentType: type, allowStreaming: true), "\(type)")
+        }
+        for type in rejected {
+            #expect(!BodyTextCodec.isTextLike(contentType: type, allowStreaming: true), "\(String(describing: type))")
+        }
+    }
+
     @Test func charsetDefaultsToUTF8AndParsesQuoted() {
         #expect(BodyTextCodec.encoding(contentType: nil) == .utf8)
         #expect(BodyTextCodec.encoding(contentType: "text/html") == .utf8)

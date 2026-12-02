@@ -1683,3 +1683,11 @@
 /* L1-F3 */
 "appModel.restartFailed.notBundle" = "it isn’t running from an app bundle (location: %1$@)";
 "appModel.restartFailed.helper" = "the restart helper couldn’t be started (%1$@)";
+
+/* Stream body replacement (SSE / JSON field reassembly) */
+"rules.bodyOperation.streamReplace" = "Stream Replace";
+"rules.bodyOperation.streamReplace.jsonPath" = "JSON Field Path";
+"rules.bodyOperation.streamReplace.jsonPathPlaceholder" = "JSON field path, e.g. response.candidates[].content.parts[].text";
+"rules.bodyOperation.streamReplace.help" = "Blocks until a streaming response (such as SSE or NDJSON) completes, reassembles text across frames along the JSON field path, replaces regex matches, and writes changes back into the JSON frames. Supports [] / [*] array wildcards and [0] indices.";
+"rules.actionSummary.rewriteBody.streamReplace" = "Stream replace “%2$@” with “%3$@” in %1$@";
+"rules.issue.invalidStreamJSONPath" = "The JSON field path isn’t valid. Use dot-separated keys and brackets such as response.candidates[].content.parts[].text.";

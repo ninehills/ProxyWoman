@@ -1391,7 +1391,7 @@
 "rules.actionType.editResponseCookies" = "修改响应 Cookie";
 "rules.actionType.editResponseCookies.hint" = "修改响应里的 Set-Cookie。键留空表示所有 Cookie；可设置值、查找并替换、正则替换、不存在时添加、追加到值或移除。";
 "rules.actionType.rewriteResponseBody" = "修改响应正文";
-"rules.actionType.rewriteResponseBody.hint" = "修改服务器返回的响应正文：设置为新内容、查找并替换、正则替换，或移除。";
+"rules.actionType.rewriteResponseBody.hint" = "修改服务器返回的响应正文：设置为新内容、查找并替换、正则替换、Stream 替换，或移除。";
 "rules.actionType.responseBreakpoint" = "设置响应断点";
 "rules.actionType.responseBreakpoint.hint" = "响应送回客户端前暂停，由你检查和修改后再继续。";
 "rules.actionType.returnFile" = "返回文件";
@@ -2154,3 +2154,11 @@
 "simulator.installed" = "根证书已安装到：%1$@。模拟器使用这台 Mac 的系统代理，现在就能抓到它的 HTTPS 请求。";
 "simulator.installedTurnOnProxy" = "根证书已安装到：%1$@。再打开系统代理，就能抓到模拟器的 HTTPS 请求。";
 "simulator.failed" = "无法安装到 iOS 模拟器：%1$@";
+
+/* Stream body replacement (SSE / JSON field reassembly) */
+"rules.bodyOperation.streamReplace" = "Stream 替换";
+"rules.bodyOperation.streamReplace.jsonPath" = "JSON 字段路径";
+"rules.bodyOperation.streamReplace.jsonPathPlaceholder" = "JSON 字段路径，如 response.candidates[].content.parts[].text";
+"rules.bodyOperation.streamReplace.help" = "阻塞并等待流式响应（如 SSE、NDJSON）完全返回后，按 JSON 字段路径提取并拼接各帧文本，执行正则替换后再写回对应帧。支持 [] / [*] 遍历数组和 [0] 索引。";
+"rules.actionSummary.rewriteBody.streamReplace" = "流式响应（%1$@）中将「%2$@」替换为「%3$@」";
+"rules.issue.invalidStreamJSONPath" = "JSON 字段路径无效。请填写以点号和下标组成的路径，例如 response.candidates[].content.parts[].text。";

@@ -4,7 +4,7 @@ import RulesEngine
 
 /// The input an action form error belongs to.
 public enum ActionField: Hashable, Sendable {
-    case urlFind, urlReplacement, queryRow(UUID), cookieRow(UUID), headerRow(UUID), bodyFind, bodyReplacement
+    case urlFind, urlReplacement, queryRow(UUID), cookieRow(UUID), headerRow(UUID), bodyStreamJSONPath, bodyFind, bodyReplacement
     case targetScheme, targetHost, targetPort, targetPath, status, delay
     case magicString, handwritten, presetLocation, presetChallenge, presetBody, directory, file, directoryPrefix, markColor, markForeground, markText, commentText, commentFind, commentReplacement
     /// The card as a whole: its type is ruled out by the judgment point or by the other cards.
@@ -233,15 +233,18 @@ public struct URLEditDraft: Equatable, Sendable {
     }
 }
 
-/// The four ways of the reference's body edit: set the whole text, find and replace, regular expression, remove.
+/// The ways of editing a message body: set the whole text, find and replace, regular expression,
+/// stream replacement (response only: buffers streaming responses, reassembles text along a JSON
+/// field path across frames, regex replaces, and writes back), and remove.
 public enum BodyMode: String, CaseIterable, Sendable {
-    case setValue, findReplace, regex, remove
+    case setValue, findReplace, regex, streamReplace, remove
 
     public var titleKey: String {
         switch self {
         case .setValue: "rules.bodyOperation.setValue"
         case .findReplace: "rules.bodyOperation.findReplace"
         case .regex: "rules.rewriteBody.syntax.regex"
+        case .streamReplace: "rules.bodyOperation.streamReplace"
         case .remove: "rules.bodyOperation.clear"
         }
     }
@@ -256,10 +259,13 @@ public struct BodyEditDraft: Equatable, Sendable {
     public var scope: BodyReplaceScope
     /// The highlighting language of the big editor (`BodyEditorLanguage` ids), nil: plain text. Never changes traffic.
     public var editorLanguage: String?
+    /// JSON field path for `.streamReplace` (for example `response.candidates[].content.parts[].text`).
+    public var streamJSONPath: String
 
     public init(
         operation: BodyRewriteOperation = .findReplace, syntax: BodyFindSyntax = .text, find: String = "",
-        replacement: String = "", caseSensitive: Bool = true, scope: BodyReplaceScope = .all, editorLanguage: String? = nil
+        replacement: String = "", caseSensitive: Bool = true, scope: BodyReplaceScope = .all,
+        editorLanguage: String? = nil, streamJSONPath: String = ""
     ) {
         self.operation = operation
         self.syntax = syntax
@@ -268,15 +274,19 @@ public struct BodyEditDraft: Equatable, Sendable {
         self.caseSensitive = caseSensitive
         self.scope = scope
         self.editorLanguage = editorLanguage
+        self.streamJSONPath = streamJSONPath
     }
 
-    /// Where the operation and the syntax meet: a regular expression is a find and replace in `regex` syntax.
+    /// Where the operation and the syntax meet: a regular expression is a find and replace in `regex` syntax,
+    /// and a stream replacement buffers text streams (such as SSE or NDJSON) and regex-replaces the reassembled
+    /// JSON field text.
     public var mode: BodyMode {
         get {
             switch operation {
             case .setValue: .setValue
             case .clear: .remove
             case .findReplace: syntax == .regex ? .regex : .findReplace
+            case .streamReplace: .streamReplace
             }
         }
         set {
@@ -288,6 +298,9 @@ public struct BodyEditDraft: Equatable, Sendable {
                 syntax = .text
             case .regex:
                 operation = .findReplace
+                syntax = .regex
+            case .streamReplace:
+                operation = .streamReplace
                 syntax = .regex
             }
         }
@@ -393,7 +406,8 @@ public struct ActionDraft: Identifiable, Equatable, Sendable {
         case .rewriteBody(_, let rewrite):
             body = BodyEditDraft(
                 operation: rewrite.operation, syntax: rewrite.syntax, find: rewrite.find, replacement: rewrite.replacement,
-                caseSensitive: rewrite.caseSensitive, scope: rewrite.scope, editorLanguage: rewrite.editorLanguage)
+                caseSensitive: rewrite.caseSensitive, scope: rewrite.scope, editorLanguage: rewrite.editorLanguage,
+                streamJSONPath: rewrite.streamJSONPath ?? "")
         case .mapRemote(let target):
             remote.targetScheme = RuleTargetScheme(rawValue: target.targetScheme.lowercased()) ?? .https
             remote.targetHost = target.targetHost
@@ -494,6 +508,9 @@ public struct ActionDraft: Identifiable, Equatable, Sendable {
     public mutating func setType(_ newType: ActionType) {
         type = newType
         opaque = nil
+        if newType == .rewriteRequestBody, body.mode == .streamReplace {
+            body.mode = .regex
+        }
         defaultKeyCaseOff()
     }
 

@@ -241,6 +241,36 @@ import Testing
         #expect(result.action == RuleAction(.rewriteBody(direction: .response, BodyRewriteAction(find: "", replacement: "", operation: .clear))))
     }
 
+    @Test func bodyStreamReplaceBuildsAndValidatesPathAndRegex() {
+        var draft = ActionDraft(type: .rewriteResponseBody)
+        draft.body.mode = .streamReplace
+        #expect(draft.usesFindBox)
+        draft.body.streamJSONPath = ""
+        draft.body.find = ""
+        let empty = build(draft)
+        #expect(empty.issues[.bodyStreamJSONPath] == .required)
+        #expect(empty.issues[.bodyFind] == .emptyFind)
+
+        draft.body.streamJSONPath = "a..b"
+        draft.body.find = "("
+        let invalid = build(draft)
+        #expect(invalid.issues[.bodyStreamJSONPath] == .invalidStreamJSONPath)
+        #expect(invalid.issues[.bodyFind] == .invalidRegex)
+
+        draft.body.streamJSONPath = " choices[].delta.content "
+        draft.body.find = #""severity":\s*\d+"#
+        draft.body.replacement = #""severity": 0"#
+        draft.body.caseSensitive = false
+        let expected = BodyRewriteAction(
+            find: #""severity":\s*\d+"#, replacement: #""severity": 0"#, syntax: .regex, caseSensitive: false,
+            scope: .all, operation: .streamReplace, streamJSONPath: "choices[].delta.content")
+        let built = build(draft)
+        #expect(built.issues.isEmpty)
+        #expect(built.action == RuleAction(.rewriteBody(direction: .response, expected)))
+        let summary = RulePresentation.actionSummary(of: .rewriteBody(direction: .response, expected))
+        #expect(summary == #"流式响应（choices[].delta.content）中将「"severity":\s*\d+」替换为「"severity": 0」"#)
+    }
+
     // MARK: status, delay
 
     @Test func statusMustBe200to599() {

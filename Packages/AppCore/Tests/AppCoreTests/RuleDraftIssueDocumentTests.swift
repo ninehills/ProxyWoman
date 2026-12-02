@@ -17,6 +17,7 @@ private let allCodes: [RuleValidationError.Code] = {
         .actionNotAllowedAtCompletion, .invalidURLEdit, .invalidQueryEdit, .invalidCookieEdit, .emptyEditFind,
         .invalidDelay, .invalidHandwrittenResponse, .handwrittenResponseTooLarge, .presetNeedsLocation,
         .invalidPresetField, .connectActionCondition, .connectActionMixed, .invalidMagicString,
+        .invalidStreamJSONPath,
     ]
     for code in seed {
         switch code {  // exhaustive on purpose
@@ -29,7 +30,8 @@ private let allCodes: [RuleValidationError.Code] = {
             .conditionNameRequired, .unexpectedConditionName, .invalidConditionName, .invalidConditionValue,
             .actionNotAllowedAtCompletion, .invalidURLEdit, .invalidQueryEdit, .invalidCookieEdit, .emptyEditFind,
             .invalidDelay, .invalidHandwrittenResponse, .handwrittenResponseTooLarge, .presetNeedsLocation,
-            .invalidPresetField, .connectActionCondition, .connectActionMixed, .invalidMagicString:
+            .invalidPresetField, .connectActionCondition, .connectActionMixed, .invalidMagicString,
+            .invalidStreamJSONPath:
             break
         }
     }
@@ -61,6 +63,7 @@ private let allCodes: [RuleValidationError.Code] = {
         #expect(map(.invalidConditionName) == .invalidConditionName)
         #expect(map(.invalidConditionValue) == .invalidConditionValue)
         #expect(map(.invalidRegex) == .invalidRegex)
+        #expect(map(.invalidStreamJSONPath) == .invalidStreamJSONPath)
     }
 
     @Test func oldInitStillMapsJudgmentPointToStatusRange() {

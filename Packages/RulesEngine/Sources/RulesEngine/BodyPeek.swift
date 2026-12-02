@@ -72,12 +72,24 @@ public enum BodyPeek: Sendable, Equatable {
     /// text unknown, a result over the cap says `bodyTooLarge`: later rows must not read a text the
     /// message will not have. The runs never count strikes against the patterns' breakers: only the
     /// executor's own run does.
-    func applying(_ steps: [BodyRewriteStep], limits: RulesLimits, cache: PatternCache) -> BodyPeek {
+    func applying(_ steps: [BodyRewriteStep], contentType: String? = nil, limits: RulesLimits, cache: PatternCache) -> BodyPeek {
         guard case .text(var text) = self, !steps.isEmpty else { return self }
         for step in steps {
             if let whole = step.action.wholeText {
                 guard whole.utf8.count <= limits.conditionBodyBytes else { return .skipped(.bodyTooLarge) }
                 text = whole
+                continue
+            }
+            if step.action.operation == .streamReplace {
+                switch StreamJSONRewriter.apply(
+                    step.action, to: text, contentType: contentType,
+                    maxOutputBytes: limits.conditionBodyBytes, cache: cache, countsStrikes: false)
+                {
+                case .replaced(let result): text = result
+                case .noMatch: break
+                case .inputTooLong: return .skipped(.bodyTooLarge)
+                case .timedOut, .disabled: return .skipped(.bodySkippedNotText)
+                }
                 continue
             }
             guard let pattern = try? cache.bodyPattern(step.action) else { return .skipped(.bodySkippedNotText) }

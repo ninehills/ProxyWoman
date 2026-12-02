@@ -227,7 +227,10 @@ private let newGoldens: [(ActionKind, String)] = [
     @Test func bodyRewriteRoundTripsWithOperation() throws {
         for operation in BodyRewriteOperation.allCases {
             let kind = ActionKind.rewriteBody(
-                direction: .request, BodyRewriteAction(find: "f", replacement: "r", operation: operation))
+                direction: operation == .streamReplace ? .response : .request,
+                BodyRewriteAction(
+                    find: "f", replacement: "r", operation: operation,
+                    streamJSONPath: operation == .streamReplace ? "response.candidates[].content.parts[].text" : nil))
             #expect(try JSONDecoder().decode(ActionKind.self, from: JSONEncoder().encode(kind)) == kind)
             let rule = Rule(
                 id: UUID(), name: "b", enabled: true, groupID: nil, order: 0, conditions: ConditionGroup(),

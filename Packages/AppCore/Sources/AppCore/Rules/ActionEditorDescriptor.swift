@@ -29,6 +29,8 @@ public enum ActionValueControl: Equatable, Sendable {
     case bigEditor
     /// A free multi-line box (the magic string).
     case multiLine
+    /// A multi-line replacement box (stream replacement, where replacement text may span multiple lines).
+    case multiLineReplace(placeholder: String)
 }
 
 public struct BodyEditorLanguage: Equatable, Sendable, Identifiable {
@@ -151,6 +153,8 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
     public var legacyNoteKey: String?
     /// Old-style inputs a saved card still carries.
     public var showsBodyScope: Bool
+    /// JSON field path input for response stream replacement.
+    public var showsStreamJSONPath: Bool
     public var showsIncludeLocalResponses: Bool
     public var showsURLPreserveCredentials: Bool
     /// The path a magic string names when its text is a local file path (nothing is looked up to know that).
@@ -198,6 +202,7 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
         let pausedFully = draft.breakpointMode != .headers
         legacyNoteKey = (type == .requestBreakpoint || type == .responseBreakpoint) && pausedFully ? "rules.action.legacy.fullBody" : nil
         showsBodyScope = value != .none && (type == .rewriteRequestBody || type == .rewriteResponseBody) && draft.body.scope != .all
+        showsStreamJSONPath = type == .rewriteResponseBody && kind == .streamReplace
         showsIncludeLocalResponses = type == .rewriteStatus && draft.status.includeLocalResponses
         showsURLPreserveCredentials = type == .modifyURL && draft.url.preserveCredentials
         magicStringPath = draft.isLocalFilePathText ? draft.magicStringExpandedPath : nil
@@ -205,7 +210,7 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
 
     // MARK: pieces
 
-    private enum ModeKind { case set, findReplace, regex, addIfMissing, appendToValue, remove, legacy }
+    private enum ModeKind { case set, findReplace, regex, streamReplace, addIfMissing, appendToValue, remove, legacy }
 
     private struct CurrentMode {
         var id: String
@@ -248,6 +253,7 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
                 case .setValue: .set
                 case .findReplace: .findReplace
                 case .regex: .regex
+                case .streamReplace: .streamReplace
                 case .remove: .remove
                 }
             return CurrentMode(id: mode.rawValue, kind: kind)
@@ -339,10 +345,16 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
                 item("addIfMissing", CommentModeChoice.addIfMissing.localizationKey),
                 item("append", CommentModeChoice.append.localizationKey), item("clear", CommentModeChoice.clear.localizationKey),
             ]
-        case .rewriteRequestBody, .rewriteResponseBody:
+        case .rewriteRequestBody:
             items = [
                 item("setValue", BodyMode.setValue.titleKey), item("findReplace", BodyMode.findReplace.titleKey),
                 item("regex", BodyMode.regex.titleKey), item("remove", BodyMode.remove.titleKey),
+            ]
+        case .rewriteResponseBody:
+            items = [
+                item("setValue", BodyMode.setValue.titleKey), item("findReplace", BodyMode.findReplace.titleKey),
+                item("regex", BodyMode.regex.titleKey), item("streamReplace", BodyMode.streamReplace.titleKey),
+                item("remove", BodyMode.remove.titleKey),
             ]
         case .modifyURL:
             items = [
@@ -358,9 +370,9 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
     // MARK: find and value
 
     private static func find(type: ActionType, kind: ModeKind?) -> ActionFindControl {
-        guard kind == .findReplace || kind == .regex else { return .none }
+        guard kind == .findReplace || kind == .regex || kind == .streamReplace else { return .none }
         let isBody = type == .rewriteRequestBody || type == .rewriteResponseBody
-        if kind == .regex || isBody { return .multiLine }
+        if kind == .regex || kind == .streamReplace || isBody { return .multiLine }
         return .singleLine(suggestions: true)
     }
 
@@ -378,6 +390,7 @@ public struct ActionEditorDescriptor: Equatable, Sendable {
         let isBody = type == .rewriteRequestBody || type == .rewriteResponseBody
         if isBody, kind == .set || kind == .findReplace { return .bigEditor }
         switch kind {
+        case .streamReplace: return .multiLineReplace(placeholder: localizer.string("rules.action.placeholder.replaceWith"))
         case .findReplace, .regex: return .line(placeholder: localizer.string("rules.action.placeholder.replaceWith"))
         case .appendToValue: return .line(placeholder: localizer.string("rules.action.placeholder.append"))
         default: return .line(placeholder: localizer.string("rules.action.placeholder.set"))
@@ -410,7 +423,9 @@ extension ActionDraft {
             if let method = HeaderMethod(rawValue: id) { mutateFirst(&headerRows, HeaderEditRow()) { $0.method = method } }
         case .editRequestCookies, .editResponseCookies:
             if let method = CookieMethod(rawValue: id) { mutateFirst(&cookieRows, CookieEditRow()) { $0.method = method } }
-        case .rewriteRequestBody, .rewriteResponseBody:
+        case .rewriteRequestBody:
+            if let mode = BodyMode(rawValue: id), mode != .streamReplace { body.mode = mode }
+        case .rewriteResponseBody:
             if let mode = BodyMode(rawValue: id) { body.mode = mode }
         case .comment:
             if let mode = CommentModeChoice(rawValue: id) { comment.mode = mode }

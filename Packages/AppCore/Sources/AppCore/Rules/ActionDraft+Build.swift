@@ -238,6 +238,32 @@ extension ActionDraft {
             if let found = Self.issue(.rewriteBody(direction: direction, replacementOnly), limits) {
                 outcome.issues[.bodyReplacement] = found
             }
+        case .streamReplace:
+            let path = body.streamJSONPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            rewrite = BodyRewriteAction(
+                find: body.find, replacement: body.replacement, syntax: .regex, caseSensitive: body.caseSensitive,
+                scope: body.scope, operation: .streamReplace, editorLanguage: nil, streamJSONPath: path)
+            if path.isEmpty {
+                outcome.issues[.bodyStreamJSONPath] = .required
+            } else {
+                let pathOnly = BodyRewriteAction(
+                    find: "x", replacement: "", syntax: .regex, operation: .streamReplace, streamJSONPath: path)
+                if let found = Self.issue(.rewriteBody(direction: direction, pathOnly), limits) {
+                    outcome.issues[.bodyStreamJSONPath] = found
+                }
+            }
+            let findOnly = BodyRewriteAction(
+                find: body.find, replacement: "", syntax: .regex, caseSensitive: body.caseSensitive,
+                scope: body.scope, operation: .streamReplace, streamJSONPath: "text")
+            if let found = Self.issue(.rewriteBody(direction: direction, findOnly), limits) {
+                outcome.issues[.bodyFind] = found
+            }
+            let replacementOnly = BodyRewriteAction(
+                find: "x", replacement: body.replacement, syntax: .regex, operation: .streamReplace,
+                streamJSONPath: "text")
+            if let found = Self.issue(.rewriteBody(direction: direction, replacementOnly), limits) {
+                outcome.issues[.bodyReplacement] = found
+            }
         }
         outcome.kind = .rewriteBody(direction: direction, rewrite)
         return outcome

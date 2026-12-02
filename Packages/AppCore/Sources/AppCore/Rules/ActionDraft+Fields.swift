@@ -6,10 +6,10 @@ import RulesEngine
 /// (a table's first edit, the URL, body, comment, status, delay and magic string drafts); a type without the box ignores
 /// a write and reads empty.
 extension ActionDraft {
-    /// The method is find and replace or a regular expression: the find box shows and the value box is the replacement.
+    /// The method is find and replace, regular expression, or stream replace: the find box shows and the value box is the replacement.
     public var usesFindBox: Bool {
         guard let id = modeID else { return false }
-        return id == "findReplace" || id == "regex"
+        return id == "findReplace" || id == "regex" || id == "streamReplace"
     }
 
     /// The key box of a header, cookie or query card.

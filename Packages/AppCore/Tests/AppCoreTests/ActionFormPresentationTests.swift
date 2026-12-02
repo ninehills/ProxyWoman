@@ -76,7 +76,9 @@ import Testing
 
 @Suite(.productionChinese) struct ActionFormTitleKeyTests {
     @Test func bodyOperationsAndSidesHaveTheirKeys() {
-        #expect(BodyRewriteOperation.allCases.map(\.titleKey) == ["rules.bodyOperation.findReplace", "rules.bodyOperation.setValue", "rules.bodyOperation.clear"])
+        #expect(
+            BodyRewriteOperation.allCases.map(\.titleKey)
+                == ["rules.bodyOperation.findReplace", "rules.bodyOperation.setValue", "rules.bodyOperation.clear", "rules.bodyOperation.streamReplace"])
         #expect(ActionType.Side.none.titleKey == "rules.side.neither")
         #expect(ActionType.hide.side.titleKey == "rules.side.neither")
     }

@@ -196,7 +196,7 @@ extension Rule {
     /// Compiles the rule's body searches and switches disabled ones back on.
     func prepareBodyPatterns(in cache: PatternCache) {
         for action in actions {
-            if case .rewriteBody(_, let rewrite) = action.kind, rewrite.operation == .findReplace {
+            if case .rewriteBody(_, let rewrite) = action.kind, rewrite.usesPattern {
                 try? cache.prepareBodyPattern(rewrite)
             }
         }

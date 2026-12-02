@@ -14,15 +14,21 @@ public enum BodyTextCodec {
         "application/json", "application/xml", "application/javascript", "application/x-javascript",
         "application/ecmascript", "application/x-www-form-urlencoded", "application/graphql", "image/svg+xml",
     ]
-    private static let streamingTypes: Set<String> = [
-        "text/event-stream", "application/x-ndjson", "application/stream+json", "multipart/x-mixed-replace",
+    private static let textStreamingTypes: Set<String> = [
+        "text/event-stream", "application/x-ndjson", "application/stream+json",
+        "application/ndjson", "application/jsonl",
+    ]
+    private static let binaryStreamingTypes: Set<String> = [
+        "multipart/x-mixed-replace",
     ]
 
     /// Decided from the media type alone; the body is never sniffed. Streaming types are excluded
-    /// because they have no end to wait for.
-    public static func isTextLike(contentType: String?) -> Bool {
+    /// by default because ordinary body rewrites must not wait for a stream to end; `streamReplace`
+    /// passes `allowStreaming: true` to explicitly buffer text streams such as SSE until completion.
+    public static func isTextLike(contentType: String?, allowStreaming: Bool = false) -> Bool {
         guard let type = mediaType(contentType), !type.isEmpty else { return false }
-        if streamingTypes.contains(type) || type.hasPrefix("application/grpc") { return false }
+        if binaryStreamingTypes.contains(type) || type.hasPrefix("application/grpc") { return false }
+        if textStreamingTypes.contains(type) { return allowStreaming }
         if type.hasPrefix("text/") || textTypes.contains(type) { return true }
         return type.hasPrefix("application/") && (type.hasSuffix("+json") || type.hasSuffix("+xml"))
     }

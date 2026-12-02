@@ -124,4 +124,128 @@ import RulesEngine
             }
         }
     }
+
+    // MARK: SSE stream replacement
+
+    private static func chunk(_ text: String) -> [UInt8] {
+        Array("\(String(text.utf8.count, radix: 16))\r\n\(text)\r\n".utf8)
+    }
+
+    @Test func streamReplaceBlocksUntilSSECompletesThenRewritesJSONFieldAcrossFrames() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0)
+        let runtime = BreakpointBodyRuntime(budgets: OwnedFileBudgets(limits: limits), limits: limits)
+        try await withScriptedOrigin { origin in
+            let release = origin.makePromise()
+            let head = Array("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+            // `"severity":` ends frame 1 and `3` arrives in frame 2.
+            let part1 = #"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"severity\":"}]}}],"responseId":"id-1"},"traceId":"t-1"}"# + "\n\n"
+            let part2 = #"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":" 3,\"confidence\":10}"}]}}],"responseId":"id-1"},"traceId":"t-1"}"# + "\n\ndata: [DONE]\n\n"
+            origin.route("/sse", [
+                .send(head),
+                .send(Self.chunk(part1)),
+                .wait(release.futureResult),
+                .send(Self.chunk(part2)),
+                .send(Array("0\r\n\r\n".utf8)),
+                .close,
+            ])
+            let action = BodyRewriteAction(
+                find: #""severity":\s*\d+"#, replacement: #""severity": 0"#, syntax: .regex,
+                operation: .streamReplace, streamJSONPath: "response.candidates[].content.parts[].text")
+            let rules = TestRules.provider([Self.rule("sse-replace", origin.port, .rewriteBody(direction: .response, action))])
+            try await ProxyFixture.run(rules: rules, bodyRuntime: runtime) { fx in
+                let authority = "127.0.0.1:\(origin.port)"
+                let client = try await RawClient.connect(port: fx.proxyPort)
+                do {
+                    try await client.send("GET http://\(authority)/sse HTTP/1.1\r\nHost: \(authority)\r\nConnection: close\r\n\r\n")
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while origin.requests.isEmpty, ContinuousClock.now < deadline {
+                        try await Task.sleep(for: .milliseconds(10))
+                    }
+                    #expect(!origin.requests.isEmpty)
+                    try await Task.sleep(for: .milliseconds(80))
+                    #expect(client.remainingBytes().isEmpty, "streamReplace must block until SSE finishes")
+
+                    release.succeed(())
+                    try await client.waitUntilClosed()
+                    let text = String(decoding: client.remainingBytes(), as: UTF8.self)
+                    try await client.close()
+
+                    let parts = text.components(separatedBy: "\r\n\r\n")
+                    #expect(parts.count >= 2, "\(text)")
+                    let responseHead = parts[0]
+                    let responseBody = parts.dropFirst().joined(separator: "\r\n\r\n")
+                    let expectedBody =
+                        #"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"severity\": 0"}]}}],"responseId":"id-1"},"traceId":"t-1"}"# + "\n\n"
+                        + #"data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":",\"confidence\":10}"}]}}],"responseId":"id-1"},"traceId":"t-1"}"# + "\n\ndata: [DONE]\n\n"
+                    #expect(responseHead.lowercased().contains("content-type: text/event-stream; charset=utf-8"), "\(responseHead)")
+                    #expect(responseHead.lowercased().contains("content-length: \(expectedBody.utf8.count)"), "\(responseHead)")
+                    #expect(responseBody == expectedBody)
+
+                    let flow = try await waitForFlow(fx.store) { $0.state == .completed }
+                    #expect(try flow.messages[.upstreamResponse]?.body?.load() == Data((part1 + part2).utf8))
+                    #expect(try flow.messages[.downstreamResponse]?.body?.load() == Data(expectedBody.utf8))
+                    #expect(flow.provenance.ruleMatches?.outcomes.map(\.code) == [.applied])
+                } catch {
+                    release.succeed(())
+                    try? await client.close()
+                    throw error
+                }
+            }
+        }
+    }
+
+    @Test func ordinaryBodyRewriteStillSkipsSSEWhileStreamReplaceApplies() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0)
+        let runtime = BreakpointBodyRuntime(budgets: OwnedFileBudgets(limits: limits), limits: limits)
+        try await withScriptedOrigin { origin in
+            let sse = #"data: {"delta":{"text":"alp"}}"# + "\n\n" + #"data: {"delta":{"text":"ha-beta"}}"# + "\n\n"
+            origin.route("/sse-close", [
+                .send(Array("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\(sse)".utf8)),
+                .close,
+            ])
+            let ordinary = Self.rule(
+                "ordinary", origin.port,
+                .rewriteBody(direction: .response, BodyRewriteAction(find: "alp", replacement: "WRONG", syntax: .regex)))
+            let stream = Self.rule(
+                "stream", origin.port,
+                .rewriteBody(
+                    direction: .response,
+                    BodyRewriteAction(
+                        find: "alpha-beta", replacement: "merged", syntax: .regex,
+                        operation: .streamReplace, streamJSONPath: "delta.text")))
+            let rules = TestRules.provider([ordinary, stream])
+            try await ProxyFixture.run(rules: rules, bodyRuntime: runtime) { fx in
+                let text = try await Self.fetch(fx, target: "/sse-close", authority: "127.0.0.1:\(origin.port)")
+                let parts = text.components(separatedBy: "\r\n\r\n")
+                let body = parts.dropFirst().joined(separator: "\r\n\r\n")
+                #expect(body == #"data: {"delta":{"text":"merged"}}"# + "\n\n" + #"data: {"delta":{"text":""}}"# + "\n\n", "\(text)")
+                let flow = try await waitForFlow(fx.store) { $0.state == .completed }
+                #expect(flow.provenance.ruleMatches?.outcomes.map(\.code) == [.bodySkippedNotText, .applied])
+            }
+        }
+    }
+
+    @Test func streamReplaceNoMatchForwardsOriginalSSE() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0)
+        let runtime = BreakpointBodyRuntime(budgets: OwnedFileBudgets(limits: limits), limits: limits)
+        try await withScriptedOrigin { origin in
+            let sse = #"data: {"delta":{"text":"untouched"}}"# + "\n\n"
+            origin.route("/sse-nomatch", [
+                .send(Array("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)),
+                .send(Self.chunk(sse)),
+                .send(Array("0\r\n\r\n".utf8)),
+                .close,
+            ])
+            let action = BodyRewriteAction(
+                find: "does-not-exist", replacement: "x", syntax: .regex,
+                operation: .streamReplace, streamJSONPath: "delta.text")
+            let rules = TestRules.provider([Self.rule("nomatch", origin.port, .rewriteBody(direction: .response, action))])
+            try await ProxyFixture.run(rules: rules, bodyRuntime: runtime) { fx in
+                let text = try await Self.fetch(fx, target: "/sse-nomatch", authority: "127.0.0.1:\(origin.port)")
+                #expect(text.contains(sse), "\(text)")
+                let flow = try await waitForFlow(fx.store) { $0.state == .completed }
+                #expect(flow.provenance.ruleMatches?.outcomes.map(\.code) == [.bodyNoMatch])
+            }
+        }
+    }
 }

@@ -230,11 +230,18 @@ struct ActionEditForm: View {
                     }
                 }
             }
+            if descriptor.showsStreamJSONPath {
+                streamJSONPathBox
+                issues.line(.bodyStreamJSONPath)
+            }
             if descriptor.find == .multiLine { findBox(descriptor, suggests: false, multiline: true) }
             valueControl(descriptor)
             legacyInputs(descriptor)
             issues.lines([fields.key, fields.find, fields.value, fields.list])
             if action.type == .delay { RuleHelpText(text: L10n.string("rules.delay.help")) }
+            if action.type == .rewriteResponseBody, action.body.mode == .streamReplace {
+                RuleHelpText(text: L10n.string("rules.bodyOperation.streamReplace.help"))
+            }
             if action.type == .magicString { magicStringExtras(descriptor) }
         }
         .task(id: action.type == .magicString ? action.valueText : "") {
@@ -254,6 +261,19 @@ struct ActionEditForm: View {
             action.setMode(id)
         }
         .frame(width: RuleBuilderMetrics.modeDropdownWidth(descriptor))
+    }
+
+    private var streamJSONPathBox: some View {
+        let label = actionFieldLabel(index: index, "rules.bodyOperation.streamReplace.jsonPath")
+        let placeholder = L10n.string("rules.bodyOperation.streamReplace.jsonPathPlaceholder")
+        return SuggestionTextField(
+            text: $action.body.streamJSONPath, placeholder: placeholder, accessibilityLabel: label, source: nil
+        ) {
+            if !action.body.streamJSONPath.isEmpty { ConditionClearButton { action.body.streamJSONPath = "" } }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .autocorrectionDisabled()
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder private func findBox(_ descriptor: ActionEditorDescriptor, suggests: Bool, multiline: Bool) -> some View {
@@ -304,6 +324,13 @@ struct ActionEditForm: View {
         case .multiLine:
             ActionMultilineField(
                 placeholder: L10n.string("rules.magicString.placeholder"),
+                accessibilityLabel: actionFieldLabel(index: index, "rules.headers.value"), text: $action.valueText
+            ) {
+                if !action.valueText.isEmpty { ConditionClearButton { action.valueText = "" } }
+            }
+        case .multiLineReplace(let placeholder):
+            ActionMultilineField(
+                placeholder: placeholder,
                 accessibilityLabel: actionFieldLabel(index: index, "rules.headers.value"), text: $action.valueText
             ) {
                 if !action.valueText.isEmpty { ConditionClearButton { action.valueText = "" } }

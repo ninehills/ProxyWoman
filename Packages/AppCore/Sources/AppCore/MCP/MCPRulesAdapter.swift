@@ -448,6 +448,7 @@ import RulesEngine
             "action.operations[\(draft?.headerOperations.firstIndex { $0.id == rowID } ?? 0)]"
         case .bodyFind: "action.find"
         case .bodyReplacement: "action.replace"
+        case .streamJSONPath: "action.stream_json_path"
         case .rewriteStatus: "action.status"
         case .markColor: "action.color"
         case .markForeground: "action.text_color"

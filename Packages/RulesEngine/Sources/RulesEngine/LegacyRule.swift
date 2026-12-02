@@ -203,12 +203,14 @@ public struct RuleValidationError: Error, Equatable, Sendable {
         /// A connect-only action (no decrypt, CONNECT tunnel) in a rule that is not judged at the CONNECT line
         /// or that carries actions which cannot run there.
         case connectActionCondition, connectActionMixed
+        /// Stream body replacement: missing or syntactically invalid JSON field path.
+        case invalidStreamJSONPath
     }
 
     public enum Field: Sendable, Equatable {
         case name, scheme, hostPattern, port, method, path, statusRange
         case mapStatus, mapHeaders, directory, targetScheme, targetHost, targetPort, targetPath
-        case bodyFind, bodyReplacement, rewriteStatus
+        case bodyFind, bodyReplacement, streamJSONPath, rewriteStatus
         case headerEdit(index: Int)
         /// The action at this position in a rule's list (the first one over the limit, or the first
         /// that cannot run at the rule's judgment point).
@@ -289,9 +291,18 @@ extension LegacyRule {
     /// effects; `preparePatterns` fills the cache when the rule is published).
     private static func validate(_ rewrite: BodyRewriteAction, limits: RulesLimits) throws {
         // Setting or clearing the body looks nothing up: no find text is needed or checked.
-        guard rewrite.operation == .findReplace else {
+        guard rewrite.usesPattern else {
             if rewrite.operation == .setValue { try check(rewrite.replacement, limits, .bodyReplacement) }
             return
+        }
+        if rewrite.operation == .streamReplace {
+            guard let rawPath = rewrite.streamJSONPath else {
+                throw RuleValidationError(code: .invalidStreamJSONPath, field: .streamJSONPath)
+            }
+            try check(rawPath, limits, .streamJSONPath)
+            guard StreamJSONPath.parse(rawPath) != nil else {
+                throw RuleValidationError(code: .invalidStreamJSONPath, field: .streamJSONPath)
+            }
         }
         guard !rewrite.find.isEmpty else { throw RuleValidationError(code: .emptyFind, field: .bodyFind) }
         guard rewrite.find.utf8.count <= BodyRewriteAction.maxFindBytes else {
@@ -300,7 +311,7 @@ extension LegacyRule {
         try check(rewrite.replacement, limits, .bodyReplacement)
         do {
             _ = try BodySearchPattern(
-                find: rewrite.find, syntax: rewrite.syntax, caseSensitive: rewrite.caseSensitive,
+                find: rewrite.find, syntax: rewrite.effectiveSyntax, caseSensitive: rewrite.caseSensitive,
                 budget: .standard, breaker: RegexBreaker())
         } catch PatternError.regexTooComplex {
             throw RuleValidationError(code: .regexTooComplex, field: .bodyFind)

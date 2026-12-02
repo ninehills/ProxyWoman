@@ -125,7 +125,7 @@ extension Rule {
 
     private var bodySearches: [BodyRewriteAction] {
         actions.compactMap { action in
-            if case .rewriteBody(_, let rewrite) = action.kind, rewrite.operation == .findReplace { rewrite } else { nil }
+            if case .rewriteBody(_, let rewrite) = action.kind, rewrite.usesPattern { rewrite } else { nil }
         }
     }
 }

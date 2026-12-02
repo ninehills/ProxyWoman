@@ -92,6 +92,7 @@ extension BodyRewriteOperation {
         case .findReplace: "rules.bodyOperation.findReplace"
         case .setValue: "rules.bodyOperation.setValue"
         case .clear: "rules.bodyOperation.clear"
+        case .streamReplace: "rules.bodyOperation.streamReplace"
         }
     }
 }
