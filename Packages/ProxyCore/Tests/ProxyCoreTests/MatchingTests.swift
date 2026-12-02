@@ -269,7 +269,7 @@ private let macOSBypassList = [
         let c = ProxyConfiguration()
         #expect(c.listenHost == "127.0.0.1")
         #expect(c.port == 9090)
-        #expect(c.portFallbackCount == 9)
+        #expect(c.portFallbackCount == 0)
         #expect(c.upstreamProxy == nil)
         #expect(c.decryption == DecryptionPolicy())
         #expect(c.autoPassthroughOnHandshakeFailure == false)

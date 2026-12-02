@@ -80,7 +80,7 @@ struct AdvancedProxySheet: View {
                         }
                         HStack {
                             Button(L10n.string("advancedProxySheet.resetDefaults")) {
-                                settings.preferences.autoSelectAvailablePort = true
+                                settings.preferences.autoSelectAvailablePort = false
                                 Task {
                                     await appModel.setAllowsLANDevices(false)
                                     await appModel.setPort(AppInfo.defaultPort)

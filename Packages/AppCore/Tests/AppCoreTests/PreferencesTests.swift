@@ -13,7 +13,7 @@ import Testing
         #expect(p.truncation == .tail)
         #expect(!p.autoOverrideSystemProxyAtLaunch)
         #expect(p.autoStartRecordingAtLaunch)
-        #expect(p.autoSelectAvailablePort)
+        #expect(!p.autoSelectAvailablePort)
         #expect(p.alertOnQuit)
         #expect(p.fontSize == 12)
         #expect(p.monospaced)

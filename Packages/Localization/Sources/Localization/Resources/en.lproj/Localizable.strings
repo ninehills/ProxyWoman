@@ -18,7 +18,7 @@
 "advancedProxySheet.advancedLabel" = "Advanced:";
 "advancedProxySheet.advancedProxy" = "Advanced Proxy Settings";
 "advancedProxySheet.autoPort" = "Pick another port automatically if the port is in use";
-"advancedProxySheet.autoPortHelp" = "Takes effect on next launch or when the port is applied; tries up to the next 9 ports.";
+"advancedProxySheet.autoPortHelp" = "Off by default (retries the configured port for up to 10 minutes if busy); when enabled, tries up to the next 9 ports.";
 "advancedProxySheet.disableProxy" = "Turn Off System Proxy";
 "advancedProxySheet.done" = "Done";
 "advancedProxySheet.enableProxy" = "Turn On System Proxy";
@@ -73,7 +73,15 @@
 "appModel.followingUpstream" = "%1$@:%2$@ (following the original system proxy)";
 "appModel.installFailed" = "Couldn’t install the certificate: %1$@";
 "appModel.invalidPort" = "The port must be between 1 and 65535.";
+"appModel.portOccupied" = "Port %1$@ is already in use. The proxy didn’t start.";
+"appModel.portOccupiedRetrying" = "Port %1$@ is in use; retrying in %2$@ s…";
+"appModel.portOccupiedTimedOut" = "Port %1$@ stayed in use after retrying for 10 minutes. Giving up.";
 "appModel.portsOccupied" = "Ports %1$@–%2$@ are all in use. The proxy didn’t start.";
+"appModel.portsOccupiedRetrying" = "Ports %1$@–%2$@ are all in use; retrying in %3$@ s…";
+"appModel.portsOccupiedTimedOut" = "Ports %1$@–%2$@ stayed in use after retrying for 10 minutes. Giving up.";
+"appModel.spoolBusy" = "Another instance is using the spool directory. The proxy didn’t start.";
+"appModel.spoolBusyRetrying" = "Another instance is still shutting down; retrying in %1$@ s…";
+"appModel.spoolBusyTimedOut" = "Another instance kept holding the spool lock after 10 minutes. Giving up.";
 "appModel.proxyNotRunning" = "The proxy isn’t running, so the system proxy can’t be turned on.";
 "appModel.proxyRestored" = "The system proxy was restored to its original settings.";
 "appModel.removeTrustFailed" = "Couldn’t remove trust: %1$@";

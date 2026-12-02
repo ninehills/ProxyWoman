@@ -87,6 +87,8 @@ struct RepeatSheetRequest: Identifiable {
     private(set) var listeningPort: Int?
     /// True until the first attempt to start the listener has finished (either way).
     private(set) var isStarting = true
+    /// True while retrying listener startup after a busy port or exiting-instance spool lock.
+    private(set) var isRetryingPortBind = false
     private(set) var isSystemProxyEnabled = false
     private(set) var isCATrusted = false
     /// Whether new exchanges are recorded; traffic is proxied either way.
@@ -156,6 +158,13 @@ struct RepeatSheetRequest: Identifiable {
     /// The configured port plus its fallbacks: before the listener is up a loopback endpoint on
     /// any of them may be us. Once listening, only the bound port counts (see `startServer`).
     @ObservationIgnored private var ownPorts: ClosedRange<Int>
+    /// The primary port the current start/retry cycle is trying to bind.
+    @ObservationIgnored private var configuredPort: Int
+    @ObservationIgnored private let portBindRetryPolicy: PortBindRetryPolicy
+    @ObservationIgnored private var portRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var portRetryGeneration: UInt64 = 0
+    /// True when launch wanted to enable the system proxy once the listener comes up after retry.
+    @ObservationIgnored private var pendingSystemProxyAfterRetry = false
     /// The stored CA could not be loaded and a throw-away one is used for this run; trusting it
     /// would be pointless because it is gone after a restart.
     @ObservationIgnored private let isCATemporary: Bool
@@ -167,7 +176,8 @@ struct RepeatSheetRequest: Identifiable {
     /// The last queued server start/restart; each one waits for the previous to finish.
     @ObservationIgnored private var serverWork: Task<Void, Never>?
 
-    init(runtime: AppRuntime) {
+    init(runtime: AppRuntime, portBindRetryPolicy: PortBindRetryPolicy = .standard) {
+        self.portBindRetryPolicy = portBindRetryPolicy
         let settings = AppSettings(defaults: runtime.settingsStorage)
         self.settings = settings
         isolatedRoot = runtime.isolated?.root
@@ -256,6 +266,7 @@ struct RepeatSheetRequest: Identifiable {
         }
         isRecording = configuration.recordingEnabled
         listenHost = configuration.listenHost
+        configuredPort = configuration.port
         ownPorts = Self.ownPorts(from: configuration.port, fallbackCount: configuration.portFallbackCount)
         // Applied before the listener can admit any exchange; No Caching and the Network
         // Conditions switch start off whatever was saved.
@@ -335,6 +346,12 @@ struct RepeatSheetRequest: Identifiable {
             isListening: listeningPort != nil, isEnabled: isSystemProxyEnabled)
         {
             requestSystemProxy(true)
+        } else if isRetryingPortBind,
+            Self.shouldEnableSystemProxyAtLaunch(
+                autoOverride: settings.preferences.autoOverrideSystemProxyAtLaunch,
+                resumeAfterRestart: resumesSystemProxy, isListening: true, isEnabled: isSystemProxyEnabled)
+        {
+            pendingSystemProxyAfterRetry = true
         }
 
         // Then: the rules are loaded and the listener is up, so the first tool call sees a ready app. A
@@ -470,9 +487,12 @@ struct RepeatSheetRequest: Identifiable {
     }
 
     private func restartServer(on port: Int) async {
+        cancelPortRetry()
+        pendingSystemProxyAfterRetry = false
         let stalePortError = portError
         portError = nil
         settings.port = port
+        configuredPort = port
         ownPorts = Self.ownPorts(from: port, fallbackCount: portFallbackCount)
         let fallbackCount = portFallbackCount
         server.updateConfiguration {
@@ -533,6 +553,70 @@ struct RepeatSheetRequest: Identifiable {
         lastError = message
     }
 
+    /// Updates the live retry status without re-opening a top banner the user already dismissed.
+    private func updateRetryPortError(_ message: String) {
+        let previous = portError
+        portError = message
+        if let previous, lastError == previous {
+            lastError = message
+        }
+    }
+
+    private func cancelPortRetry() {
+        portRetryGeneration &+= 1
+        portRetryTask?.cancel()
+        portRetryTask = nil
+        isRetryingPortBind = false
+    }
+
+    enum RetryableStartFailure: Equatable {
+        case portUnavailable
+        case spoolBusy
+    }
+
+    nonisolated static func retryableStartFailure(_ error: any Error) -> RetryableStartFailure? {
+        if let serverError = error as? ProxyServerError, serverError == .portUnavailable {
+            return .portUnavailable
+        }
+        if let owned = error as? OwnedFileError, owned.code == .ioFailure,
+            owned.errno == EWOULDBLOCK || owned.errno == EAGAIN
+        {
+            return .spoolBusy
+        }
+        return nil
+    }
+
+    static func startFailureMessage(
+        _ failure: RetryableStartFailure, ports: ClosedRange<Int>, retryingIn delay: Duration?, timedOut: Bool
+    ) -> String {
+        switch failure {
+        case .portUnavailable:
+            let isSingle = ports.lowerBound == ports.upperBound
+            let lower = String(ports.lowerBound)
+            let upper = String(ports.upperBound)
+            if let delay {
+                let seconds = String(PortBindRetryPolicy.displaySeconds(for: delay))
+                return isSingle
+                    ? L10n.format("appModel.portOccupiedRetrying", lower, seconds)
+                    : L10n.format("appModel.portsOccupiedRetrying", lower, upper, seconds)
+            }
+            if timedOut {
+                return isSingle
+                    ? L10n.format("appModel.portOccupiedTimedOut", lower)
+                    : L10n.format("appModel.portsOccupiedTimedOut", lower, upper)
+            }
+            return isSingle
+                ? L10n.format("appModel.portOccupied", lower)
+                : L10n.format("appModel.portsOccupied", lower, upper)
+        case .spoolBusy:
+            if let delay {
+                let seconds = String(PortBindRetryPolicy.displaySeconds(for: delay))
+                return L10n.format("appModel.spoolBusyRetrying", seconds)
+            }
+            return L10n.string(timedOut ? "appModel.spoolBusyTimedOut" : "appModel.spoolBusy")
+        }
+    }
+
     /// The settings to chain through (see `SystemProxyController.originalSettings()`); nil if unreadable.
     /// Isolated: no system proxy is read, so there is nothing to chain through (direct).
     private func originalProxySettings() async -> [ServiceProxySnapshot]? {
@@ -545,20 +629,113 @@ struct RepeatSheetRequest: Identifiable {
     /// is, only the bound port is: the lower ports were busy because someone else holds them,
     /// possibly that very upstream.
     private func startServer(chainingThrough original: [ServiceProxySnapshot]?) async {
+        cancelPortRetry()
+        let startedAt = ContinuousClock.now
         setUpstream(from: original, ownPorts: ownPorts)
         do {
             try await server.start()
             listeningPort = server.boundPort
-        } catch ProxyServerError.portUnavailable {
-            reportPortError(
-                L10n.format(
-                    "appModel.portsOccupied", String(describing: ownPorts.lowerBound),
-                    String(describing: ownPorts.upperBound)))
         } catch {
-            reportPortError(L10n.format("appModel.startFailed", Self.message(for: error)))
+            if let retryable = Self.retryableStartFailure(error) {
+                if let firstDelay = portBindRetryPolicy.nextDelay(afterFailures: 1, elapsed: .zero) {
+                    reportPortError(
+                        Self.startFailureMessage(retryable, ports: ownPorts, retryingIn: firstDelay, timedOut: false))
+                    schedulePortRetry(
+                        initialFailure: retryable, firstDelay: firstDelay, startedAt: startedAt, original: original)
+                } else {
+                    reportPortError(
+                        Self.startFailureMessage(retryable, ports: ownPorts, retryingIn: nil, timedOut: false))
+                }
+            } else {
+                reportPortError(L10n.format("appModel.startFailed", Self.message(for: error)))
+            }
         }
         if let port = listeningPort {
             setUpstream(from: original, ownPorts: port...port)
+        }
+    }
+
+    private func schedulePortRetry(
+        initialFailure: RetryableStartFailure,
+        firstDelay: Duration,
+        startedAt: ContinuousClock.Instant,
+        original: [ServiceProxySnapshot]?
+    ) {
+        portRetryGeneration &+= 1
+        let generation = portRetryGeneration
+        isRetryingPortBind = true
+        let policy = portBindRetryPolicy
+        portRetryTask = Task { @MainActor [weak self] in
+            var failures = 1
+            var nextDelay: Duration? = firstDelay
+            var lastFailure = initialFailure
+            while let delay = nextDelay {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled, self.portRetryGeneration == generation else { return }
+
+                let fallbackCount = self.portFallbackCount
+                let port = self.configuredPort
+                self.ownPorts = Self.ownPorts(from: port, fallbackCount: fallbackCount)
+                self.server.updateConfiguration {
+                    $0.port = port
+                    $0.portFallbackCount = fallbackCount
+                }
+                self.setUpstream(from: original, ownPorts: self.ownPorts)
+
+                do {
+                    try await self.server.start()
+                    guard !Task.isCancelled, self.portRetryGeneration == generation else { return }
+                    let staleError = self.portError
+                    self.listeningPort = self.server.boundPort
+                    self.isRetryingPortBind = false
+                    self.portRetryTask = nil
+                    self.portError = nil
+                    if let staleError, self.lastError == staleError {
+                        self.lastError = nil
+                    }
+                    if let bound = self.listeningPort {
+                        self.setUpstream(from: original, ownPorts: bound...bound)
+                    }
+                    if self.pendingSystemProxyAfterRetry {
+                        self.pendingSystemProxyAfterRetry = false
+                        if self.listeningPort != nil, !self.isSystemProxyEnabled {
+                            self.requestSystemProxy(true)
+                        }
+                    }
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.portRetryGeneration == generation else { return }
+                    if let retryable = Self.retryableStartFailure(error) {
+                        lastFailure = retryable
+                        failures += 1
+                        let elapsed = ContinuousClock.now - startedAt
+                        nextDelay = policy.nextDelay(afterFailures: failures, elapsed: elapsed)
+                        if let upcoming = nextDelay {
+                            self.updateRetryPortError(
+                                Self.startFailureMessage(
+                                    retryable, ports: self.ownPorts, retryingIn: upcoming, timedOut: false))
+                        } else {
+                            self.isRetryingPortBind = false
+                            self.portRetryTask = nil
+                            self.pendingSystemProxyAfterRetry = false
+                            self.reportPortError(
+                                Self.startFailureMessage(
+                                    lastFailure, ports: self.ownPorts, retryingIn: nil, timedOut: true))
+                            return
+                        }
+                    } else {
+                        self.isRetryingPortBind = false
+                        self.portRetryTask = nil
+                        self.pendingSystemProxyAfterRetry = false
+                        self.reportPortError(L10n.format("appModel.startFailed", Self.message(for: error)))
+                        return
+                    }
+                }
+            }
         }
     }
 
@@ -637,6 +814,7 @@ struct RepeatSheetRequest: Identifiable {
 
     /// The latest request wins: toggling again while a switch runs is applied once it finishes.
     private func setSystemProxy(_ on: Bool) async {
+        pendingSystemProxyAfterRetry = false
         desiredSystemProxy = on
         guard !isSwitchingSystemProxy else { return }
         isSwitchingSystemProxy = true
@@ -846,6 +1024,8 @@ struct RepeatSheetRequest: Identifiable {
     /// Called when the app terminates: waits for an in-flight system-proxy switch, restores the
     /// system proxy if we changed it, stops the server.
     func shutdown() {
+        cancelPortRetry()
+        pendingSystemProxyAfterRetry = false
         Self.runShutdownSequence(
             restoreSystemProxy: { systemProxy?.restoreForTermination() },
             stopMCP: { mcp.shutdown() },

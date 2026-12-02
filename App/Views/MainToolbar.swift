@@ -94,7 +94,10 @@ private struct ProxyStatusView: View {
     }
 
     private func dotColor(port: Int?, isPaused: Bool) -> Color {
-        if port == nil { return appModel.isStarting ? Palette.neutralColor : Palette.failureColor }
+        if port == nil {
+            if appModel.isStarting { return Palette.neutralColor }
+            return appModel.isRetryingPortBind ? Palette.pendingColor : Palette.failureColor
+        }
         return isPaused ? Palette.neutralColor : Palette.successColor
     }
 }

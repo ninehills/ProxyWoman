@@ -632,6 +632,7 @@ import RulesEngine
         let occupied = try #require(blocker.localAddress?.port)
         var configuration = ProxyConfiguration()
         configuration.port = occupied
+        configuration.portFallbackCount = 9
         let server = try makeServer(configuration)
         do {
             try await server.start()

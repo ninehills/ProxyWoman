@@ -64,8 +64,8 @@ public struct ProxyConfiguration: Sendable {
     /// PEM of the root certificate, served at `CertificateDownload.paths` so a device can install it.
     public var rootCertificatePEM: String? = nil
     public var port = 9090
-    /// On `EADDRINUSE`, ports `port+1 ... port+portFallbackCount` are tried in order.
-    public var portFallbackCount = 9
+    /// On `EADDRINUSE`, ports `port+1 ... port+portFallbackCount` are tried in order. Off by default.
+    public var portFallbackCount = 0
     public var upstreamProxy: UpstreamProxy? = nil
     public var decryption = DecryptionPolicy()
     /// The app sets this to true only once the root certificate is trusted; otherwise every

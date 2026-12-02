@@ -18,7 +18,7 @@
 "advancedProxySheet.advancedLabel" = "高级：";
 "advancedProxySheet.advancedProxy" = "高级代理设置";
 "advancedProxySheet.autoPort" = "端口被占用就自动换一个";
-"advancedProxySheet.autoPortHelp" = "下次启动或应用端口时生效；最多尝试后面的 9 个端口。";
+"advancedProxySheet.autoPortHelp" = "默认关闭（端口被占用时会自动重试，最长 10 分钟）；开启后最多顺延尝试后面的 9 个端口。";
 "advancedProxySheet.disableProxy" = "关闭系统代理";
 "advancedProxySheet.done" = "完成";
 "advancedProxySheet.enableProxy" = "开启系统代理";
@@ -73,7 +73,15 @@
 "appModel.followingUpstream" = "%1$@:%2$@（跟随原系统代理）";
 "appModel.installFailed" = "安装证书失败：%1$@";
 "appModel.invalidPort" = "端口必须在 1–65535 之间。";
-"appModel.portsOccupied" = "端口 %1$@–%2$@ 都已被占用，代理没有启动。";
+"appModel.portOccupied" = "端口 %1$@ 已被占用，代理未能启动。";
+"appModel.portOccupiedRetrying" = "端口 %1$@ 已被占用，%2$@ 秒后重试…";
+"appModel.portOccupiedTimedOut" = "端口 %1$@ 持续被占用（已重试 10 分钟），已放弃启动。";
+"appModel.portsOccupied" = "端口 %1$@–%2$@ 均已被占用，代理未能启动。";
+"appModel.portsOccupiedRetrying" = "端口 %1$@–%2$@ 均已被占用，%3$@ 秒后重试…";
+"appModel.portsOccupiedTimedOut" = "端口 %1$@–%2$@ 持续被占用（已重试 10 分钟），已放弃启动。";
+"appModel.spoolBusy" = "另一个实例正在使用缓存目录，代理未能启动。";
+"appModel.spoolBusyRetrying" = "另一个实例尚未退出，%1$@ 秒后重试…";
+"appModel.spoolBusyTimedOut" = "另一个实例持续占用缓存锁（已重试 10 分钟），已放弃启动。";
 "appModel.proxyNotRunning" = "代理没有在运行，无法开启系统代理。";
 "appModel.proxyRestored" = "系统代理已恢复原设置。";
 "appModel.removeTrustFailed" = "移除信任失败：%1$@";

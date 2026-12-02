@@ -36,7 +36,7 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var truncation: TruncationStyle = .tail
     public var autoOverrideSystemProxyAtLaunch = false
     public var autoStartRecordingAtLaunch = true
-    public var autoSelectAvailablePort = true
+    public var autoSelectAvailablePort = false
     /// Listen on every interface so phones and other devices on the network can use the proxy. Off by default.
     public var allowLANDevices = false
     public var upstreamMode: UpstreamMode = .automatic

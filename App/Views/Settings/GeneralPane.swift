@@ -106,10 +106,12 @@ struct ProxyPortEditor: View {
             Text(
                 appModel.listeningPort.map {
                     L10n.format("generalPane.currentListener", appModel.listenHost, String($0))
-                } ?? L10n.string("mainToolbar.proxyStopped")
+                } ?? L10n.string(appModel.isRetryingPortBind ? "mainToolbar.starting" : "mainToolbar.proxyStopped")
             )
             .font(.caption).foregroundStyle(.secondary)
-            if let error = appModel.portError { Text(error).font(.caption).foregroundStyle(.red) }
+            if let error = appModel.portError {
+                Text(error).font(.caption).foregroundStyle(appModel.isRetryingPortBind ? Palette.pendingColor : .red)
+            }
         }
         .onAppear { text = String(appModel.settings.port) }
         .onChange(of: appModel.settings.port) { text = String(appModel.settings.port) }
