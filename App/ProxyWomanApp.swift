@@ -1,3 +1,4 @@
+import AppCore
 import AppKit
 import Localization
 import SwiftUI
@@ -58,6 +59,7 @@ struct ProxyWomanApp: App {
     }
 
     override convenience init() {
+        ProcessFileDescriptorLimit.raiseIfNeeded()
         let runtime: AppRuntime
         switch AppRuntime.startupForThisProcess() {
         case .run(let decided):
