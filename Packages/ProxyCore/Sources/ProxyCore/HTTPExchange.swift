@@ -37,10 +37,40 @@ final class HTTPExchange {
     /// The rules frozen at admission; nil when rules are off for this exchange.
     private(set) var rules: ExchangeRuleSession?
     private let factsState = ExchangeFactsState()
+    /// Buffered prefix + FIFO tail for `PrefixThenStreamContinuation` after an early peek decision
+    /// or unknown-length / decompression overflow beyond `conditionBodyBytes`.
+    struct PrefixStream {
+        var source: ExactBodySource?
+        var offset: Int64 = 0
+        var busy = false
+        var task: Task<Void, Never>?
+        var write: EventLoopFuture<Void>?
+        var tail: [BodyTailPart]
+        var ended: Bool
+    }
+
+    /// Deferred `FlowRecorder.complete` while a Zero-Hold `StreamingBodyTap` finishes off-loop
+    /// after wire delivery has already completed with zero delay.
+    struct PendingCompletion {
+        var trailers: HTTPHeaders?
+        var includeRequestTap: Bool
+        var finalizeAfter: () -> Void
+    }
+
     /// The gate collecting a body (a full-body breakpoint, a body rewrite or a peek), at most one at a time.
     var bodyGate: (any ExchangeBodyGate)?
     var requestPeek = RequestPeek()
     var responsePeek = RequestPeek()
+    var requestPrefix: PrefixStream?
+    var responsePrefix: PrefixStream?
+    var requestTap: StreamingBodyTap?
+    var responseTap: StreamingBodyTap?
+    var requestTapFedPending = false
+    var deferredRequestTapPeek: BodyPeek?
+    var deferredResponseTapPeek: BodyPeek?
+    var pendingDeferredEvaluations = 0
+    var pendingCompletion: PendingCompletion?
+    private var detachedKeepAlive: HTTPExchange?
     private(set) var exactRequest: BreakpointBodyContinuation?
     private(set) var exactResponse: BreakpointBodyContinuation?
     private var exactRequestStream: UUID?
@@ -102,7 +132,7 @@ final class HTTPExchange {
     private(set) var lease: UpstreamLease?
     private var acquisition: UpstreamAcquisition?
     private var replay: RequestReplayBuffer?
-    private var pending: [HTTPClientRequestPart] = []
+    var pending: [HTTPClientRequestPart] = []
     private var pendingBytes = 0
     private var uploadDisposalTimer: Scheduled<Void>?
     var ruleDelay = RuleDelayState()
@@ -212,8 +242,11 @@ final class HTTPExchange {
             let source = ExchangeRuleSession.FactsSource.exchange(
                 connection: connection, clientVersion: downstream.version, state: factsState,
                 virtualClient: policy.virtualClient, comment: { [weak recorder] in recorder?.comment })
+            let runtime = connection.environment.bodyRuntime
+            let cache = provider.patternCache
             rules = ExchangeRuleSession(snapshot: published, hits: provider.hits, originalRequest: original,
-                                        provenance: provenance, factsSource: source)
+                                        provenance: provenance, factsSource: source,
+                                        limits: { runtime?.effectiveLimits ?? RulesLimits() }, cache: cache)
             if published.requirements.completion, let rules { recorder?.completionHook = rules.completion }
         }
         connection.whenForwardingAllowed { [weak self] in self?.sendPending(); self?.updateReading() }
@@ -242,6 +275,7 @@ final class HTTPExchange {
         do {
             defer { recordRuleProvenanceIfChanged(rules.provenance) }
             let decision = try decided?.get() ?? rules.prepareRequest(limits: rewriteLimits)
+            feedPendingToRequestTap()
             if scheduleRuleDelay(decision) { return }
             if decision.breakpoint != nil, connection.environment.breakpoints == nil {
                 throw ExchangeRuleFailure.unsupported("requestBreakpoint")
@@ -329,6 +363,7 @@ final class HTTPExchange {
                                            direction: .request)
             return false
         }
+        guard requestPrefix == nil else { return skip(.bodySkippedTooLarge) }
         let wire = requestHead.headers
         let sourceVersion = HTTPWireVersion(requestHead.version) ?? .http1_1
         let hasLength = wire.first(name: "content-length").flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
@@ -403,7 +438,7 @@ final class HTTPExchange {
             head.headers = HTTPHeaders(fields: fields)
             var decision = HTTPRequestDecision(head: head, target: remapped ? EffectiveRequestRoute.requestTarget(effective) : target)
             adoptPeekedRequest(.request(effective, headers: fields))
-            decision.allowsReplay = exactRequest == nil
+            decision.allowsReplay = exactRequest == nil && requestPrefix == nil
             decision.scheme = effective.scheme
             decision.remapped = remapped
             decision.finalResponseStage = { [weak self] head, resume in
@@ -430,6 +465,7 @@ final class HTTPExchange {
         let head = HTTPMessageHead.response(status: Int(original.status.code), reason: original.status.reasonPhrase,
                                             headers: original.headers.fields)
         let response = try decided?.get() ?? rules.prepareResponse(head, isLocalResponse: isLocal, limits: rewriteLimits)
+        flushDeferredResponseTapIfNeeded()
         if bodyGate is ExchangeBodyPeeker { bodyGate = nil }
         if !response.recordedRequestActions.isEmpty {
             // The request is on its way or done: these edit only what the session list shows (spec R8F2-6).
@@ -455,6 +491,11 @@ final class HTTPExchange {
         responseReplaced = true
         recorder?.discardOriginResponse()
         responsePeek.source?.cancel(); responsePeek.source = nil
+        responsePrefix?.task?.cancel()
+        responsePrefix?.source?.cancel()
+        responsePrefix = nil
+        responseTap?.cancel(); responseTap = nil
+        deferredResponseTapPeek = nil
         // The lease that delivered the origin's read batch is released next, so its read-complete never arrives: writes
         // of the replacement must not wait for it to flush.
         responseReadBatch = false
@@ -552,8 +593,8 @@ final class HTTPExchange {
         }
     }
 
-    /// The engineering limits of this run's exact bodies (the body rewrite cap and deadline).
-    var rewriteLimits: RulesLimits { connection.environment.bodyRuntime?.limits ?? RulesLimits() }
+    /// The engineering limits of this run's exact bodies (including live `conditionBodyBytes`).
+    var rewriteLimits: RulesLimits { connection.environment.bodyRuntime?.effectiveLimits ?? RulesLimits() }
 
     /// Collects the response body for the rule steps through the same staging route as a
     /// full-body breakpoint, then continues on the exact-body path with the rewritten (or original)
@@ -568,6 +609,7 @@ final class HTTPExchange {
             recordRuleProvenanceIfChanged(rules.provenance)
             resume(staged)
         }
+        guard responsePrefix == nil else { skip(.bodySkippedTooLarge); return }
         guard let io = bodyIO else { skip(.bodySkippedUnavailable); return }
         // The wire length of what arrives, as a full-body breakpoint counts it.
         var expected = original.headers.first(name: "content-length").flatMap(Int64.init)
@@ -657,7 +699,7 @@ final class HTTPExchange {
         coordinator.revoke(flowIDs: [id], reason: .cancelled)
     }
 
-    private func recordRuleProvenanceIfChanged(_ provenance: FlowProvenance) {
+    func recordRuleProvenanceIfChanged(_ provenance: FlowProvenance) {
         if let rules { recorder?.apply(rules.drainAnnotations()) }
         guard let matches = provenance.ruleMatches, matches.total > 0 || !matches.outcomes.isEmpty,
               provenance != lastRecordedRuleProvenance, let recorder else { return }
@@ -736,13 +778,24 @@ final class HTTPExchange {
         case .head: assertionFailure("request head already supplied at exchange creation")
         case .body(let buffer):
             recorder?.recordRequestBody(buffer)
+            if requestTapFedPending { requestTap?.tap(buffer) }
             if bodyGate?.direction == .request, bodyGate?.isCollecting == true { bodyGate?.append(buffer) }
+            else if requestPrefix != nil {
+                if buffer.readableBytes > 0 {
+                    requestPrefix?.tail.append(.body(ByteBuffer(bytes: buffer.readableBytesView)))
+                }
+            }
             else if forwardsRequest { send(.body(.byteBuffer(buffer))) }
         case .end(let trailers):
             guard !requestComplete else { return }
             requestComplete = true
             recorder?.finishRequest(trailers: trailers)
+            if requestTapFedPending { requestTap?.finish() }
             if bodyGate?.direction == .request, bodyGate?.isCollecting == true { bodyGate?.finishBody(trailers: trailers?.fields ?? []) }
+            else if requestPrefix != nil {
+                requestPrefix?.ended = true
+                requestPrefix?.tail.append(.end(trailers?.fields ?? []))
+            }
             else if forwardsRequest { send(.end(trailers)) }
             finishIfDone()
         }
@@ -830,7 +883,11 @@ final class HTTPExchange {
     }
     private func sendPending() {
         guard !terminal, connection.forwardingAllowed, let lease else { return }
-        if pending.isEmpty { pumpExact(direction: .request); return }
+        if pending.isEmpty {
+            pumpExact(direction: .request)
+            pumpPrefix(direction: .request)
+            return
+        }
         let parts = pending
         clearPending()
         for part in parts {
@@ -839,6 +896,7 @@ final class HTTPExchange {
         }
         if !requestReadBatch || parts.contains(where: { $0.isEnd }) { lease.flush() }
         pumpExact(direction: .request)
+        pumpPrefix(direction: .request)
     }
     @discardableResult
     private func write(_ part: HTTPClientRequestPart, lease: UpstreamLease) -> EventLoopFuture<Void> {
@@ -951,22 +1009,45 @@ final class HTTPExchange {
 
     func receiveResponse(_ part: HTTPClientResponsePart, attempt: Int) {
         guard !terminal, self.attempt == attempt, !responseComplete, let lease else { return }
-        if case .body(let buffer) = part { recorder?.recordResponseBody(buffer) }
+        if case .body(let buffer) = part {
+            recorder?.recordResponseBody(buffer)
+            responseTap?.tap(buffer)
+        }
         if responseStaging, bodyGate?.direction == .response, bodyGate?.isCollecting == true {
             switch part {
             case .body(let bytes): bodyGate?.append(bytes)
             case .end(let trailers):
                 collectedResponseTrailers = trailers
                 recorder?.finishOriginalResponse(trailers: trailers?.fields ?? [])
+                responseTap?.finish()
                 bodyGate?.finishBody(trailers: trailers?.fields ?? [])
             case .head: failBody(OwnedFileError(.lengthMismatch), direction: .response)
             }
             return
         }
+        if responsePrefix != nil {
+            switch part {
+            case .body(let bytes):
+                if bytes.readableBytes > 0 {
+                    responsePrefix?.tail.append(.body(ByteBuffer(bytes: bytes.readableBytesView)))
+                }
+            case .end(let trailers):
+                collectedResponseTrailers = trailers
+                recorder?.finishOriginalResponse(trailers: trailers?.fields ?? [])
+                responseTap?.finish()
+                responsePrefix?.ended = true
+                responsePrefix?.tail.append(.end(trailers?.fields ?? []))
+            case .head:
+                failBody(OwnedFileError(.lengthMismatch), direction: .response)
+            }
+            return
+        }
         if responseStaging {
+            if case .end = part { responseTap?.finish() }
             appendResponsePending(part)
             return
         }
+        if case .end = part { responseTap?.finish() }
         deliverResponse(part, lease: lease)
     }
 
@@ -995,8 +1076,11 @@ final class HTTPExchange {
                     self.responseStaging = false
                     self.writeResponseHead(staged, original: upstreamHead, interim: false, endStream: endStream, lease: lease)
                     if self.exactResponse != nil { self.pumpExact(direction: .response) }
+                    else if self.responsePrefix != nil { self.pumpPrefix(direction: .response) }
                     else { self.drainResponsePending() }
-                    if !self.terminal { self.lease?.setResponseReading(self.exactResponse == nil && self.downstream.isWritable) }
+                    if !self.terminal {
+                        self.lease?.setResponseReading(self.exactResponse == nil && self.responsePrefix == nil && self.downstream.isWritable)
+                    }
                 }
             } catch { failResponseStage(error) }
         case .body(let buffer):
@@ -1041,17 +1125,36 @@ final class HTTPExchange {
                 responseTrailers = trailers
                 completeDeliveredResponse()
             } else {
-                recorder?.complete(trailers: trailers)
                 self.lease = nil
                 lease.release(reusable: false)
                 replay = nil
                 forwardsRequest = false
                 clearPending()
-                if keepAlive { scheduleUploadDisposal(); updateReading() }
-                else {
+                responseTap?.finish()
+                if keepAlive {
+                    if hasPendingTapWork(includeRequestTap: false) {
+                        scheduleUploadDisposal(); updateReading()
+                        armPendingCompletion(trailers: trailers, includeRequestTap: false) { [weak self] in
+                            self?.finishIfDone()
+                        }
+                    } else {
+                        recorder?.complete(trailers: trailers)
+                        scheduleUploadDisposal(); updateReading()
+                    }
+                } else {
+                    requestTap?.cancel(); requestTap = nil
                     recorder?.finishRequest(complete: false)
-                    settle()
-                    finishDownstream(discardUpload: true)
+                    if hasPendingTapWork(includeRequestTap: false) {
+                        armPendingCompletion(trailers: trailers, includeRequestTap: false, finishDownstream: {
+                            self.finishDownstream(discardUpload: true)
+                        }) { [weak self] in
+                            self?.settle()
+                        }
+                    } else {
+                        recorder?.complete(trailers: trailers)
+                        settle()
+                        finishDownstream(discardUpload: true)
+                    }
                 }
             }
         }
@@ -1153,8 +1256,11 @@ final class HTTPExchange {
 
     func upstreamClosed(error: Error?, attempt: Int) {
         guard !terminal, self.attempt == attempt, !responseComplete else { return }
-        if responseStaging, (responseEndQueued || bodyGate?.receivedEnd == true), error == nil {
-            // An ordinary FIN after a fully decoded END cannot discard the paused response.
+        if ((responseStaging && (responseEndQueued || bodyGate?.receivedEnd == true))
+            || responsePrefix?.ended == true),
+           error == nil
+        {
+            // An ordinary FIN after a fully decoded END cannot discard the paused or prefix-draining response.
             // Retain the lease object for ordered delivery, but never return its socket to the pool.
             upstreamReusable = false
             return
@@ -1220,24 +1326,31 @@ final class HTTPExchange {
     func upstreamWritabilityChanged(_ writable: Bool, attempt: Int) {
         guard !terminal, self.attempt == attempt else { return }
         pumpExact(direction: .request)
+        pumpPrefix(direction: .request)
         updateReading()
     }
     func downstreamWritabilityChanged(_ writable: Bool) {
         guard !terminal else { return }
-        // A rewrite collecting the response reads on its own pace, independent of the client's
-        // writability (nothing is written downstream until it completes). A breakpoint keeps the
-        // reviewed behavior.
-        if responseStaging, let gate = bodyGate as? ExchangeBodyRewriter, gate.direction == .response, gate.isCollecting {
+        // Any collecting response gate (rewriter, streaming peeker, breakpoint) reads on its own
+        // pace, independent of the client's writability until collection finishes.
+        if responseStaging, let gate = bodyGate, gate.direction == .response, gate.isCollecting {
             lease?.setResponseReading(gate.canRead)
         } else {
-            lease?.setResponseReading(writable && !responseStaging)
+            lease?.setResponseReading(writable && !responseStaging && exactResponse == nil && responsePrefix == nil)
         }
-        if writable { readLocalResponse(); pumpExact(direction: .response) }
+        if writable {
+            readLocalResponse()
+            pumpExact(direction: .response)
+            pumpPrefix(direction: .response)
+        }
     }
     func updateReading() {
         guard !terminal else { return }
         if let gate = bodyGate, gate.direction == .request, gate.isCollecting {
             downstream.setRequestReading(gate.canRead); return
+        }
+        if requestPrefix != nil {
+            downstream.setRequestReading(false); return
         }
         downstream.setRequestReading(!forwardsRequest || requestComplete || (connection.forwardingAllowed && lease?.isWritable == true))
     }
@@ -1248,22 +1361,56 @@ final class HTTPExchange {
             if gate.direction == .request, !pending.isEmpty {
                 let parts = pending; clearPending()
                 for part in parts {
-                    switch part {
-                    case .body(.byteBuffer(let bytes)): gate.append(bytes)
-                    case .end(let fields): gate.finishBody(trailers: fields?.fields ?? [])
-                    default: break
+                    if self.bodyGate === gate, gate.isCollecting {
+                        switch part {
+                        case .body(.byteBuffer(let bytes)): gate.append(bytes)
+                        case .end(let fields): gate.finishBody(trailers: fields?.fields ?? [])
+                        default: break
+                        }
+                    } else if requestPrefix != nil {
+                        switch part {
+                        case .body(.byteBuffer(let bytes)):
+                            if bytes.readableBytes > 0 {
+                                requestPrefix?.tail.append(.body(ByteBuffer(bytes: bytes.readableBytesView)))
+                            }
+                        case .end(let fields):
+                            requestPrefix?.ended = true
+                            requestPrefix?.tail.append(.end(fields?.fields ?? []))
+                        default: break
+                        }
+                    } else if forwardsRequest {
+                        send(part)
                     }
                 }
             } else if gate.direction == .response, !responsePending.isEmpty {
                 let parts = responsePending; clearResponsePending()
                 for (part, _) in parts {
-                    switch part {
-                    case .body(let bytes): gate.append(bytes)
-                    case .end(let fields):
-                        collectedResponseTrailers = fields
-                        recorder?.finishOriginalResponse(trailers: fields?.fields ?? [])
-                        gate.finishBody(trailers: fields?.fields ?? [])
-                    default: break
+                    if self.bodyGate === gate, gate.isCollecting {
+                        switch part {
+                        case .body(let bytes): gate.append(bytes)
+                        case .end(let fields):
+                            collectedResponseTrailers = fields
+                            recorder?.finishOriginalResponse(trailers: fields?.fields ?? [])
+                            gate.finishBody(trailers: fields?.fields ?? [])
+                        default: break
+                        }
+                    } else if responsePrefix != nil {
+                        switch part {
+                        case .body(let bytes):
+                            if bytes.readableBytes > 0 {
+                                responsePrefix?.tail.append(.body(ByteBuffer(bytes: bytes.readableBytesView)))
+                            }
+                        case .end(let fields):
+                            collectedResponseTrailers = fields
+                            recorder?.finishOriginalResponse(trailers: fields?.fields ?? [])
+                            responsePrefix?.ended = true
+                            responsePrefix?.tail.append(.end(fields?.fields ?? []))
+                        default: break
+                        }
+                    } else if !responseStaging, let lease {
+                        deliverResponse(part, lease: lease)
+                    } else {
+                        appendResponsePending(part)
                     }
                 }
             }
@@ -1377,6 +1524,165 @@ final class HTTPExchange {
             }
         }
     }
+    /// `PrefixThenStreamContinuation`: pumps the spooled prefix from disk in bounded 64 KiB chunks
+    /// over the ordinary streaming translation path, drains any FIFO tail parts captured during
+    /// settlement, releases the prefix source, and resumes live pass-through reading.
+    private func pumpPrefix(direction: HTTPMessageDirection) {
+        guard !terminal else { return }
+        let isRequest = (direction == .request)
+        guard var prefix = isRequest ? requestPrefix : responsePrefix else { return }
+        if isRequest {
+            guard !prefix.busy, forwardsRequest, !uploadDiscardedByOrigin,
+                  connection.forwardingAllowed, let lease, lease.isWritable, upstreamRequestDestination != nil else { return }
+        } else {
+            guard !prefix.busy, !responseStaging, downstream.isWritable, downstreamResponseDestination != nil else { return }
+            if localSource != nil, (!localHeadWritten || localBusy) { return }
+        }
+
+        if !isRequest, !responseBodyAllowed {
+            let tail = prefix.tail
+            prefix.source?.cancel()
+            responsePrefix = nil
+            for part in tail {
+                if case .end(let trailers) = part {
+                    if let lease { deliverResponse(.end(trailers.isEmpty ? nil : HTTPHeaders(fields: trailers)), lease: lease) }
+                    else { endLocalResponse() }
+                    return
+                }
+            }
+            if localSource != nil { endLocalResponse() }
+            else if !terminal { lease?.setResponseReading(downstream.isWritable) }
+            return
+        }
+
+        if let source = prefix.source, prefix.offset < source.size {
+            guard let io = bodyIO else {
+                failBody(OwnedFileError(.cancelled), direction: direction)
+                return
+            }
+            let remaining = source.size - prefix.offset
+            let chunkLen = min(65_536, remaining)
+            let charge: OwnedFileReservation
+            do { charge = try io.budgets.reserve(category: .io, bytes: 2 * chunkLen) }
+            catch { failBody(error, direction: direction); return }
+
+            let offset = prefix.offset
+            prefix.busy = true
+            let promise = downstream.eventLoop.makePromise(of: Data.self)
+            let task = promise.completeWithTask { try await source.read(offset: offset, maxBytes: Int(chunkLen)) }
+            prefix.task = task
+            if isRequest { requestPrefix = prefix } else { responsePrefix = prefix }
+
+            promise.futureResult.assumeIsolated().whenComplete { [weak self] result in
+                guard let self, !self.terminal else { charge.release(); source.cancel(); return }
+                guard var current = isRequest ? self.requestPrefix : self.responsePrefix else {
+                    charge.release(); source.cancel(); return
+                }
+                current.task = nil
+                switch result {
+                case .failure(let error):
+                    charge.release()
+                    if isRequest { self.requestPrefix = current } else { self.responsePrefix = current }
+                    self.failBody(error, direction: direction)
+                case .success(let data):
+                    guard !data.isEmpty else {
+                        charge.release()
+                        if isRequest { self.requestPrefix = current } else { self.responsePrefix = current }
+                        self.failBody(OwnedFileError(.shortRead), direction: direction)
+                        return
+                    }
+                    let bytes = ByteBuffer(bytes: data)
+                    let writeFuture: EventLoopFuture<Void>
+                    if isRequest {
+                        guard let lease = self.lease, self.forwardsRequest, !self.uploadDiscardedByOrigin else {
+                            charge.release()
+                            current.busy = false
+                            self.requestPrefix = current
+                            return
+                        }
+                        writeFuture = self.write(.body(.byteBuffer(bytes)), lease: lease)
+                        lease.flush()
+                        current.offset += Int64(data.count)
+                    } else {
+                        let stream = self.localGeneratedStream ?? self.recorder?.responseStream
+                        writeFuture = self.writeDownstream(.body(.byteBuffer(bytes)), bodyStream: stream)
+                        self.lastClientWrite = writeFuture
+                        current.offset += Int64(data.count)
+                        self.downstream.flush()
+                    }
+                    current.write = writeFuture
+                    if isRequest { self.requestPrefix = current } else { self.responsePrefix = current }
+                    writeFuture.assumeIsolated().whenComplete { [weak self] writeResult in
+                        charge.release()
+                        guard let self, !self.terminal else { source.cancel(); return }
+                        guard var latest = isRequest ? self.requestPrefix : self.responsePrefix else {
+                            source.cancel(); return
+                        }
+                        latest.busy = false
+                        latest.write = nil
+                        if isRequest { self.requestPrefix = latest } else { self.responsePrefix = latest }
+                        if case .success = writeResult {
+                            self.pumpPrefix(direction: direction)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // Prefix source fully pumped: release file & budget immediately, drain FIFO tail, resume live streaming.
+        prefix.source?.cancel()
+        prefix.source = nil
+        let tail = prefix.tail
+        let ended = prefix.ended
+        if isRequest { requestPrefix = nil } else { responsePrefix = nil }
+
+        if isRequest {
+            for part in tail {
+                guard !terminal, forwardsRequest else { return }
+                switch part {
+                case .body(let bytes):
+                    if bytes.readableBytes > 0 { send(.body(.byteBuffer(bytes))) }
+                case .end(let trailers):
+                    send(.end(trailers.isEmpty ? nil : HTTPHeaders(fields: trailers)))
+                }
+            }
+            if !tail.isEmpty { lease?.flush() }
+            updateReading()
+        } else if let lease {
+            for part in tail {
+                guard !terminal, self.lease === lease else { return }
+                switch part {
+                case .body(let bytes):
+                    if bytes.readableBytes > 0 { deliverResponse(.body(bytes), lease: lease) }
+                case .end(let trailers):
+                    deliverResponse(.end(trailers.isEmpty ? nil : HTTPHeaders(fields: trailers)), lease: lease)
+                }
+            }
+            if !tail.isEmpty { downstream.flush() }
+            if !terminal && !responseComplete {
+                lease.setResponseReading(downstream.isWritable)
+            }
+        } else if localSource != nil {
+            drainLocalPrefixTail(tail, ended: ended)
+        }
+    }
+
+    private func drainLocalPrefixTail(_ tail: [BodyTailPart], ended: Bool) {
+        for part in tail {
+            guard !terminal else { return }
+            if case .body(let bytes) = part, bytes.readableBytes > 0 {
+                lastClientWrite = writeDownstream(.body(.byteBuffer(bytes)), bodyStream: localGeneratedStream)
+            }
+        }
+        if !tail.isEmpty { downstream.flush() }
+        if ended || localCollectionEnded {
+            endLocalResponse()
+        } else {
+            readLocalResponse()
+        }
+    }
+
     private func releaseExactBodies() {
         releaseRequestPeek()
         exactRequestTask?.cancel(); exactResponseTask?.cancel()
@@ -1387,6 +1693,16 @@ final class HTTPExchange {
             if let write = exactResponseWrite { write.whenComplete { _ in source.cancel() } } else { source.cancel() }
         }
         exactRequest = nil; exactResponse = nil
+        requestPrefix?.task?.cancel()
+        if let source = requestPrefix?.source {
+            if let write = requestPrefix?.write { write.whenComplete { _ in source.cancel() } } else { source.cancel() }
+        }
+        requestPrefix = nil
+        responsePrefix?.task?.cancel()
+        if let source = responsePrefix?.source {
+            if let write = responsePrefix?.write { write.whenComplete { _ in source.cancel() } } else { source.cancel() }
+        }
+        responsePrefix = nil
     }
     private var attached: Bool { (downstream as? HTTP1DownstreamResponseWriter)?.isAttached ?? true }
     /// The upstream cannot be used: always a 502 naming the effective upstream authority.
@@ -1427,6 +1743,7 @@ final class HTTPExchange {
         writeLocalFailure(status: status, code: code, message: message, reason: reason)
     }
     private func writeLocalFailure(status: HTTPResponseStatus, code: HTTPLocalFailureCode, message: String, reason: String? = nil) {
+        releaseBodyTaps()
         localFailure = code
         localFailureMessage = message
         var headers = HTTPHeaders()
@@ -1442,6 +1759,8 @@ final class HTTPExchange {
         cancelDirectoryResolution()
         dropBodyGate()
         releaseExactBodies()
+        responseTap?.cancel(); responseTap = nil
+        deferredResponseTapPeek = nil
         responseStaging = false
         clearResponsePending()
         replay = nil
@@ -1660,6 +1979,7 @@ final class HTTPExchange {
                                 guard let self, self.ownsLocal(source, generation: generation) else { return }
                                 self.localBusy = false
                                 if self.exactResponse != nil { self.pumpExact(direction: .response) }
+                                else if self.responsePrefix != nil { self.pumpPrefix(direction: .response) }
                                 else if self.responseBodyAllowed { self.readLocalResponse() }
                                 else { self.endLocalResponse() }
                             }
@@ -1673,10 +1993,12 @@ final class HTTPExchange {
     private func readLocalResponse() {
         let collecting = bodyGate?.direction == .response && bodyGate?.isCollecting == true
         guard !terminal, !responseComplete, (collecting || (!responseStaging && localHeadWritten)), let source = localSource,
-              !localCollectionEnded, exactResponse == nil, responsePeek.source == nil,
+              (!collecting || bodyGate?.canRead == true),
+              !localCollectionEnded, exactResponse == nil, responsePeek.source == nil, responsePrefix == nil,
               !localBusy, localRetry == nil, downstream.isWritable else { return }
         if collecting && !localCollectionBodyAllowed {
             localCollectionEnded = true
+            responseTap?.finish()
             bodyGate?.finishBody(trailers: [])
             return
         }
@@ -1695,12 +2017,17 @@ final class HTTPExchange {
                 guard let data else {
                     if collecting {
                         self.localCollectionEnded = true
+                        self.responseTap?.finish()
                         self.bodyGate?.finishBody(trailers: [])
-                    } else { self.endLocalResponse() }
+                    } else {
+                        self.responseTap?.finish()
+                        self.endLocalResponse()
+                    }
                     return
                 }
                 let bytes = ByteBuffer(bytes: data)
                 if let stream = self.localGeneratedStream { self.recorder?.recordGeneratedBody(bytes, stream: stream) }
+                self.responseTap?.tap(bytes)
                 if collecting { self.bodyGate?.append(bytes); return }
                 self.localBusy = true
                 let write = self.writeDownstream(.body(.byteBuffer(bytes)), bodyStream: self.localGeneratedStream)
@@ -1716,6 +2043,7 @@ final class HTTPExchange {
 
     private func endLocalResponse() {
         guard !terminal, !responseComplete else { return }
+        responseTap?.finish()
         // Arm completion after submission: a synchronous writer may settle before assignment.
         lastClientWrite = writeDownstream(.end(nil))
         guard !terminal else { return }
@@ -1791,27 +2119,85 @@ final class HTTPExchange {
         if localSource != nil {
             responseAwaitingWrites = false
             if let stream = localGeneratedStream { recorder?.finishGeneratedResponse(stream: stream, complete: true) }
-            recorder?.complete()
             releaseLocalSource()
             exactResponse?.source.cancel(); exactResponse = nil
-            if requestComplete { finishIfDone() }
-            else if downstream.version == .http2 { scheduleUploadDisposal(); updateReading() }
-            else {
-                recorder?.finishRequest(complete: false)
-                settle()
-                finishDownstream(discardUpload: true)
+            responseTap?.finish()
+            if requestComplete { requestTap?.finish() }
+            if hasPendingTapWork(includeRequestTap: requestComplete) {
+                if requestComplete {
+                    armPendingCompletion(trailers: nil, includeRequestTap: true, finishDownstream: {
+                        self.finishDownstream(discardUpload: false)
+                    }) { [weak self] in
+                        self?.settle()
+                    }
+                } else if downstream.version == .http2 {
+                    scheduleUploadDisposal(); updateReading()
+                    armPendingCompletion(trailers: nil, includeRequestTap: false) { [weak self] in
+                        self?.finishIfDone()
+                    }
+                } else {
+                    requestTap?.cancel(); requestTap = nil
+                    recorder?.finishRequest(complete: false)
+                    armPendingCompletion(trailers: nil, includeRequestTap: false, finishDownstream: {
+                        self.finishDownstream(discardUpload: true)
+                    }) { [weak self] in
+                        self?.settle()
+                    }
+                }
+            } else {
+                recorder?.complete()
+                if requestComplete { finishIfDone() }
+                else if downstream.version == .http2 { scheduleUploadDisposal(); updateReading() }
+                else {
+                    recorder?.finishRequest(complete: false)
+                    settle()
+                    finishDownstream(discardUpload: true)
+                }
             }
             return
         }
         guard let lease else { return }
         responseAwaitingWrites = false
-        recorder?.complete(trailers: collectedResponseTrailers ?? responseTrailers)
         exactResponse?.source.cancel(); exactResponse = nil
+        let trailers = collectedResponseTrailers ?? responseTrailers
         responseTrailers = nil
         self.lease = nil
         lease.release(reusable: upstreamReusable)
-        finishIfDone()
+        responseTap?.finish()
+        if requestComplete { requestTap?.finish() }
+        if hasPendingTapWork(includeRequestTap: requestComplete) {
+            armPendingCompletion(trailers: trailers, includeRequestTap: requestComplete, finishDownstream: {
+                self.finishDownstream(discardUpload: false)
+            }) { [weak self] in
+                self?.settle()
+            }
+        } else {
+            recorder?.complete(trailers: trailers)
+            finishIfDone()
+        }
     }
+
+    private func armPendingCompletion(
+        trailers: HTTPHeaders?,
+        includeRequestTap: Bool,
+        finishDownstream: (() -> Void)? = nil,
+        finalizeAfter: @escaping () -> Void
+    ) {
+        pendingCompletion = PendingCompletion(trailers: trailers, includeRequestTap: includeRequestTap, finalizeAfter: finalizeAfter)
+        detachedKeepAlive = self
+        finishDownstream?()
+        tryFinishPendingCompletion()
+    }
+
+    func tryFinishPendingCompletion() {
+        guard !terminal, let pending = pendingCompletion else { return }
+        guard !hasPendingTapWork(includeRequestTap: pending.includeRequestTap) else { return }
+        pendingCompletion = nil
+        recorder?.complete(trailers: pending.trailers)
+        pending.finalizeAfter()
+        if !terminal { detachedKeepAlive = nil }
+    }
+
     /// A virtual client stops submitting a request body that no longer goes anywhere: a final
     /// response was completely delivered and the upload is not forwarded any more, so the unsent
     /// rest is disposed of now (the HTTP/2 upload-disposal timer's job, without its grace) and the
@@ -1820,14 +2206,14 @@ final class HTTPExchange {
     func disposeUnneededUpload() -> Bool {
         downstream.eventLoop.preconditionInEventLoop()
         guard !terminal, responseComplete, !requestComplete, !forwardsRequest, !upgrading,
-              !responseAwaitingWrites, pendingDownstreamWrites == 0 else { return false }
+              !responseAwaitingWrites, pendingDownstreamWrites == 0, pendingCompletion == nil else { return false }
         recorder?.finishRequest(complete: false)
         settle()
         finishDownstream(discardUpload: true)
         return true
     }
     private func finishIfDone() {
-        guard !terminal, requestComplete, responseComplete, !responseAwaitingWrites else { return }
+        guard !terminal, requestComplete, responseComplete, !responseAwaitingWrites, pendingCompletion == nil else { return }
         settle()
         finishDownstream(discardUpload: false)
     }
@@ -1847,6 +2233,9 @@ final class HTTPExchange {
     private func settle() {
         dropBodyGate()
         releaseExactBodies()
+        releaseBodyTaps()
+        pendingCompletion = nil
+        detachedKeepAlive = nil
         responseStaging = false
         clearResponsePending()
         // Whatever of the request was not accepted by now never will be: an early response, a
@@ -1870,6 +2259,12 @@ final class HTTPExchange {
     /// `closing` replaces the abort with a rule's close of the response side (D15).
     func cancel(reason: String, closing: RulesEngine.CloseMode? = nil) {
         guard !terminal else { return }
+        if pendingCompletion != nil, closing == nil {
+            // Wire delivery already completed; only the off-loop observation tap is finishing before
+            // `recorder.complete()`. Detach from connection so client disconnect never fails the flow.
+            connection.unregister(self)
+            return
+        }
         if closing != nil { localFailure = .ruleClosed; localFailureMessage = reason }
         recorder?.fail(reason)
         closeDownstreamBoundaryAfterLastWrite()

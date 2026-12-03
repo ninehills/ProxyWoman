@@ -132,10 +132,21 @@ public final class ExactBodySpool: @unchecked Sendable {
     /// Completes the body. A known length must match exactly; a short or missing body fails.
     /// `trailers` is the end proof carried with the source.
     public func finish(trailers: [HeaderField]) -> EventLoopFuture<ExactBodySource> {
+        finishInternal(trailers: trailers, requireExactExpectedLength: true)
+    }
+
+    /// Seals whatever bytes have been written so far into an `ExactBodySource`, even when fewer
+    /// than `expectedLength` bytes arrived (used when a streaming peek decides early or spills an
+    /// overflow prefix).
+    public func finishPrefix(trailers: [HeaderField] = []) -> EventLoopFuture<ExactBodySource> {
+        finishInternal(trailers: trailers, requireExactExpectedLength: false)
+    }
+
+    private func finishInternal(trailers: [HeaderField], requireExactExpectedLength: Bool) -> EventLoopFuture<ExactBodySource> {
         io.eventLoop.preconditionInEventLoop()
         guard case .open = phase else { return io.eventLoop.makeFailedFuture(currentError) }
         guard !inFlight else { return io.eventLoop.makeFailedFuture(OwnedFileError(.operationInFlight)) }
-        if let expectedLength, written != expectedLength { return fail(OwnedFileError(.lengthMismatch)) }
+        if requireExactExpectedLength, let expectedLength, written != expectedLength { return fail(OwnedFileError(.lengthMismatch)) }
         phase = .finishing
         inFlight = true
         let existing = descriptor, id = self.id, directory = io.directory, size = written, beforeFinish = io.hooks.beforeFinish

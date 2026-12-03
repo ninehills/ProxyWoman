@@ -314,6 +314,11 @@ public final class ProxyServer: Sendable {
         traffic.totals
     }
 
+    /// Updates `conditionBodyBytes` for live exchanges (including keep-alive connections) without restarting the server.
+    public func updateConditionBodyBytes(_ bytes: Int) {
+        bodyRuntime.updateConditionBodyBytes(bytes)
+    }
+
     private func bind(
         _ configuration: ProxyConfiguration, group: MultiThreadedEventLoopGroup, clientLookup: ClientLookupBatcher,
         connections: ProxyRunConnections, webSockets: WebSocketCaptureCoordinator, fileIOPool: NIOThreadPool

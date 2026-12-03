@@ -146,7 +146,8 @@ public enum SettingsMetrics {
         "appearancePane.fontSizeLabel", "appearancePane.bodyTabsLabel", "appearancePane.otherLabel",
         "generalPane.contentLayoutLabel", "generalPane.menuBarLabel", "generalPane.truncationLabel",
         "generalPane.behaviorLabel", "generalPane.languageLabel", "privacyPane.dataCollectionLabel",
-        "advancedPane.setupLabel", "advancedPane.recordingLabel", "advancedPane.terminalLabel", "toolsPane.copyFormatLabel",
+        "advancedPane.setupLabel", "advancedPane.recordingLabel", "advancedPane.ruleBodyLimitLabel",
+        "advancedPane.terminalLabel", "toolsPane.copyFormatLabel",
     ]
 
     /// Wide enough for the longest title on one line, so a title never wraps under its own row.

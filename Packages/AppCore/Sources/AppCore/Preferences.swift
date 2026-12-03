@@ -29,6 +29,9 @@ public struct ManualUpstream: Codable, Equatable, Sendable {
 /// 所有界面偏好。解码时缺失的键使用默认值，后续新增字段不会让旧数据失效。
 public struct Preferences: Codable, Equatable, Sendable {
     public static let fontSizeRange = 10...18
+    public static let conditionBodyLimitMiBRange = 1...50
+    public static let conditionBodyLimitMiBPresets: [Int] = [1, 8, 25, 50]
+    public static let defaultConditionBodyLimitMiB = 50
 
     public var theme: ThemeMode = .light
     public var contentLayout: ContentLayout = .horizontal
@@ -70,6 +73,15 @@ public struct Preferences: Codable, Equatable, Sendable {
     public var showCommentColumn = false
     /// Right-hand inspector of the main window: width, collapsed, tab, source bar.
     public var inspector = InspectorLayout()
+    /// Maximum request/response body size scanned by rule conditions, in MiB; clamped to `conditionBodyLimitMiBRange`.
+    public var conditionBodyLimitMiB: Int = Preferences.defaultConditionBodyLimitMiB {
+        didSet {
+            let clamped = Self.clampConditionBodyLimitMiB(conditionBodyLimitMiB)
+            if clamped != conditionBodyLimitMiB { conditionBodyLimitMiB = clamped }
+        }
+    }
+    /// `conditionBodyLimitMiB` converted to bytes for `RulesLimits.conditionBodyBytes`.
+    public var conditionBodyBytes: Int { conditionBodyLimitMiB * 1_048_576 }
 
     public init() {}
 
@@ -97,13 +109,17 @@ public struct Preferences: Codable, Equatable, Sendable {
         min(max(value, fontSizeRange.lowerBound), fontSizeRange.upperBound)
     }
 
+    public static func clampConditionBodyLimitMiB(_ value: Int) -> Int {
+        min(max(value, conditionBodyLimitMiBRange.lowerBound), conditionBodyLimitMiBRange.upperBound)
+    }
+
     private enum CodingKeys: String, CodingKey {
         case theme, contentLayout, showMenuBarIcon, truncation, autoOverrideSystemProxyAtLaunch
         case autoStartRecordingAtLaunch, autoSelectAvailablePort, alertOnQuit, fontSize, monospaced
         case wordWrap, showInvisibles, zebraRows, showResourceUsage, use24HourTime, fullTimeFormat
         case autoRemoveOldRequests, copyFormat, copyAddsProxy, copyPreservesOriginalHeaders
         case pinnedApps, pinnedHosts, rulesEnabled, showCommentColumn, inspector
-        case allowLANDevices, upstreamMode, manualUpstream, systemBypassDomains
+        case allowLANDevices, upstreamMode, manualUpstream, systemBypassDomains, conditionBodyLimitMiB
     }
 
     public init(from decoder: Decoder) throws {
@@ -141,5 +157,6 @@ public struct Preferences: Codable, Equatable, Sendable {
         try read(.upstreamMode, into: \.upstreamMode)
         try read(.manualUpstream, into: \.manualUpstream)
         try read(.systemBypassDomains, into: \.systemBypassDomains)
+        try read(.conditionBodyLimitMiB, into: \.conditionBodyLimitMiB)
     }
 }

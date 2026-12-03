@@ -150,6 +150,8 @@ struct RepeatSheetRequest: Identifiable {
     }
 
     @ObservationIgnored private let server: ProxyServer
+    /// Live condition body matching byte limit shared with `executeRunner`'s `@Sendable` environment factory.
+    @ObservationIgnored private let conditionBodyBytesLock: OSAllocatedUnfairLock<Int>
     /// nil in an isolated launch: no `networksetup` read or write ever happens.
     @ObservationIgnored private let systemProxy: SystemProxyCoordinator?
     /// nil in an isolated launch: no keychain or trust-settings access ever happens.
@@ -185,8 +187,14 @@ struct RepeatSheetRequest: Identifiable {
 
         let layout = runtime.layout
         let bodies = layout.bodies
-        let rulesLimits = RulesLimits()
+        let rulesLimits: RulesLimits = {
+            var limits = RulesLimits()
+            limits.conditionBodyBytes = settings.preferences.conditionBodyBytes
+            return limits
+        }()
         self.rulesLimits = rulesLimits
+        let conditionBodyBytesLock = OSAllocatedUnfairLock(initialState: rulesLimits.conditionBodyBytes)
+        self.conditionBodyBytesLock = conditionBodyBytesLock
         let budgets = OwnedFileBudgets(limits: rulesLimits)
         ownedFileBudgets = budgets
         let managedAssets = ManagedAssetStore(
@@ -279,6 +287,7 @@ struct RepeatSheetRequest: Identifiable {
             rules: rulesRepository.provider, assets: managedAssets, breakpoints: breakpoints,
             breakpointSpoolDirectory: breakpointSpool, traffic: trafficProvider)
         self.server = server
+        server.updateConditionBodyBytes(rulesLimits.conditionBodyBytes)
         composeClient = ProxyComposeClient(service: server.compose)
         composeFiles = ManagedComposeFiles(store: managedAssets)
         let workspaceClient = composeClient
@@ -293,9 +302,11 @@ struct RepeatSheetRequest: Identifiable {
         let provider = rulesRepository.provider
         executeRunner = ExecuteRunner(
             store: store, snapshot: { provider.current() },
-            environment: { [store, managedAssets, rulesLimits] in
-                ExecuteEnvironment(
-                    assets: managedAssets, limits: rulesLimits, cache: PatternCache(), makeBody: { store.makeManagedBody($0) })
+            environment: { [store, managedAssets, rulesLimits, conditionBodyBytesLock] in
+                var limits = rulesLimits
+                limits.conditionBodyBytes = conditionBodyBytesLock.withLock { $0 }
+                return ExecuteEnvironment(
+                    assets: managedAssets, limits: limits, cache: PatternCache(), makeBody: { store.makeManagedBody($0) })
             })
         systemProxy = runtime.systemProxyRunner.map {
             SystemProxyCoordinator(controller: SystemProxyController(runner: $0, backupURL: layout.proxyBackup))
@@ -473,6 +484,31 @@ struct RepeatSheetRequest: Identifiable {
         guard policy != settings.decryption else { return }
         settings.decryption = policy
         server.updateConfiguration { [policy] in $0.decryption = policy }
+    }
+
+    /// Current rule limits reflecting the live condition body matching limit preference.
+    var currentRulesLimits: RulesLimits {
+        var limits = rulesLimits
+        limits.conditionBodyBytes = settings.preferences.conditionBodyBytes
+        return limits
+    }
+
+    /// Updates the maximum request/response body size scanned by rule conditions (in MiB),
+    /// persisting the preference and propagating the new byte cap to live proxy and Execute runs.
+    func setConditionBodyLimitMiB(_ mib: Int) {
+        let clamped = Preferences.clampConditionBodyLimitMiB(mib)
+        if settings.preferences.conditionBodyLimitMiB != clamped {
+            settings.preferences.conditionBodyLimitMiB = clamped
+        }
+        let bytes = settings.preferences.conditionBodyBytes
+        let changed = conditionBodyBytesLock.withLock { current -> Bool in
+            guard current != bytes else { return false }
+            current = bytes
+            return true
+        }
+        if changed {
+            server.updateConditionBodyBytes(bytes)
+        }
     }
 
     private func enqueueServerWork(_ work: @escaping @MainActor (AppModel) async -> Void) async {

@@ -7,6 +7,11 @@ import RulesEngine
 /// Event-loop confined adapter. Batched decoder callbacks are copied only after charging the
 /// shared I/O budget. Staging plus the spool's one bounded copy never exceeds one MiB.
 final class BreakpointBodyCollector {
+    private struct EndRequest {
+        var trailers: [HeaderField]
+        var prefix: Bool
+        var promise: EventLoopPromise<ExactBodySource>
+    }
     private let io: BodyFileIO
     private let spool: ExactBodySpool
     private var queue: [(ByteBuffer, OwnedFileReservation, EventLoopPromise<Void>)] = []
@@ -14,8 +19,9 @@ final class BreakpointBodyCollector {
     private var busy = false
     private var stopped = false
     private var finishing = false
-    private var end: ([HeaderField], EventLoopPromise<ExactBodySource>)?
+    private var end: EndRequest?
     private var received: Int64 = 0
+    var receivedBytes: Int64 { received }
     var canRead: Bool { !stopped && !busy && queue.isEmpty && end == nil }
     init(expectedLength: Int64?, io: BodyFileIO) throws {
         self.io = io
@@ -44,7 +50,17 @@ final class BreakpointBodyCollector {
         io.eventLoop.preconditionInEventLoop()
         guard !stopped, end == nil else { return io.eventLoop.makeFailedFuture(OwnedFileError(.cancelled)) }
         let promise = io.eventLoop.makePromise(of: ExactBodySource.self)
-        end = (trailers, promise)
+        end = EndRequest(trailers: trailers, prefix: false, promise: promise)
+        pump()
+        return promise.futureResult
+    }
+    /// Stops accepting new appends, flushes every chunk already accepted into the spool so zero
+    /// wire bytes are lost, and seals the prefix into an `ExactBodySource`.
+    func finishPrefix(trailers: [HeaderField] = []) -> EventLoopFuture<ExactBodySource> {
+        io.eventLoop.preconditionInEventLoop()
+        guard !stopped, end == nil else { return io.eventLoop.makeFailedFuture(OwnedFileError(.cancelled)) }
+        let promise = io.eventLoop.makePromise(of: ExactBodySource.self)
+        end = EndRequest(trailers: trailers, prefix: true, promise: promise)
         pump()
         return promise.futureResult
     }
@@ -54,11 +70,12 @@ final class BreakpointBodyCollector {
             guard let end else { return }
             busy = true
             finishing = true
-            spool.finish(trailers: end.0).assumeIsolated().whenComplete { result in
+            let future = end.prefix ? spool.finishPrefix(trailers: end.trailers) : spool.finish(trailers: end.trailers)
+            future.assumeIsolated().whenComplete { result in
                 self.busy = false
                 self.end = nil
                 self.stopped = true
-                end.1.completeWith(result)
+                end.promise.completeWith(result)
             }
             return
         }
@@ -93,7 +110,7 @@ final class BreakpointBodyCollector {
         for entry in queue { entry.1.release(); entry.2.fail(error) }
         queue.removeAll(); staged = 0
         // A finish already handed to the spool owns its promise until its file work settles.
-        if !finishing { end?.1.fail(error); end = nil }
+        if !finishing { end?.promise.fail(error); end = nil }
     }
 }
 

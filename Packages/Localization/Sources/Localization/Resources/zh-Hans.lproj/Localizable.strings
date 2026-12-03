@@ -1,4 +1,7 @@
 // Simplified Chinese is the production fallback. Keep semantic keys stable.
+"advancedPane.conditionBodyLimit" = "正文条件大小上限";
+"advancedPane.conditionBodyLimitHelp" = "控制规则的请求/响应正文条件最多扫描的正文大小。扫描按流式方式分块读取，保持常量内存占用；超过该上限的正文会跳过匹配。";
+"advancedPane.conditionBodyLimitOption" = "%1$ld MiB";
 "advancedPane.copied" = "已复制";
 "advancedPane.copyTerminalProxy" = "复制终端代理命令";
 "advancedPane.deleteOldFlows" = "自动删除旧请求（始终开启）";
@@ -11,6 +14,7 @@
 "advancedPane.recordingLabel" = "抓包：";
 "advancedPane.restoreProxy" = "关闭或退出时恢复原来的 HTTP/HTTPS 代理";
 "advancedPane.restoreProxyExplanation" = "始终开启。App 崩溃后，下次启动也会自动恢复。";
+"advancedPane.ruleBodyLimitLabel" = "规则匹配：";
 "advancedPane.setupHelp" = "通过 networksetup 设置，需要时请求管理员授权";
 "advancedPane.setupLabel" = "设置方式：";
 "advancedPane.terminalLabel" = "终端：";
@@ -290,7 +294,7 @@
 "sslProxyingList.removeSelection" = "移除选中项";
 "sslProxyingList.sslHelp" = "SSL 代理说明";
 "sslProxyingList.sslListHelp" = "默认解密所有域名；排除列表中已勾选的域名不解密。更改只影响新连接。";
-"settings.page.advanced.keywords" = "系统代理 networksetup 授权 原代理 恢复 自动删除 旧请求 缓存 上限 终端 命令";
+"settings.page.advanced.keywords" = "系统代理 networksetup 授权 原代理 恢复 自动删除 旧请求 缓存 上限 规则匹配 正文条件 大小上限 终端 命令";
 "settings.page.advanced.title" = "高级";
 "settings.page.appearance.keywords" = "字号 字体 等宽 自动换行 不可见字符 行背景 资源占用 时间 日期 时区 主题 深色 浅色 恢复默认";
 "settings.page.appearance.title" = "外观";
@@ -1280,7 +1284,7 @@
 "rules.conditionSummary.separator" = "；";
 "ruleOutcome.unknownSize" = "规则「%1$@」有一个条件无法判断：报文的大小未知。";
 "ruleOutcome.appUnknown" = "规则「%1$@」有一个条件无法判断：还没查到发起这个请求的应用。";
-"ruleOutcome.bodyTooLarge" = "规则「%1$@」有一个条件无法判断：正文超过 1 MiB，没有读取。";
+"ruleOutcome.bodyTooLarge" = "规则「%1$@」有一个条件无法判断：正文超过大小上限，没有读取。";
 "ruleOutcome.bodySkippedOnDisk" = "规则「%1$@」有一个条件无法判断：正文已存到磁盘，没有读取。";
 "ruleOutcome.bodySkippedStreaming" = "规则「%1$@」有一个条件无法判断：正文是流式或长度未知，没有读取。";
 

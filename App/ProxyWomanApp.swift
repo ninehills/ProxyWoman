@@ -21,7 +21,10 @@ struct ProxyWomanApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         // The rule editor: one window over the app-lifetime session, so closing it loses no edit; opened only by the user.
         Window(L10n.string("rules.editor2.title.edit"), id: Self.ruleEditorWindowID) {
-            RuleEditorWindow(session: delegate.model.ruleEditorSession, store: delegate.model.store, flowList: delegate.flowList)
+            let model = delegate.model
+            RuleEditorWindow(
+                session: model.ruleEditorSession, store: model.store, flowList: delegate.flowList,
+                limits: { model.currentRulesLimits })
         }
         .defaultSize(width: 1350, height: 750)
         MenuBarExtra(

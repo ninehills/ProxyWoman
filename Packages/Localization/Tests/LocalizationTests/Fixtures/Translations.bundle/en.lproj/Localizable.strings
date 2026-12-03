@@ -862,7 +862,7 @@
 "rules.conditionSummary.separator" = "; ";
 "ruleOutcome.unknownSize" = "Rule “%1$@” has a condition that could not be judged: the size of the message is unknown.";
 "ruleOutcome.appUnknown" = "Rule “%1$@” has a condition that could not be judged: the app that made this request is not known yet.";
-"ruleOutcome.bodyTooLarge" = "Rule “%1$@” has a condition that could not be judged: the body is over 1 MiB and was not read.";
+"ruleOutcome.bodyTooLarge" = "Rule “%1$@” has a condition that could not be judged: the body exceeds the size limit and was not read.";
 "ruleOutcome.bodySkippedOnDisk" = "Rule “%1$@” has a condition that could not be judged: the body is stored on disk and was not read.";
 "ruleOutcome.bodySkippedStreaming" = "Rule “%1$@” has a condition that could not be judged: the body is streamed or of unknown length and was not read.";
 

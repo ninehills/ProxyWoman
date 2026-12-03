@@ -69,6 +69,74 @@ public struct FlowOriginals: Sendable {
             }
             return BodyPeek.decode(data, headers: headers, limits: limits)
         }
+
+        /// Evaluates `plan` directly over this body via a revocable `HTTPBodyReadLease` in constant
+        /// memory, without materializing the full body unless `materializeWithinRewriteCap` is true
+        /// and the body fits within `limits.rewriteBodyBytes`.
+        public func evaluate(
+            headers: [HeaderField],
+            plan: BodyMatchPlan,
+            allowDisk: Bool,
+            limits: RulesLimits,
+            cache: PatternCache = .shared,
+            materializeWithinRewriteCap: Bool = false,
+            allowEarlyExit: Bool = true,
+            isCancelled: @Sendable () -> Bool = { false }
+        ) -> BodyPeek {
+            let reference: BodyRef
+            let count: Int
+            if let slice {
+                switch state {
+                case .complete: break
+                case .truncated: return .skipped(.bodyTooLarge)
+                case .pending, .incomplete, .unavailable: return .skipped(.bodySkippedStreaming)
+                }
+                reference = slice.ref
+                count = slice.count
+            } else if let legacy {
+                if legacyTruncated { return .skipped(.bodyTooLarge) }
+                reference = legacy
+                count = legacy.size
+            } else {
+                return state == .complete ? .empty : .skipped(.bodySkippedStreaming)
+            }
+            guard count > 0 else { return .empty }
+            if !allowDisk {
+                switch reference {
+                case .file: return .skipped(.bodySkippedOnDisk)
+                case .managed(let handle) where handle.isOnDisk: return .skipped(.bodySkippedOnDisk)
+                case .memory, .managed: break
+                }
+            }
+            guard count <= limits.conditionBodyBytes else { return .skipped(.bodyTooLarge) }
+            let lease: HTTPBodyReadLease
+            let clampedOffset: Int
+            let clampedCount: Int
+            do {
+                if let slice {
+                    (lease, clampedOffset, clampedCount) = try slice.openReadLease()
+                } else {
+                    lease = try reference.openReadLease()
+                    clampedOffset = 0
+                    clampedCount = min(max(0, count), lease.size)
+                }
+            } catch {
+                return .skipped(.bodySkippedUnavailable)
+            }
+            defer { lease.cancel() }
+            return StreamingBodyEvaluator.evaluate(
+                lease: lease,
+                offset: clampedOffset,
+                count: clampedCount,
+                headers: headers,
+                plan: plan,
+                limits: limits,
+                cache: cache,
+                materializeWithinRewriteCap: materializeWithinRewriteCap,
+                allowEarlyExit: allowEarlyExit,
+                isCancelled: isCancelled
+            )
+        }
     }
 
     public struct Message: Sendable {

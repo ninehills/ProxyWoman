@@ -123,7 +123,7 @@ private func matches(_ outcomes: [RuleOutcome]) -> RuleMatchSummary {
         let cases: [(RuleOutcomeCode, String, String)] = [
             (.unknownSize, "ruleOutcome.unknownSize", "规则「Fix price」有一个条件无法判断：报文的大小未知。"),
             (.appUnknown, "ruleOutcome.appUnknown", "规则「Fix price」有一个条件无法判断：还没查到发起这个请求的应用。"),
-            (.bodyTooLarge, "ruleOutcome.bodyTooLarge", "规则「Fix price」有一个条件无法判断：正文超过 1 MiB，没有读取。"),
+            (.bodyTooLarge, "ruleOutcome.bodyTooLarge", "规则「Fix price」有一个条件无法判断：正文超过大小上限，没有读取。"),
             (.bodySkippedOnDisk, "ruleOutcome.bodySkippedOnDisk", "规则「Fix price」有一个条件无法判断：正文已存到磁盘，没有读取。"),
             (.bodySkippedStreaming, "ruleOutcome.bodySkippedStreaming", "规则「Fix price」有一个条件无法判断：正文是流式或长度未知，没有读取。"),
         ]

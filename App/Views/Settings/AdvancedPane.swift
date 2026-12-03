@@ -12,6 +12,13 @@ struct AdvancedPane: View {
         TerminalProxyCommand.exportLine(
             host: appModel.listenHost, port: appModel.listeningPort ?? appModel.settings.port)
     }
+    private var conditionBodyLimitOptions: [Int] {
+        let current = appModel.settings.preferences.conditionBodyLimitMiB
+        if Preferences.conditionBodyLimitMiBPresets.contains(current) {
+            return Preferences.conditionBodyLimitMiBPresets
+        }
+        return (Preferences.conditionBodyLimitMiBPresets + [current]).sorted()
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             GroupBox(L10n.string("appCommands.systemProxy")) {
@@ -41,6 +48,28 @@ struct AdvancedPane: View {
                 .font(.caption).foregroundStyle(.secondary)
                 Text(L10n.string("advancedPane.deletionLimitsHelp")).font(.caption).foregroundStyle(.secondary)
                 Button(L10n.string("advancedPane.editAction")) {}.disabled(true)
+            }
+            SettingsRow(title: L10n.string("advancedPane.ruleBodyLimitLabel")) {
+                HStack(spacing: 8) {
+                    Text(L10n.string("advancedPane.conditionBodyLimit"))
+                    Picker(
+                        L10n.string("advancedPane.conditionBodyLimit"),
+                        selection: Binding(
+                            get: { appModel.settings.preferences.conditionBodyLimitMiB },
+                            set: { appModel.setConditionBodyLimitMiB($0) }
+                        )
+                    ) {
+                        ForEach(conditionBodyLimitOptions, id: \.self) { mib in
+                            Text(L10n.format("advancedPane.conditionBodyLimitOption", mib)).tag(mib)
+                        }
+                    }
+                    .labelsHidden()
+                    .fixedSize()
+                }
+                Text(L10n.string("advancedPane.conditionBodyLimitHelp"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             SettingsRow(title: L10n.string("advancedPane.terminalLabel")) {
                 Button(copied ? L10n.string("advancedPane.copied") : L10n.string("advancedPane.copyTerminalProxy")) {

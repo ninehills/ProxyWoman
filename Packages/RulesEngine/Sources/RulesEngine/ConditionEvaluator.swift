@@ -98,6 +98,12 @@ enum ConditionEvaluator {
         if row.field == .magicString { return magicString(row, input, allowance: allowance, cache: cache) }
         let name = (row.name?.isEmpty ?? true) ? nil : row.name
         guard ConditionOperator.allowed(for: row.field, name: name).contains(row.op) else { return .unreadable }
+        if row.field == .requestBody || row.field == .responseBody {
+            let peek = (row.field == .requestBody) ? input.requestBody : input.responseBody
+            if case .evaluated(let report) = peek {
+                return evaluatePrecomputedBody(row, report: report)
+            }
+        }
         if row.op == .isEmpty || row.op == .isNotEmpty, case .number = row.field.valueKind(name: name) {
             // A number that is not there (no response, size unknown) is empty; one that is, is not.
             switch value(of: row, name: name, input) {
@@ -239,6 +245,24 @@ enum ConditionEvaluator {
         }
     }
 
+    /// Looks up a precomputed streaming body predicate in O(1), inverting for negated operators.
+    private static func evaluatePrecomputedBody(_ row: ConditionRow, report: BodyPredicateReport) -> RowResult {
+        guard let key = BodyPredicateKey(row: row) else { return .unreadable }
+        guard let result = report.results[key] else { return .unknown(nil) }
+        let negated: Bool
+        switch row.op {
+        case .notContains, .notEquals, .isNotEmpty: negated = true
+        default: negated = false
+        }
+        switch result {
+        case .matched: return negated ? .noMatch : .matched
+        case .noMatch: return negated ? .matched : .noMatch
+        case .timedOut: return .problem(.patternTimedOut)
+        case .disabled: return .problem(.patternDisabled)
+        case .unreadable: return .unreadable
+        }
+    }
+
     private static func equality(_ op: ConditionOperator, _ equal: Bool) -> Bool? {
         switch op {
         case .equals: equal
@@ -374,6 +398,7 @@ enum ConditionEvaluator {
         case .notCollected: .unknown(nil)
         case .empty: .text("")
         case .text(let text), .readOnlyText(let text): .text(text)
+        case .evaluated: .unknown(nil) // Handled in O(1) by `evaluatePrecomputedBody` before `value(of:)`.
         case .skipped(let code): .unknown(code)
         }
     }

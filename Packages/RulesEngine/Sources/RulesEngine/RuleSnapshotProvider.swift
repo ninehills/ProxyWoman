@@ -39,8 +39,10 @@ public final class RuleSnapshotProvider: Sendable {
     /// Starts with `initial` (empty: rules disabled) until a repository load or save publishes.
     public init(_ initial: RuleSnapshot = RuleSnapshot(revision: 0, rules: []), patternCache: PatternCache = .shared) {
         _ = initial.evaluationOrder
-        _ = initial.requirements
-        state = OSAllocatedUnfairLock(initialState: State(snapshot: initial, connect: initial.requirements.connect))
+        let reqs = initial.requirements
+        if reqs.requestBody { _ = initial.bodyMatchPlan(for: .request) }
+        if reqs.responseBody { _ = initial.bodyMatchPlan(for: .response) }
+        state = OSAllocatedUnfairLock(initialState: State(snapshot: initial, connect: reqs.connect))
         self.patternCache = patternCache
     }
 
@@ -101,7 +103,10 @@ public final class RuleSnapshotProvider: Sendable {
             hits.reset(id)
         }
         _ = snapshot.evaluationOrder
-        let connect = snapshot.requirements.connect
+        let reqs = snapshot.requirements
+        if reqs.requestBody { _ = snapshot.bodyMatchPlan(for: .request) }
+        if reqs.responseBody { _ = snapshot.bodyMatchPlan(for: .response) }
+        let connect = reqs.connect
         state.withLock {
             $0.snapshot = snapshot
             $0.connect = connect

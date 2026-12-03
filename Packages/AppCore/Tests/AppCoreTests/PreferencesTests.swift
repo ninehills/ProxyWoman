@@ -29,6 +29,8 @@ import Testing
         #expect(!p.copyPreservesOriginalHeaders)
         #expect(p.pinnedApps.isEmpty)
         #expect(p.pinnedHosts.isEmpty)
+        #expect(p.conditionBodyLimitMiB == 50)
+        #expect(p.conditionBodyBytes == 52_428_800)
     }
 
     @Test func oldPreferencesWithoutInspectorDecodeToDefaults() throws {
@@ -124,5 +126,32 @@ extension PreferencesTests {
     @Test func oldPreferencesWithoutTheKeyDecodeToOff() throws {
         let decoded = try JSONDecoder().decode(Preferences.self, from: Data(#"{"fontSize":13}"#.utf8))
         #expect(!decoded.showCommentColumn && decoded.fontSize == 13)
+    }
+
+    @Test func conditionBodyLimitDefaultsClampsAndRoundTrips() throws {
+        #expect(Preferences.conditionBodyLimitMiBPresets == [1, 8, 25, 50])
+        #expect(Preferences.defaultConditionBodyLimitMiB == 50)
+        var p = Preferences()
+        #expect(p.conditionBodyLimitMiB == 50 && p.conditionBodyBytes == 50 * 1_048_576)
+
+        p.conditionBodyLimitMiB = 0
+        #expect(p.conditionBodyLimitMiB == 1 && p.conditionBodyBytes == 1_048_576)
+        p.conditionBodyLimitMiB = -10
+        #expect(p.conditionBodyLimitMiB == 1)
+        p.conditionBodyLimitMiB = 99
+        #expect(p.conditionBodyLimitMiB == 50 && p.conditionBodyBytes == 52_428_800)
+        p.conditionBodyLimitMiB = 8
+        #expect(p.conditionBodyLimitMiB == 8 && p.conditionBodyBytes == 8 * 1_048_576)
+
+        let roundTripped = try JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(p))
+        #expect(roundTripped == p && roundTripped.conditionBodyLimitMiB == 8)
+
+        let low = try JSONDecoder().decode(Preferences.self, from: Data(#"{"conditionBodyLimitMiB":0}"#.utf8))
+        let high = try JSONDecoder().decode(Preferences.self, from: Data(#"{"conditionBodyLimitMiB":200}"#.utf8))
+        #expect(low.conditionBodyLimitMiB == 1)
+        #expect(high.conditionBodyLimitMiB == 50)
+
+        let legacy = try JSONDecoder().decode(Preferences.self, from: Data(#"{"fontSize":14}"#.utf8))
+        #expect(legacy.conditionBodyLimitMiB == 50 && legacy.conditionBodyBytes == 52_428_800)
     }
 }

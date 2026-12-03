@@ -63,6 +63,9 @@ public enum ExecuteEngine {
     /// Compiles the run's rule patterns into `cache` once.
     public static func prepare(_ snapshot: RuleSnapshot, cache: PatternCache) {
         for rule in snapshot.evaluationOrder { rule.preparePatterns(in: cache) }
+        let reqs = snapshot.requirements
+        if reqs.requestBody { _ = snapshot.bodyMatchPlan(for: .request) }
+        if reqs.responseBody { _ = snapshot.bodyMatchPlan(for: .response) }
     }
 
     /// One captured flow through the rules. Throws only `CancellationError`.
@@ -113,8 +116,11 @@ public enum ExecuteEngine {
         let requestHead = originals.request.head
         var requestPeek = BodyPeek.notCollected
         if snapshot.requirements.requestBody {
-            requestPeek = originals.request.body.peek(
-                headers: originals.request.headers, allowDisk: true, limits: environment.limits)
+            let plan = snapshot.bodyMatchPlan(for: .request)
+            requestPeek = originals.request.body.evaluate(
+                headers: originals.request.headers, plan: plan, allowDisk: true, limits: environment.limits,
+                cache: environment.cache, materializeWithinRewriteCap: plan.hasUpstreamRewriteRule,
+                allowEarlyExit: !plan.hasUpstreamRewriteRule, isCancelled: { Task.isCancelled })
             try Task.checkCancellation()
         }
         var request: RequestRuleDecision
@@ -146,8 +152,11 @@ public enum ExecuteEngine {
             guard let original = originals.response else { return }
             responseHead = original.head
             if snapshot.requirements.responseBody {
-                responsePeek = original.body.peek(
-                    headers: original.headers, allowDisk: true, limits: environment.limits)
+                let plan = snapshot.bodyMatchPlan(for: .response)
+                responsePeek = original.body.evaluate(
+                    headers: original.headers, plan: plan, allowDisk: true, limits: environment.limits,
+                    cache: environment.cache, materializeWithinRewriteCap: plan.hasUpstreamRewriteRule,
+                    allowEarlyExit: !plan.hasUpstreamRewriteRule, isCancelled: { Task.isCancelled })
             }
         }
         switch request.route {
@@ -160,7 +169,10 @@ public enum ExecuteEngine {
                 evaluation.local = local
                 responseHead = .response(status: local.status, reason: local.reason, headers: local.headers)
                 isLocalResponse = true
-                if snapshot.requirements.responseBody { responsePeek = peek(local, limits: environment.limits) }
+                if snapshot.requirements.responseBody {
+                    let plan = snapshot.bodyMatchPlan(for: .response)
+                    responsePeek = peek(local, plan: plan, limits: environment.limits, cache: environment.cache)
+                }
             case .fallBackToNetwork:
                 // As live `networkFallback`: the request goes on as the request point left it.
                 request.route = request.carry?.remote.map(RuleRoute.remote) ?? .original
@@ -213,7 +225,7 @@ public enum ExecuteEngine {
         let completion = RuleEvaluator.completion(
             after: request, response: evaluation.response, snapshot: snapshot,
             facts: run.facts(after: evaluation.annotations), completion: originals.completion, hits: nil,
-            allowance: run.allowance, cache: environment.cache)
+            allowance: run.allowance, limits: environment.limits, cache: environment.cache)
         evaluation.annotations += completion.annotations
         summaries.append(completion.matches)
         return finish(evaluation, summaries: summaries, snapshot: snapshot)
@@ -247,7 +259,7 @@ public enum ExecuteEngine {
         let completion = RuleEvaluator.completion(
             afterRejectedRequest: originals.request.head, snapshot: snapshot,
             facts: run.facts(after: evaluation.annotations), completion: originals.completion, hits: nil,
-            allowance: run.allowance, cache: environment.cache)
+            allowance: run.allowance, limits: environment.limits, cache: environment.cache)
         evaluation.annotations += completion.annotations
         summaries.append(completion.matches)
         return finish(evaluation, summaries: summaries, snapshot: snapshot)
@@ -283,9 +295,13 @@ public enum ExecuteEngine {
     }
 
     /// The local response body as a body row reads it (the same caps as a captured body).
-    private static func peek(_ local: LocalResponse, limits: RulesLimits) -> BodyPeek {
+    private static func peek(
+        _ local: LocalResponse, plan: BodyMatchPlan, limits: RulesLimits, cache: PatternCache
+    ) -> BodyPeek {
         guard local.body.count <= limits.conditionBodyBytes else { return .skipped(.bodyTooLarge) }
-        return BodyPeek.decode(local.body, headers: local.headers, limits: limits)
+        return StreamingBodyEvaluator.evaluate(
+            data: local.body, headers: local.headers, plan: plan, limits: limits, cache: cache,
+            materializeWithinRewriteCap: plan.hasUpstreamRewriteRule, allowEarlyExit: !plan.hasUpstreamRewriteRule)
     }
 
     /// The local route's action that could not produce its response: its `applied` outcome becomes `rejected`.

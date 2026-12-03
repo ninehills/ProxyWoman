@@ -365,11 +365,12 @@ public enum RuleEvaluator {
     public static func completion(
         after request: RequestRuleDecision, response: ResponseRuleDecision?, snapshot: RuleSnapshot,
         facts: ExchangeFacts, completion: CompletionFacts, hits: RuleHitCounter? = nil,
-        allowance: RegexAllowance = RegexAllowance(), cache: PatternCache = .shared
+        allowance: RegexAllowance = RegexAllowance(), limits: RulesLimits = RulesLimits(),
+        cache: PatternCache = .shared
     ) -> CompletionRuleDecision {
         Self.completion(
             after: request, response: response, snapshot: snapshot, facts: facts, completion: completion, hits: hits,
-            allowance: allowance, cache: cache
+            allowance: allowance, limits: limits, cache: cache
         ) { assertionFailure($0) }
     }
 
@@ -379,7 +380,8 @@ public enum RuleEvaluator {
     public static func completion(
         afterRejectedRequest original: HTTPMessageHead, snapshot: RuleSnapshot,
         facts: ExchangeFacts, completion: CompletionFacts, hits: RuleHitCounter? = nil,
-        allowance: RegexAllowance = RegexAllowance(), cache: PatternCache = .shared
+        allowance: RegexAllowance = RegexAllowance(), limits: RulesLimits = RulesLimits(),
+        cache: PatternCache = .shared
     ) -> CompletionRuleDecision {
         guard case .request(let target, let headers) = original else {
             assertionFailure("a request head")
@@ -391,14 +393,15 @@ public enum RuleEvaluator {
             carry: RuleCarry(target: target, requestHeaders: headers))
         return Self.completion(
             after: request, response: nil, snapshot: snapshot, facts: facts, completion: completion, hits: hits,
-            allowance: allowance, cache: cache)
+            allowance: allowance, limits: limits, cache: cache)
     }
 
     /// `completion(after:...)` with the reaction to decisions of another snapshot passed in, for tests.
     static func completion(
         after request: RequestRuleDecision, response: ResponseRuleDecision?, snapshot: RuleSnapshot,
         facts: ExchangeFacts, completion: CompletionFacts, hits: RuleHitCounter? = nil,
-        allowance: RegexAllowance = RegexAllowance(), cache: PatternCache = .shared, onMismatch: (String) -> Void
+        allowance: RegexAllowance = RegexAllowance(), limits: RulesLimits = RulesLimits(),
+        cache: PatternCache = .shared, onMismatch: (String) -> Void
     ) -> CompletionRuleDecision {
         let rules = snapshot.evaluationOrder
         guard let carry = Self.carry(of: request, revision: snapshot.revision, rules: rules),
@@ -418,7 +421,7 @@ public enum RuleEvaluator {
         for (position, rule) in rules.enumerated() {
             guard run.finalStop == nil, position < end else { break }
             guard !rule.isConnectOnlyRule, rule.conditions.judgmentPoint == .completion,
-                run.matched(rule, allowance: allowance, cache: cache, limits: RulesLimits(), input: { run in
+                run.matched(rule, allowance: allowance, cache: cache, limits: limits, input: { run in
                     ConditionInput(
                         target: carry.target, requestHeaders: carry.requestHeaders, response: responseHead,
                         facts: run.currentFacts, completion: completion, requestBody: carry.requestBody,

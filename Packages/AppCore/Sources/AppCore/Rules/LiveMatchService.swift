@@ -30,13 +30,15 @@ public struct LiveMatchService: Sendable {
     }
 
     /// The returned task can be cancelled; calling again cancels the previous one.
-    public func count(_ conditions: ConditionGroup, store: FlowStore) -> Task<LiveMatchReport, Error> {
+    public func count(
+        _ conditions: ConditionGroup, store: FlowStore, limits: RulesLimits = RulesLimits()
+    ) -> Task<LiveMatchReport, Error> {
         let debounce = debounce
         let sleep = sleep
         let task = Task<LiveMatchReport, Error> {
             try await sleep(debounce)
             try Task.checkCancellation()
-            let report = Self.evaluate(conditions, store: store)
+            let report = await Self.evaluate(conditions, store: store, limits: limits)
             try Task.checkCancellation()
             return report
         }
@@ -51,7 +53,8 @@ public struct LiveMatchService: Sendable {
     /// by polling on purpose: `FlowStore.changes()` has a single subscriber, which belongs to the list. Ending
     /// the stream (or cancelling the consuming task) stops it.
     public func updates(
-        _ conditions: ConditionGroup, store: FlowStore, interval: Duration = .seconds(1)
+        _ conditions: ConditionGroup, store: FlowStore, interval: Duration = .seconds(1),
+        limits: RulesLimits = RulesLimits()
     ) -> AsyncStream<LiveMatchReport> {
         let debounce = debounce
         let sleep = sleep
@@ -69,7 +72,7 @@ public struct LiveMatchService: Sendable {
                 if stamp == lastStamp { continue }
                 lastStamp = stamp
                 probe?()
-                let report = Self.evaluate(conditions, store: store)
+                let report = await Self.evaluate(conditions, store: store, limits: limits)
                 if Task.isCancelled { break }
                 if report != last {
                     last = report
@@ -84,11 +87,13 @@ public struct LiveMatchService: Sendable {
 
     /// The newest flows judged together with the sessions whose WebSocket is still open (an upgrade's HTTP exchange
     /// ends with its 101, but the session it opened has not ended).
-    private static func evaluate(_ conditions: ConditionGroup, store: FlowStore) -> LiveMatchReport {
+    private static func evaluate(
+        _ conditions: ConditionGroup, store: FlowStore, limits: RulesLimits
+    ) async -> LiveMatchReport {
         let open = store.openWebSocketFlowIDs()
         let flows = store.recentFlows(limit: flowLimit)
-        return LiveMatcher.evaluate(
-            conditions, over: flows, openWebSocketFlowIDs: open, isCancelled: { Task.isCancelled })
+        return await LiveMatcher.evaluateConcurrent(
+            conditions, over: flows, limits: limits, openWebSocketFlowIDs: open)
     }
 
     /// Cancels whatever count is pending or running.

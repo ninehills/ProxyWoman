@@ -13,6 +13,7 @@ struct RuleEditorWindow: View {
     let session: RuleEditorSession
     let store: FlowStore
     let flowList: FlowListModel
+    var limits: @MainActor () -> RulesLimits = { RulesLimits() }
 
     @Environment(\.openWindow) private var openWindow
     /// What to do once a save that needed the user's go-ahead has been confirmed.
@@ -37,7 +38,8 @@ struct RuleEditorWindow: View {
                 if let count = session.validation?.issues.count, count > 0 { errorBanner(count) }
                 // Two boxes side by side with no divider between them.
                 HStack(alignment: .top, spacing: 0) {
-                    RuleConditionsColumn(session: session, store: store, flowList: flowList, showMatches: showMatches)
+                    RuleConditionsColumn(
+                        session: session, store: store, flowList: flowList, limits: limits(), showMatches: showMatches)
                         .frame(minWidth: 420, maxWidth: .infinity)
                     // 12 pt of padding on the outer edges and 8 on the inner ones leaves a 16 pt gap between the boxes.
                     RuleActionsColumn(session: session, store: store)
@@ -265,6 +267,7 @@ private struct RuleConditionsColumn: View {
     let session: RuleEditorSession
     let store: FlowStore
     let flowList: FlowListModel
+    let limits: RulesLimits
     let showMatches: ([Int]) -> Void
 
     var body: some View {
@@ -289,7 +292,8 @@ private struct RuleConditionsColumn: View {
                                 ConditionDeprecationCard(text: text).padding(.horizontal, 10).padding(.top, 4)
                             }
                             ConditionGroupCountLine(
-                                group: document.conditions.conditionGroup(limits: session.limits), store: store, showMatches: showMatches
+                                group: document.conditions.conditionGroup(limits: session.limits), store: store, limits: limits,
+                                showMatches: showMatches
                             )
                             .id(document.id)
                             .padding(10)

@@ -14,6 +14,8 @@ public enum BodyPeek: Sendable, Equatable {
     /// Text in a charset conditions can read but the rewriter cannot write back (GBK): body rewrites
     /// never touch it, so later rows keep reading the original text.
     case readOnlyText(String)
+    /// Pre-evaluated predicate outcomes produced by streaming body evaluation without retaining text.
+    case evaluated(BodyPredicateReport)
     /// The body was not read; the code says why (`bodyTooLarge`, `bodySkippedNotText`,
     /// `bodySkippedStreaming`, `bodySkippedOnDisk`).
     case skipped(RuleOutcomeCode)
@@ -116,7 +118,17 @@ public enum BodyPeekPlan: Sendable, Equatable {
 
 /// The message-level rules of what may be peeked; shared by ProxyCore and `LiveMatcher`.
 package enum BodyPeekRules {
-    /// First match wins: no body, event stream, unknown length or chunked, over the cap, not text.
+    private static let streamingMediaTypes: Set<String> = [
+        "text/event-stream",
+        "application/x-ndjson",
+        "application/stream+json",
+        "application/ndjson",
+        "application/jsonl",
+        "multipart/x-mixed-replace",
+    ]
+
+    /// First match wins: no body, infinite/streaming media type, over the cap, not text; otherwise
+    /// collect (including `Transfer-Encoding: chunked` and unknown-length HTTP/2 text bodies).
     /// `knownLength` is the length the caller knows (an HTTP/2 stream that has ended); without it the
     /// `Content-Length` header is read.
     package static func classify(
@@ -125,19 +137,25 @@ package enum BodyPeekRules {
         let length = knownLength ?? declaredLength(headers)
         if isHeadOrNoBody || length == 0 { return .empty }
         let contentType = headers.values(for: "content-type").first
-        if mediaType(contentType) == "text/event-stream" { return .skip(.bodySkippedStreaming) }
-        let chunked = headers.values(for: "transfer-encoding").contains {
-            $0.lowercased().split(separator: ",").contains { $0.trimmingCharacters(in: .whitespaces) == "chunked" }
+        if let type = mediaType(contentType), isStreamingMediaType(type) {
+            return .skip(.bodySkippedStreaming)
         }
-        guard !chunked, let length else { return .skip(.bodySkippedStreaming) }
-        if length > limits.conditionBodyBytes { return .skip(.bodyTooLarge) }
+        if let length, length > limits.conditionBodyBytes {
+            return .skip(.bodyTooLarge)
+        }
         guard BodyTextCodec.isTextLike(contentType: contentType) else { return .skip(.bodySkippedNotText) }
         return .collect
     }
 
-    /// The first `Content-Length` of plain digits; digits too many for an Int are larger than any cap.
+    private static func isStreamingMediaType(_ type: String) -> Bool {
+        streamingMediaTypes.contains(type) || type.hasPrefix("application/grpc")
+    }
+
+    /// The first `Content-Length` of plain digits (ignored when `Transfer-Encoding` is present);
+    /// digits too many for an Int are larger than any cap.
     private static func declaredLength(_ headers: [HeaderField]) -> Int? {
-        guard let value = headers.values(for: "content-length").first?.trimmingCharacters(in: .whitespaces),
+        guard headers.values(for: "transfer-encoding").isEmpty,
+            let value = headers.values(for: "content-length").first?.trimmingCharacters(in: .whitespaces),
             !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) })
         else { return nil }
         return Int(value) ?? .max

@@ -94,6 +94,18 @@ final class ExchangeRuleSession {
     let allowance: RegexAllowance
     /// The evaluation running off the event loop, if any.
     private var offLoopTask: Task<Void, Never>?
+    /// Deferred observation evaluations triggered by Zero-Hold `StreamingBodyTap`.
+    private var deferredTasks: [UUID: Task<Void, Never>] = [:]
+    /// Live limits provider so completion and deferred points read updated `conditionBodyBytes`.
+    private let limitsProvider: () -> RulesLimits
+    private let patternCache: PatternCache
+    private var responseIsLocal = false
+    /// Rules whose request- or response-point evaluation already ran or recorded outcomes.
+    private var alreadyEvaluatedRequestRules: Set<UUID> = []
+    private var alreadyEvaluatedResponseRules: Set<UUID> = []
+    /// Highest `(point, position)` mark applied so far (0 = request, 1 = response), preventing a
+    /// late deferred mark from overwriting a strictly later rule's mark.
+    private var highestAppliedMarkOrder: (point: Int, position: Int)?
     /// The comment as the rules left it after the request point; nil until that point ran. A comment the
     /// user edits during the exchange is not seen again.
     private var commentAfterRequest: String??
@@ -101,9 +113,11 @@ final class ExchangeRuleSession {
     private var pendingAnnotations: [FlowAnnotation] = []
     /// The snapshot's rules by id, for the action an outcome names.
     private lazy var rulesByID = Dictionary(snapshot.evaluationOrder.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    private lazy var positionByID = Dictionary(snapshot.evaluationOrder.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
 
     init(snapshot: RuleSnapshot, hits: RuleHitCounter?, originalRequest: HTTPMessageHead, provenance: FlowProvenance,
-         factsSource: FactsSource = FactsSource(), allowance: RegexAllowance = RegexAllowance()) {
+         factsSource: FactsSource = FactsSource(), allowance: RegexAllowance = RegexAllowance(),
+         limits: @escaping () -> RulesLimits = { RulesLimits() }, cache: PatternCache = .shared) {
         guard case .request(let target, let headers) = originalRequest else {
             preconditionFailure("a rule session starts from a request head")
         }
@@ -115,6 +129,8 @@ final class ExchangeRuleSession {
         self.upgradeCandidate = HTTPMutationValidator.isUpgradeCandidate(headers)
         self.factsSource = factsSource
         self.allowance = allowance
+        self.limitsProvider = limits
+        self.patternCache = cache
     }
 
     /// Where the exchange reads what the proxy knows besides the messages. All closures run on the
@@ -176,7 +192,8 @@ final class ExchangeRuleSession {
         let entering = facts()
         return try commitRequest(entering: entering) {
             try timed("request") {
-                try RuleEvaluator.request(originalRequest, snapshot: snapshot, hits: hits, facts: entering, allowance: allowance, limits: limits)
+                try RuleEvaluator.request(originalRequest, snapshot: snapshot, hits: hits, facts: entering,
+                                          allowance: allowance, limits: limits, cache: patternCache)
             }
         }
     }
@@ -219,6 +236,8 @@ final class ExchangeRuleSession {
     func cancelOffLoop() {
         offLoopTask?.cancel()
         offLoopTask = nil
+        for task in deferredTasks.values { task.cancel() }
+        deferredTasks.removeAll()
     }
 
     /// Records the request point's decision, or its rejection, on the event loop.
@@ -226,12 +245,16 @@ final class ExchangeRuleSession {
         do {
             let decision = try evaluate()
             requestDecision = decision
+            alreadyEvaluatedRequestRules.formUnion(decision.matches.ruleIDs)
+            alreadyEvaluatedRequestRules.formUnion(decision.matches.outcomes.map(\.ruleID))
             if readsComment { commentAfterRequest = Self.comment(entering.comment, after: decision.annotations) }
+            recordAppliedMarks(decision.annotations, point: 0)
             pendingAnnotations += decision.annotations
             if decision.matches.hasRecords { provenance.ruleMatches = decision.matches }
             if decision.rulesModified { provenance.rulesModified = true }
             return decision
         } catch let error as RuleEvaluationError {
+            recordAppliedMarks(error.annotations, point: 0)
             pendingAnnotations += error.annotations
             if error.matches.hasRecords { provenance.ruleMatches = error.matches }
             throw ExchangeRuleFailure.rejected(error.mutation)
@@ -248,12 +271,14 @@ final class ExchangeRuleSession {
                          limits: RulesLimits = RulesLimits()) throws -> ResponseRuleDecision {
         guard let request = requestDecision else { preconditionFailure("response rules follow the request rules") }
         guard responseMatches == nil else { throw ExchangeRuleFailure.unsupported("repeatedResponse") }
+        responseIsLocal = isLocalResponse
         let entering = facts()
         return try commitResponse {
             try timed("response") {
                 try RuleEvaluator.response(
                     original, after: request, snapshot: snapshot, requestWasUpgradeCandidate: upgradeCandidate,
-                    isLocalResponse: isLocalResponse, hits: hits, facts: entering, allowance: allowance, limits: limits)
+                    isLocalResponse: isLocalResponse, hits: hits, facts: entering, allowance: allowance,
+                    limits: limits, cache: patternCache)
             }
         }
     }
@@ -267,6 +292,7 @@ final class ExchangeRuleSession {
         loop.preconditionInEventLoop()
         guard let request = requestDecision else { preconditionFailure("response rules follow the request rules") }
         guard responseMatches == nil else { return loop.makeFailedFuture(ExchangeRuleFailure.unsupported("repeatedResponse")) }
+        responseIsLocal = isLocalResponse
         let entering = facts()
         let snapshot = snapshot, upgrade = upgradeCandidate, hits = hits, allowance = allowance
         return offLoop(on: loop, {
@@ -277,11 +303,241 @@ final class ExchangeRuleSession {
         }, commit: { try self.commitResponse($0) })
     }
 
+    /// Head-only request-body assessment distinguishing Zero-Hold taps, pre-forward holds,
+    /// Spec 5.5.5 materialization, and early-decision eligibility.
+    func assessRequestBodyNeed(cache: PatternCache) -> BodyNeedAssessment {
+        guard snapshot.requirements.requestBody else { return .none }
+        return RuleEvaluator.assessRequestBodyNeed(originalRequest, snapshot: snapshot, facts: facts(), cache: cache)
+    }
+
+    /// Head-only response-body assessment distinguishing Zero-Hold taps, pre-forward holds,
+    /// Spec 5.5.5 materialization, and early-decision eligibility.
+    func assessResponseBodyNeed(_ original: HTTPMessageHead, cache: PatternCache) -> BodyNeedAssessment {
+        guard snapshot.requirements.responseBody, let request = requestDecision else { return .none }
+        return RuleEvaluator.assessResponseBodyNeed(original, after: request, snapshot: snapshot, facts: facts(), cache: cache)
+    }
+
     /// Whether a rule that reads the response body could match this response (`requestMayNeedBody`'s
     /// counterpart): only then is the response held for a peek.
     func responseMayNeedBody(_ original: HTTPMessageHead, cache: PatternCache) -> Bool {
-        guard snapshot.requirements.responseBody, let request = requestDecision else { return false }
-        return RuleEvaluator.responseMayNeedBody(original, after: request, snapshot: snapshot, facts: facts(), cache: cache)
+        assessResponseBodyNeed(original, cache: cache).needsBody
+    }
+
+    /// Records the tapped request body on `requestDecision.carry`, evaluates any unevaluated
+    /// observation-only request-point body rules off-loop, and if the response point already ran,
+    /// also evaluates any response-point observation rules that were waiting on `requestBody`.
+    func applyDeferredRequestBody(
+        _ peek: BodyPeek, limits: RulesLimits, cache: PatternCache, on loop: EventLoop
+    ) -> EventLoopFuture<Void> {
+        loop.preconditionInEventLoop()
+        guard var request = requestDecision, var carry = request.carry else {
+            return loop.makeSucceededVoidFuture()
+        }
+        carry.requestBody = peek
+        request.carry = carry
+        requestDecision = request
+
+        let ordered = snapshot.evaluationOrder
+        let stopPosition = carry.finalStop?.position ?? ordered.count
+        let candidates = ordered.prefix(stopPosition).filter { rule in
+            !Self.isConnectOnlyRule(rule)
+                && rule.conditions.judgmentPoint < .response
+                && !alreadyEvaluatedRequestRules.contains(rule.id)
+                && rule.conditions.rows.contains { $0.field == .requestBody }
+                && rule.actions.allSatisfy { $0.kind.isAnnotation || $0.kind.isConnectOnly }
+        }
+        guard !candidates.isEmpty else {
+            if responseDecision != nil {
+                return applyDeferredResponseObservations(limits: limits, cache: cache, on: loop)
+            }
+            return loop.makeSucceededVoidFuture()
+        }
+
+        alreadyEvaluatedRequestRules.formUnion(candidates.map(\.id))
+        let deferredSnapshot = Self.deferredSnapshot(revision: snapshot.revision, rules: Array(candidates))
+        let effectiveHead = HTTPMessageHead.request(carry.target, headers: carry.requestHeaders)
+        var entering = facts()
+        entering.rulesModified = entering.rulesModified || request.rulesModified
+        let capturedFacts = entering
+        let hits = self.hits, allowance = self.allowance
+        let taskID = UUID()
+        let promise = loop.makePromise(of: RequestRuleDecision.self)
+        deferredTasks[taskID] = promise.completeWithTask {
+            try Task.checkCancellation()
+            return try RuleEvaluator.request(
+                effectiveHead, snapshot: deferredSnapshot, hits: hits, facts: capturedFacts, allowance: allowance,
+                limits: limits, cache: cache, requestBody: peek)
+        }
+        let done = loop.makePromise(of: Void.self)
+        promise.futureResult.assumeIsolated().whenComplete { [weak self] result in
+            guard let self else { done.succeed(()); return }
+            self.deferredTasks.removeValue(forKey: taskID)
+            if case .success(let decision) = result {
+                if self.readsComment {
+                    self.commentAfterRequest = Self.comment(capturedFacts.comment, after: decision.annotations)
+                }
+                self.pendingAnnotations += self.filterDeferredAnnotations(decision.annotations, point: 0)
+                self.merge(decision.matches)
+            }
+            if self.responseDecision != nil {
+                self.applyDeferredResponseObservations(limits: limits, cache: cache, on: loop)
+                    .whenComplete { _ in done.succeed(()) }
+            } else {
+                done.succeed(())
+            }
+        }
+        return done.futureResult
+    }
+
+    /// Records the tapped response body on `responseDecision.carry` and evaluates any unevaluated
+    /// observation-only response-point body rules off-loop.
+    func applyDeferredResponseBody(
+        _ peek: BodyPeek, limits: RulesLimits, cache: PatternCache, on loop: EventLoop
+    ) -> EventLoopFuture<Void> {
+        loop.preconditionInEventLoop()
+        guard var response = responseDecision else {
+            return loop.makeSucceededVoidFuture()
+        }
+        response.carry.body = peek
+        responseDecision = response
+        return applyDeferredResponseObservations(limits: limits, cache: cache, on: loop)
+    }
+
+    private func applyDeferredResponseObservations(
+        limits: RulesLimits, cache: PatternCache, on loop: EventLoop
+    ) -> EventLoopFuture<Void> {
+        loop.preconditionInEventLoop()
+        guard let request = requestDecision, let requestCarry = request.carry,
+              let response = responseDecision, response.replacement == nil
+        else {
+            return loop.makeSucceededVoidFuture()
+        }
+        let hasRequestBody = (requestCarry.requestBody != .notCollected)
+        let hasResponseBody = (response.carry.body != .notCollected)
+        guard hasRequestBody || hasResponseBody else {
+            return loop.makeSucceededVoidFuture()
+        }
+
+        let ordered = snapshot.evaluationOrder
+        let stops = [requestCarry.finalStop?.position, response.carry.finalStop?.position].compactMap { $0 }
+        let stopPosition = stops.min() ?? ordered.count
+        let candidates = ordered.prefix(stopPosition).filter { rule in
+            guard !Self.isConnectOnlyRule(rule),
+                  rule.conditions.judgmentPoint == .response,
+                  !alreadyEvaluatedResponseRules.contains(rule.id),
+                  rule.actions.allSatisfy({ $0.kind.isAnnotation || $0.kind.isConnectOnly })
+            else { return false }
+            let readsRequest = rule.conditions.rows.contains { $0.field == .requestBody }
+            let readsResponse = rule.conditions.rows.contains { $0.field == .responseBody }
+            guard readsRequest || readsResponse else { return false }
+            if readsRequest && !hasRequestBody { return false }
+            if readsResponse && !hasResponseBody { return false }
+            return true
+        }
+        guard !candidates.isEmpty else {
+            return loop.makeSucceededVoidFuture()
+        }
+
+        alreadyEvaluatedResponseRules.formUnion(candidates.map(\.id))
+        let deferredSnapshot = Self.deferredSnapshot(revision: snapshot.revision, rules: Array(candidates))
+        var syntheticRequest = request
+        syntheticRequest.breakpoint = nil
+        syntheticRequest.matches = RuleMatchSummary(revision: snapshot.revision, ruleIDs: [], total: 0)
+        syntheticRequest.bodyRewrites = []
+        syntheticRequest.rulesModified = request.rulesModified || response.rulesModified
+        syntheticRequest.annotations = []
+        syntheticRequest.delayMilliseconds = 0
+        syntheticRequest.carry = RuleCarry(
+            target: requestCarry.target,
+            pending: [],
+            finalStop: nil,
+            remote: requestCarry.remote,
+            requestHeaders: requestCarry.requestHeaders,
+            requestBody: requestCarry.requestBody
+        )
+        let capturedRequest = syntheticRequest
+        let effectiveResponse = response.effectiveHead
+        let responseBody = response.carry.body
+        let upgrade = upgradeCandidate, isLocal = responseIsLocal, hits = self.hits, allowance = self.allowance
+        var entering = facts()
+        entering.rulesModified = entering.rulesModified || request.rulesModified || response.rulesModified
+        let capturedFacts = entering
+        let taskID = UUID()
+        let promise = loop.makePromise(of: ResponseRuleDecision.self)
+        deferredTasks[taskID] = promise.completeWithTask {
+            try Task.checkCancellation()
+            return try RuleEvaluator.response(
+                effectiveResponse, after: capturedRequest, snapshot: deferredSnapshot,
+                requestWasUpgradeCandidate: upgrade, isLocalResponse: isLocal, hits: hits,
+                facts: capturedFacts, allowance: allowance, limits: limits, cache: cache,
+                responseBody: responseBody)
+        }
+        let done = loop.makePromise(of: Void.self)
+        promise.futureResult.assumeIsolated().whenComplete { [weak self] result in
+            guard let self else { done.succeed(()); return }
+            self.deferredTasks.removeValue(forKey: taskID)
+            if case .success(let decision) = result {
+                self.pendingAnnotations += self.filterDeferredAnnotations(decision.annotations, point: 1)
+                self.merge(decision.matches)
+            }
+            done.succeed(())
+        }
+        return done.futureResult
+    }
+
+    private static func isConnectOnlyRule(_ rule: Rule) -> Bool {
+        !rule.actions.isEmpty && rule.actions.allSatisfy { $0.kind.isConnectOnly }
+    }
+
+    private static func deferredSnapshot(revision: UInt64, rules: [Rule]) -> RuleSnapshot {
+        RuleSnapshot(
+            revision: revision,
+            rules: rules.enumerated().map { index, rule in
+                var copy = rule
+                copy.groupID = nil
+                copy.order = index
+                return copy
+            }
+        )
+    }
+
+    private func recordAppliedMarks(_ annotations: [FlowAnnotation], point: Int) {
+        for annotation in annotations {
+            guard case .mark(let mark) = annotation, case .rule(let id, _) = mark.source,
+                  let position = positionByID[id] else { continue }
+            let order = (point, position)
+            if let existing = highestAppliedMarkOrder {
+                if order > existing { highestAppliedMarkOrder = order }
+            } else {
+                highestAppliedMarkOrder = order
+            }
+        }
+    }
+
+    private func filterDeferredAnnotations(_ annotations: [FlowAnnotation], point: Int) -> [FlowAnnotation] {
+        var filtered: [FlowAnnotation] = []
+        filtered.reserveCapacity(annotations.count)
+        for annotation in annotations {
+            switch annotation {
+            case .mark(let mark):
+                if case .rule(let id, _) = mark.source, let position = positionByID[id] {
+                    let order = (point, position)
+                    if let existing = highestAppliedMarkOrder, order < existing {
+                        continue
+                    }
+                    highestAppliedMarkOrder = order
+                }
+                filtered.append(annotation)
+            case .resetMark:
+                if let existing = highestAppliedMarkOrder, point < existing.point {
+                    continue
+                }
+                filtered.append(annotation)
+            case .comment, .hide:
+                filtered.append(annotation)
+            }
+        }
+        return filtered
     }
 
     /// Records the response point's decision, or its rejection, on the event loop.
@@ -289,11 +545,15 @@ final class ExchangeRuleSession {
         do {
             let decision = try evaluate()
             responseDecision = decision
+            alreadyEvaluatedResponseRules.formUnion(decision.matches.ruleIDs)
+            alreadyEvaluatedResponseRules.formUnion(decision.matches.outcomes.map(\.ruleID))
+            recordAppliedMarks(decision.annotations, point: 1)
             pendingAnnotations += decision.annotations
             record(decision.matches)
             if decision.rulesModified { provenance.rulesModified = true }
             return decision
         } catch let error as RuleEvaluationError {
+            recordAppliedMarks(error.annotations, point: 1)
             pendingAnnotations += error.annotations
             record(error.matches)
             throw ExchangeRuleFailure.rejected(error.mutation)
@@ -408,15 +668,17 @@ final class ExchangeRuleSession {
         let facts = entering
         let completion = CompletionFacts(
             state: input.state, durationMilliseconds: input.durationMilliseconds, responseWireBytes: input.responseWireBytes)
+        let limits = limitsProvider()
+        let cache = patternCache
         let decision = timed("completion") {
             guard let request = requestDecision else {
                 return RuleEvaluator.completion(
                     afterRejectedRequest: originalRequest, snapshot: snapshot, facts: facts, completion: completion,
-                    hits: hits, allowance: allowance)
+                    hits: hits, allowance: allowance, limits: limits, cache: cache)
             }
             return RuleEvaluator.completion(
                 after: request, response: responseDecision, snapshot: snapshot, facts: facts, completion: completion,
-                hits: hits, allowance: allowance)
+                hits: hits, allowance: allowance, limits: limits, cache: cache)
         }
         annotations += decision.annotations
         guard decision.matches.hasRecords else { return FlowCompletionOutput(annotations: annotations, provenance: nil) }

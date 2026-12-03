@@ -1,3 +1,4 @@
+import FlowStore
 import Foundation
 import os
 
@@ -162,6 +163,13 @@ public struct RuleSnapshot: Codable, Sendable, Equatable {
         orderCache.canHide { evaluationOrder.contains { $0.conditions.judgmentPoint < .response && $0.actions.contains { $0.kind == .hide } } }
     }
 
+    /// Precompiled multi-pattern body match plan for `direction`, cached once per snapshot value.
+    public func bodyMatchPlan(for direction: HTTPMessageDirection) -> BodyMatchPlan {
+        orderCache.bodyMatchPlan(for: direction) {
+            BodyMatchPlan(rules: evaluationOrder, direction: direction)
+        }
+    }
+
     private func computeEvaluationOrder() -> [Rule] {
         enum Node {
             case rule(Rule)
@@ -218,6 +226,8 @@ struct EvaluationOrderCache: Sendable, Equatable {
         let order = OSAllocatedUnfairLock<[Rule]?>(initialState: nil)
         let canHide = OSAllocatedUnfairLock<Bool?>(initialState: nil)
         let requirements = OSAllocatedUnfairLock<SnapshotRequirements?>(initialState: nil)
+        let requestBodyPlan = OSAllocatedUnfairLock<BodyMatchPlan?>(initialState: nil)
+        let responseBodyPlan = OSAllocatedUnfairLock<BodyMatchPlan?>(initialState: nil)
     }
 
     private let storage = Storage()
@@ -240,6 +250,14 @@ struct EvaluationOrderCache: Sendable, Equatable {
         if let cached = storage.requirements.withLock({ $0 }) { return cached }
         let computed = compute()
         storage.requirements.withLock { if $0 == nil { $0 = computed } }
+        return computed
+    }
+
+    func bodyMatchPlan(for direction: HTTPMessageDirection, _ compute: () -> BodyMatchPlan) -> BodyMatchPlan {
+        let lock = (direction == .request) ? storage.requestBodyPlan : storage.responseBodyPlan
+        if let cached = lock.withLock({ $0 }) { return cached }
+        let computed = compute()
+        lock.withLock { if $0 == nil { $0 = computed } }
         return computed
     }
 

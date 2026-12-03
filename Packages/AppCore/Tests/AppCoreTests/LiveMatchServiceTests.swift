@@ -199,6 +199,56 @@ private actor LiveCountTicker {
         await gate.open()
         await #expect(throws: CancellationError.self) { try await task.value }
     }
+
+    @Test func countAndUpdatesHonorCustomConditionBodyLimits() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("pw-live-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = FlowStore(bodyDirectory: directory)
+        let payload = Data(("prefix-needle-" + String(repeating: "x", count: 1024)).utf8)
+        let id = store.begin { flowID in
+            var flow = Flow(id: flowID, scheme: "https", method: "GET", host: "a.test", port: 443, path: "/big")
+            flow.state = .completed
+            flow.statusCode = 200
+            flow.completedAt = flow.startedAt
+            flow.responseHeaders = [HeaderField(name: "Content-Type", value: "text/plain")]
+            flow.responseBody = .memory(payload)
+            let target = HTTPMessageTarget(scheme: "https", host: "a.test", port: 443, method: "GET", pathAndQuery: "/big")
+            flow.messages[.downstreamRequest] = HTTPMessageSnapshot(
+                boundary: .downstreamRequest, head: .request(target, headers: []), body: nil,
+                bodyState: .complete, observedBytes: 0, transferState: .finished)
+            flow.messages[.upstreamResponse] = HTTPMessageSnapshot(
+                boundary: .upstreamResponse,
+                head: .response(status: 200, reason: nil, headers: [HeaderField(name: "Content-Type", value: "text/plain")]),
+                body: HTTPBodySlice(ref: .memory(payload), offset: 0, count: payload.count),
+                bodyState: .complete, observedBytes: UInt64(payload.count), transferState: .finished)
+            return flow
+        }
+        let bodyGroup = ConditionGroup(rows: [ConditionRow(field: .responseBody, op: .contains, value: "needle")])
+        let service = LiveMatchService(debounce: .zero, sleep: { _ in })
+
+        let tight = RulesLimits(conditionBodyBytes: 256)
+        let generous = RulesLimits(conditionBodyBytes: 4096)
+
+        let tightCount = try await service.count(bodyGroup, store: store, limits: tight).value
+        #expect(tightCount.matchedIDs.isEmpty && tightCount.skippedLargeBodies == 1)
+
+        let generousCount = try await service.count(bodyGroup, store: store, limits: generous).value
+        #expect(generousCount.matchedIDs == [id] && generousCount.skippedLargeBodies == 0)
+
+        let tightTicker = LiveCountTicker()
+        await tightTicker.permit()
+        let tightLive = LiveMatchService(debounce: .zero, sleep: { _ in try await tightTicker.tick() })
+        var tightIterator = tightLive.updates(bodyGroup, store: store, limits: tight).makeAsyncIterator()
+        let tightUpdate = await tightIterator.next()
+        #expect(tightUpdate?.matchedIDs.isEmpty == true && tightUpdate?.skippedLargeBodies == 1)
+
+        let generousTicker = LiveCountTicker()
+        await generousTicker.permit()
+        let generousLive = LiveMatchService(debounce: .zero, sleep: { _ in try await generousTicker.tick() })
+        var generousIterator = generousLive.updates(bodyGroup, store: store, limits: generous).makeAsyncIterator()
+        let generousUpdate = await generousIterator.next()
+        #expect(generousUpdate?.matchedIDs == [id] && generousUpdate?.skippedLargeBodies == 0)
+    }
 }
 
 private final class LockedBox<Value: Sendable>: @unchecked Sendable {

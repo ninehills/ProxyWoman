@@ -45,6 +45,48 @@ public final class HTTPBodyReadLease: Sendable {
         }
     }
 
+    /// Synchronously reads up to `maxBytes` (clamped to 65,536) at `offset`; empty at end of body.
+    public func readChunkSync(offset: Int, maxBytes: Int) throws -> Data {
+        try readChunk(offset: offset, maxBytes: maxBytes)
+    }
+
+    /// Provides read-only zero-copy access to `[offset, offset + count)` clamped to the body while
+    /// keeping revocation checks and in-flight tracking active for the entire duration of `body`.
+    public func withMappedBytes<T>(
+        offset: Int = 0,
+        count: Int? = nil,
+        _ body: (UnsafeBufferPointer<UInt8>) throws -> T
+    ) throws -> T {
+        guard offset >= 0, offset <= size else { throw HTTPBodyError.invalidRange }
+        let actualCount = min(max(0, count ?? (size - offset)), size - offset)
+        try begin()
+        defer { end() }
+        owner?.registry.readHook.withLock { $0 }?()
+        guard actualCount > 0 else {
+            return try body(UnsafeBufferPointer(start: nil, count: 0))
+        }
+        switch source {
+        case .memory(let data):
+            return try data.withUnsafeBytes { raw in
+                guard offset + actualCount <= raw.count, let base = raw.baseAddress else {
+                    throw HTTPBodyError.unreadable
+                }
+                let pointer = base.assumingMemoryBound(to: UInt8.self) + offset
+                return try body(UnsafeBufferPointer(start: pointer, count: actualCount))
+            }
+        case .file(let descriptor):
+            try Self.verifyReadableFileSize(descriptor, atLeast: size)
+            guard let base = Darwin.mmap(nil, size, PROT_READ, MAP_PRIVATE, descriptor, 0),
+                  base != MAP_FAILED else {
+                throw HTTPBodyError.unreadable
+            }
+            defer { _ = Darwin.munmap(base, size) }
+            _ = Darwin.madvise(base, size, MADV_SEQUENTIAL)
+            let pointer = base.assumingMemoryBound(to: UInt8.self) + offset
+            return try body(UnsafeBufferPointer(start: pointer, count: actualCount))
+        }
+    }
+
     /// Idempotent. New reads fail at once; resources are released when none is in flight.
     public func cancel() {
         if state.withLock({ state in
@@ -122,6 +164,38 @@ public final class HTTPBodyReadLease: Sendable {
         let descriptor = url.path.withCString { Darwin.open($0, O_RDONLY | O_CLOEXEC) }
         guard descriptor >= 0 else { throw HTTPBodyError.unreadable }
         return descriptor
+    }
+
+    static func verifyReadableFileSize(_ descriptor: Int32, atLeast requiredSize: Int) throws {
+        var st = stat()
+        guard Darwin.fstat(descriptor, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= Int64(requiredSize) else {
+            throw HTTPBodyError.unreadable
+        }
+    }
+}
+
+extension BodyRef {
+    /// Opens a revocable read lease over this body. Managed bodies are revoked when removed from
+    /// the store; borrowed `.memory` and `.file` bodies are read-only and never owned or unlinked.
+    public func openReadLease() throws -> HTTPBodyReadLease {
+        switch self {
+        case .memory(let data):
+            return HTTPBodyReadLease(size: data.count, source: .memory(data), owner: nil)
+        case .file(let url, let size):
+            let clampedSize = max(0, size)
+            let descriptor = try HTTPBodyReadLease.openBorrowedFile(url)
+            do {
+                try HTTPBodyReadLease.verifyReadableFileSize(descriptor, atLeast: clampedSize)
+            } catch {
+                Darwin.close(descriptor)
+                throw error
+            }
+            return HTTPBodyReadLease(size: clampedSize, source: .file(descriptor), owner: nil)
+        case .managed(let handle):
+            return try handle.registry.acquire(handle)
+        }
     }
 }
 

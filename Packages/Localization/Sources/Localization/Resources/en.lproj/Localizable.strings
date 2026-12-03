@@ -1,4 +1,7 @@
 // Simplified Chinese is the production fallback. Keep semantic keys stable.
+"advancedPane.conditionBodyLimit" = "Body condition size limit";
+"advancedPane.conditionBodyLimitHelp" = "Maximum request or response body size scanned by rule conditions. Bodies are scanned in streaming chunks with constant memory; larger bodies are skipped.";
+"advancedPane.conditionBodyLimitOption" = "%1$ld MiB";
 "advancedPane.copied" = "Copied";
 "advancedPane.copyTerminalProxy" = "Copy Terminal Proxy Command";
 "advancedPane.deleteOldFlows" = "Automatically delete old sessions (always on)";
@@ -11,6 +14,7 @@
 "advancedPane.recordingLabel" = "Capture:";
 "advancedPane.restoreProxy" = "Restore the original HTTP/HTTPS proxy when turned off or quit";
 "advancedPane.restoreProxyExplanation" = "Always on. If the app crashes, the proxy is also restored automatically on the next launch.";
+"advancedPane.ruleBodyLimitLabel" = "Rule matching:";
 "advancedPane.setupHelp" = "Configured with networksetup; asks for administrator authorization when needed";
 "advancedPane.setupLabel" = "Setup:";
 "advancedPane.terminalLabel" = "Terminal:";
@@ -290,7 +294,7 @@
 "sslProxyingList.removeSelection" = "Remove Selected";
 "sslProxyingList.sslHelp" = "About SSL Proxying";
 "sslProxyingList.sslListHelp" = "All hosts are decrypted by default; checked hosts in the exclusion list aren’t. Changes only affect new connections.";
-"settings.page.advanced.keywords" = "system proxy networksetup authorization original proxy restore auto delete old sessions cache limit terminal command";
+"settings.page.advanced.keywords" = "system proxy networksetup authorization original proxy restore auto delete old sessions cache limit rule matching body condition size terminal command";
 "settings.page.advanced.title" = "Advanced";
 "settings.page.appearance.keywords" = "font size font monospaced word wrap invisible characters row background zebra alternate rows resource usage memory speed time date 24-hour time zone theme dark light reset defaults";
 "settings.page.appearance.title" = "Appearance";
@@ -1280,7 +1284,7 @@
 "rules.conditionSummary.separator" = "; ";
 "ruleOutcome.unknownSize" = "A condition of rule “%1$@” couldn’t be evaluated: the message size is unknown.";
 "ruleOutcome.appUnknown" = "A condition of rule “%1$@” couldn’t be evaluated: the app that made this request hasn’t been identified yet.";
-"ruleOutcome.bodyTooLarge" = "A condition of rule “%1$@” couldn’t be evaluated: the body exceeds 1 MiB and was not read.";
+"ruleOutcome.bodyTooLarge" = "A condition of rule “%1$@” couldn’t be evaluated: the body exceeds the size limit and was not read.";
 "ruleOutcome.bodySkippedOnDisk" = "A condition of rule “%1$@” couldn’t be evaluated: the body was saved to disk and was not read.";
 "ruleOutcome.bodySkippedStreaming" = "A condition of rule “%1$@” couldn’t be evaluated: the body is streamed or has unknown length and was not read.";
 

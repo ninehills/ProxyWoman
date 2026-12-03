@@ -217,11 +217,22 @@ package final class BreakpointBodyRuntime: Sendable {
         var accepting = true
         var pins = 0
         var waiters: [CheckedContinuation<Void, Never>] = []
+        var conditionBodyBytes: Int
     }
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state: OSAllocatedUnfairLock<State>
     init(directory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("ProxyWoman-Breakpoints-" + UUID().uuidString),
          budgets: OwnedFileBudgets, limits: RulesLimits, hooks: BodyFileIOHooks = .init()) {
         self.directory = directory; self.budgets = budgets; self.limits = limits; self.hooks = hooks
+        self.state = OSAllocatedUnfairLock(initialState: State(conditionBodyBytes: max(0, limits.conditionBodyBytes)))
+    }
+    var effectiveLimits: RulesLimits {
+        var copy = limits
+        copy.conditionBodyBytes = state.withLock { $0.conditionBodyBytes }
+        return copy
+    }
+    func updateConditionBodyBytes(_ bytes: Int) {
+        let clamped = max(0, bytes)
+        state.withLock { $0.conditionBodyBytes = clamped }
     }
     func makeIO(eventLoop: EventLoop, pool: NIOThreadPool) -> BodyFileIO {
         BodyFileIO(directory: directory, eventLoop: eventLoop, budgets: budgets, limits: limits,

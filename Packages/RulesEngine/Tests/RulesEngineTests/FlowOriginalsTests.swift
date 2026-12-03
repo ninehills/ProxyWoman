@@ -117,7 +117,7 @@ private let textHeaders = [header("Content-Type", "text/plain")]
     }
 
     @Test func peekOverTheConditionCapIsTooLarge() {
-        let limits = RulesLimits()
+        let limits = RulesLimits(conditionBodyBytes: 1024)
         let big = Data(repeating: 0x61, count: limits.conditionBodyBytes + 1)
         let flow = ExecuteFixtures.flow(responseHeaders: textHeaders, responseBody: big)
         let body = FlowOriginals.of(flow)?.response?.body

@@ -8,9 +8,15 @@ import SwiftUI
 /// secondary grey, with a "view" link when something matched. Counted off the main actor, again whenever the group
 /// changes and whenever the store changes; a group that is not valid yet reads as zero.
 struct ConditionGroupCountLine: View {
+    private struct CountTrigger: Hashable {
+        let group: ConditionGroup?
+        let conditionBodyBytes: Int
+    }
+
     /// nil while the rows or the count are not valid yet.
     let group: ConditionGroup?
     let store: FlowStore
+    var limits: RulesLimits = RulesLimits()
     let showMatches: ([Int]) -> Void
 
     @State private var service = LiveMatchService()
@@ -38,10 +44,10 @@ struct ConditionGroupCountLine: View {
         .accessibilityElement(children: .contain)
         // The previous count stays until the new one is in, so the line does not flicker while typing. The stream
         // counts once after the debounce, then follows the store (sessions finishing, pausing, arriving); the task
-        // ends with the view or when the group changes.
-        .task(id: group) {
+        // ends with the view or when the group or condition body limit changes.
+        .task(id: CountTrigger(group: group, conditionBodyBytes: limits.conditionBodyBytes)) {
             guard let group else { report = nil; return }
-            for await next in service.updates(group, store: store) { report = next }
+            for await next in service.updates(group, store: store, limits: limits) { report = next }
         }
     }
 }

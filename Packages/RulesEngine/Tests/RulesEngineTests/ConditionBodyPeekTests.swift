@@ -92,8 +92,11 @@ struct ConditionBodyPeekTests {
         #expect(plan(json, length: 10, noBody: true) == .empty)  // HEAD, 204, 304, 1xx
         #expect(plan(json, length: 0) == .empty)
         #expect(plan([header("Content-Type", "text/event-stream"), header("Content-Length", "5")], length: 5) == .skip(.bodySkippedStreaming))
-        #expect(plan(json + [header("Transfer-Encoding", "chunked")], length: 5) == .skip(.bodySkippedStreaming))
-        #expect(plan(json, length: nil) == .skip(.bodySkippedStreaming))
+        #expect(plan([header("Content-Type", "application/x-ndjson")], length: nil) == .skip(.bodySkippedStreaming))
+        #expect(plan([header("Content-Type", "application/grpc+proto")], length: 10) == .skip(.bodySkippedStreaming))
+        #expect(plan([header("Content-Type", "multipart/x-mixed-replace; boundary=frame")], length: nil) == .skip(.bodySkippedStreaming))
+        #expect(plan(json + [header("Transfer-Encoding", "chunked")], length: 5) == .collect)
+        #expect(plan(json, length: nil) == .collect)
         #expect(plan(json, length: cap) == .collect)
         #expect(plan(json, length: cap + 1) == .skip(.bodyTooLarge))
         #expect(plan([header("Content-Type", "image/png")], length: 10) == .skip(.bodySkippedNotText))

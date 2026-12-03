@@ -1,6 +1,7 @@
 import FlowStore
 import Foundation
 import NIOCore
+import NIOHPACK
 import NIOHTTP1
 import NIOPosix
 import Testing
@@ -16,6 +17,10 @@ private func row(_ field: ConditionField, _ op: ConditionOperator, _ value: Stri
 
 private func rule(_ name: String, _ rows: [ConditionRow], _ actions: [ActionKind] = [.mark(red)]) -> Rule {
     Rule(name: name, conditions: ConditionGroup(rows: rows), actions: actions.map { RuleAction($0) })
+}
+
+private func setRequestHeader(_ name: String, _ value: String) -> ActionKind {
+    .editHeaders(direction: .request, operations: [.set(name: name, value: value)])
 }
 
 private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
@@ -98,16 +103,16 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
         }
     }
 
-    // MARK: bodies that are never collected
+    // MARK: chunked, streaming, and large bodies
 
-    @Test func chunkedRequestBodyIsSkippedAndNotHeld() async throws {
-        let peek = rule("peek", [row(.requestBody, .contains, "hello")])
-        try await ProxyFixture.run(rules: TestRules.provider([peek])) { fx in
+    @Test func chunkedRequestBodyMatchesWithZeroHoldTapAndHoldingRule() async throws {
+        // 1) Pure observation (.mark): Zero-Hold StreamingBodyTap forwards before chunk 2 AND marks the flow.
+        let observe = rule("observe", [row(.requestBody, .contains, "world")])
+        try await ProxyFixture.run(rules: TestRules.provider([observe])) { fx in
             let client = try await RawClient.connect(port: fx.proxyPort)
             do {
                 try await client.send(head(port: fx.origin.port, fields: "Transfer-Encoding: chunked\r\n") + chunk("hello "))
-                // Forwarded before the body ended: the origin is contacted while the client still uploads.
-                try await waitUntil("origin contacted") { fx.origin.acceptedConnections == 1 }
+                try await waitUntil("origin contacted before chunk 2") { fx.origin.acceptedConnections == 1 }
                 try await client.send(chunk("world") + "0\r\n\r\n")
                 try await client.waitUntilClosed()
                 #expect(String(decoding: client.remainingBytes(), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
@@ -115,27 +120,75 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
             } catch { try? await client.close(); throw error }
             #expect(fx.origin.receivedRequests.last?.body == Array("hello world".utf8))
             let flow = try await flow(fx)
-            #expect(flow.ruleMark == nil)
-            #expect(flow.provenance.ruleMatches?.outcomes == [RuleOutcome(ruleID: peek.id, code: .bodySkippedStreaming)])
+            #expect(flow.ruleMark?.source == .rule(id: observe.id, name: "observe"))
+        }
+
+        // 2) Pre-forward modifying rule (.editHeaders): streaming peeker matches across chunks and edits header.
+        let edit = rule("edit", [row(.requestBody, .contains, "world")], [setRequestHeader("X-Chunked-Hit", "1")])
+        try await ProxyFixture.run(rules: TestRules.provider([edit])) { fx in
+            let client = try await RawClient.connect(port: fx.proxyPort)
+            do {
+                try await client.send(head(port: fx.origin.port, fields: "Transfer-Encoding: chunked\r\n") + chunk("hello ") + chunk("world") + "0\r\n\r\n")
+                try await client.waitUntilClosed()
+                #expect(String(decoding: client.remainingBytes(), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
+                try await client.close()
+            } catch { try? await client.close(); throw error }
+            let received = try #require(fx.origin.receivedRequests.last)
+            #expect(received.head.headers.first(name: "x-chunked-hit") == "1")
+            #expect(received.body == Array("hello world".utf8))
+            let flow = try await flow(fx)
+            #expect(flow.provenance.ruleMatches?.ruleIDs == [edit.id])
+        }
+
+        // 3) Streaming SSE media type is still skipped as .bodySkippedStreaming and never held.
+        let sseRule = rule("sse", [row(.requestBody, .contains, "data")], [setRequestHeader("X-SSE-Hit", "1")])
+        try await ProxyFixture.run(rules: TestRules.provider([sseRule])) { fx in
+            let client = try await RawClient.connect(port: fx.proxyPort)
+            do {
+                try await client.send(head(port: fx.origin.port, contentType: "text/event-stream", fields: "Transfer-Encoding: chunked\r\n") + chunk("data: a\n\n"))
+                try await waitUntil("SSE forwarded immediately") { fx.origin.acceptedConnections == 1 }
+                try await client.send("0\r\n\r\n")
+                try await client.waitUntilClosed()
+                try await client.close()
+            } catch { try? await client.close(); throw error }
+            let flow = try await flow(fx)
+            #expect(flow.provenance.ruleMatches?.outcomes == [RuleOutcome(ruleID: sseRule.id, code: .bodySkippedStreaming)])
         }
     }
 
     @Test func oversizedRequestBodyIsNotCollected() async throws {
-        let peek = rule("peek", [row(.requestBody, .contains, "a")])
-        let size = 2 * 1_048_576
-        try await ProxyFixture.run(rules: TestRules.provider([peek])) { fx in
+        let limits = RulesLimits(minimumFreeDiskBytes: 0, conditionBodyBytes: 64 * 1024)
+        let budgets = OwnedFileBudgets(limits: limits)
+        let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
+        let peek = rule("peek", [row(.requestBody, .contains, "a")], [setRequestHeader("X-Peek", "1")])
+        let size = 128 * 1024
+        try await ProxyFixture.run(rules: TestRules.provider([peek]), bodyRuntime: runtime) { fx in
             let client = try await RawClient.connect(port: fx.proxyPort)
             do {
                 try await client.send(head(port: fx.origin.port, fields: "Content-Length: \(size)\r\n") + String(repeating: "a", count: 1024))
-                try await waitUntil("origin contacted") { fx.origin.acceptedConnections == 1 }
+                try await waitUntil("origin contacted immediately") { fx.origin.acceptedConnections == 1 }
                 try await client.send(String(repeating: "a", count: size - 1024))
                 try await client.waitUntilClosed()
                 #expect(String(decoding: client.remainingBytes(), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
                 try await client.close()
             } catch { try? await client.close(); throw error }
+            #expect(fx.origin.receivedRequests.last?.head.headers.first(name: "x-peek") == nil)
             let flow = try await flow(fx)
-            #expect(flow.ruleMark == nil)
             #expect(flow.provenance.ruleMatches?.outcomes == [RuleOutcome(ruleID: peek.id, code: .bodyTooLarge)])
+        }
+    }
+
+    @Test func twoMiBRequestBodyMatchesUnderDefaultLimits() async throws {
+        let needle = "needle-at-2mb"
+        let peek = rule("big-match", [row(.requestBody, .contains, needle)])
+        let body = String(repeating: "a", count: 2 * 1_048_576 - needle.utf8.count) + needle
+        try await ProxyFixture.run(rules: TestRules.provider([peek])) { fx in
+            let reply = try await post(fx, body: body)
+            #expect(reply.head.hasPrefix("HTTP/1.1 200 OK\r\n"))
+            #expect(reply.body.count == body.utf8.count)
+            let flow = try await flow(fx)
+            #expect(flow.ruleMark?.source == .rule(id: peek.id, name: "big-match"))
+            #expect(flow.provenance.ruleMatches?.ruleIDs == [peek.id])
         }
     }
 
@@ -231,7 +284,7 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
         let limits = RulesLimits(minimumFreeDiskBytes: 0)
         let budgets = OwnedFileBudgets(limits: limits)
         let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
-        let peek = rule("peek", [row(.requestBody, .contains, "x")])
+        let peek = rule("peek", [row(.requestBody, .contains, "x")], [setRequestHeader("X-Peek", "1")])
         try await ProxyFixture.run(rules: TestRules.provider([peek]), bodyRuntime: runtime) { fx in
             let client = try await RawClient.connect(port: fx.proxyPort)
             try await client.send(head(port: fx.origin.port, fields: "Content-Length: 10\r\n") + "abcd")
@@ -250,7 +303,7 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
         let limits = RulesLimits(minimumFreeDiskBytes: 0, rewriteSeconds: 1)
         let budgets = OwnedFileBudgets(limits: limits)
         let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
-        let peek = rule("peek", [row(.requestBody, .contains, "hello")])
+        let peek = rule("peek", [row(.requestBody, .contains, "hello")], [setRequestHeader("X-Peek", "1")])
         try await ProxyFixture.run(rules: TestRules.provider([peek]), bodyRuntime: runtime) { fx in
             let client = try await RawClient.connect(port: fx.proxyPort)
             do {
@@ -262,9 +315,9 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
                 #expect(String(decoding: client.remainingBytes(), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
                 try await client.close()
             } catch { try? await client.close(); throw error }
+            #expect(fx.origin.receivedRequests.last?.head.headers.first(name: "x-peek") == nil)
             #expect(fx.origin.receivedRequests.last?.body == Array("hello".utf8))
             let flow = try await flow(fx)
-            #expect(flow.ruleMark == nil)
             #expect(flow.provenance.ruleMatches?.outcomes == [RuleOutcome(ruleID: peek.id, code: .bodySkippedUnavailable)])
             try await waitUntil("released: \(budgets.snapshot())") { budgets.snapshot().reservedBytes == 0 }
         }
@@ -276,7 +329,7 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
         let limits = RulesLimits(minimumFreeDiskBytes: 0, rewriteSeconds: 1)
         let budgets = OwnedFileBudgets(limits: limits)
         let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
-        let peek = rule("peek", [row(.requestBody, .contains, "hello")])
+        let peek = rule("peek", [row(.requestBody, .contains, "hello")], [setRequestHeader("X-Peek", "1")])
         try await ProxyFixture.run(rules: TestRules.provider([peek]), bodyRuntime: runtime) { fx in
             let client = try await RawClient.connect(port: fx.proxyPort)
             do {
@@ -328,11 +381,12 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
         }
     }
 
-    /// The stale pooled connection replay of R2 is kept for every request that is not peeked; a peeked
-    /// request, like a rewritten one, is never sent twice.
+    /// The stale pooled connection replay of R2 is kept for every request that is not held for a peek;
+    /// a request held for a modifying body-condition rule, like a rewritten one, is never sent twice.
     @Test func staleConnectionReplayIsKeptForRequestsThatAreNotPeeked() async throws {
-        let elsewhere = rule("elsewhere", [row(.host, .equals, "other.test"), row(.requestBody, .contains, "hello")])
-        let here = rule("here", [row(.requestBody, .contains, "hello")])
+        let elsewhere = rule("elsewhere", [row(.host, .equals, "other.test"), row(.requestBody, .contains, "hello")],
+                             [setRequestHeader("X-Peek", "1")])
+        let here = rule("here", [row(.requestBody, .contains, "hello")], [setRequestHeader("X-Peek", "1")])
         for (rules, replayed) in [([elsewhere], true), ([here], false)] {
             let origin = try await StaleOrigin.start()
             try await ProxyFixture.run(rules: TestRules.provider(rules)) { fx in
@@ -376,9 +430,9 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
 
     @Test func publicationHoldIsReleasedOnThePeekPaths() async throws {
         // A rule that can hide at the request point holds new flows back from subscribers until the
-        // request point ran (R2); on the peek paths that point runs later, off the loop.
+        // request point ran (R2); on the holding peek paths that point runs later, off the loop.
         let hider = rule("hider", [row(.host, .equals, "never.test")], [.hide])
-        let peek = rule("peek", [row(.requestBody, .contains, "x")])
+        let peek = rule("peek", [row(.requestBody, .contains, "x")], [setRequestHeader("X-Peek", "1")])
         try await ProxyFixture.run(rules: TestRules.provider([hider, peek])) { fx in
             let announced = Announced(fx.store)
             // Collecting: still held.
@@ -390,9 +444,9 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
             let fence = try await waitForFlow(fx.store) { $0.path == "/hello" }
             try await waitUntil("the fence is announced") { announced.contains(fence.id) }
             #expect(!announced.contains(held.id))
-            // Not collected (chunked), judged off the loop, then streaming: announced while still in progress.
+            // Not collected (SSE stream), judged off the loop, then streaming: announced while still in progress.
             let streaming = try await RawClient.connect(port: fx.proxyPort)
-            try await streaming.send(head(port: fx.origin.port, fields: "Transfer-Encoding: chunked\r\n") + "1\r\nx\r\n")
+            try await streaming.send(head(port: fx.origin.port, contentType: "text/event-stream", fields: "Transfer-Encoding: chunked\r\n") + "1\r\nx\r\n")
             let open = try await waitForFlow(fx.store) { $0.path == "/echo" && $0.id != held.id }
             try await waitUntil("the streaming flow is announced") { announced.contains(open.id) }
             #expect(fx.store.flow(open.id)?.state == .inProgress)
@@ -423,20 +477,25 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
 
     @Test func noBodyRowsNoPeeker() async throws {
         let plain = rule("plain", [ConditionRow(field: .pathAndQuery, op: .startsWith, value: "/")])
-        let peek = rule("peek", [row(.requestBody, .contains, "x")])
+        let holdingPeek = rule("peek", [row(.requestBody, .contains, "x")], [setRequestHeader("X-Peek", "1")])
+        let tapPeek = rule("tap", [row(.requestBody, .contains, "x")], [.mark(red)])
         try await withConnectionFixture { fixture in
             fixture.environment.bodyRuntime = BreakpointBodyRuntime(budgets: OwnedFileBudgets(limits: RulesLimits()), limits: RulesLimits())
             let headers = HTTPHeaders([("Host", "example.test"), ("Content-Type", "text/plain"), ("Content-Length", "5")])
-            for (path, rules, peeks) in [("/none", [plain], false), ("/some", [plain, peek], true)] {
+            for (path, rules, expectsPeeker, expectsTap, expectsSyncMark) in [
+                ("/none", [plain], false, false, true),
+                ("/hold", [plain, holdingPeek], true, false, false),
+                ("/tap", [plain, tapPeek], false, true, true),
+            ] {
                 let writer = RecordingResponseWriter(channel: fixture.client)
                 let exchange = fixture.admit(path, method: .POST, headers: headers, writer: writer,
                                              context: fixture.context(rules: TestRules.provider(rules)))
                 exchange.execute()
-                #expect((exchange.bodyGate is ExchangeBodyPeeker) == peeks, "\(path)")
-                #expect(exchange.requestPeek.started == peeks, "\(path)")
-                // Without body rows the request point ran synchronously: the mark is already there.
+                #expect((exchange.bodyGate is ExchangeBodyPeeker) == expectsPeeker, "\(path)")
+                #expect((exchange.requestTap != nil) == expectsTap, "\(path)")
+                #expect(exchange.requestPeek.started == (expectsPeeker || expectsTap), "\(path)")
                 let flow = try fixture.flow(path)
-                #expect((flow.ruleMark != nil) == !peeks, "\(path)")
+                #expect((flow.ruleMark != nil) == expectsSyncMark, "\(path)")
             }
         }
     }
@@ -454,6 +513,150 @@ private func rewrite(_ find: String, _ replacement: String) -> ActionKind {
                 #expect(flow.ruleMark?.source == .rule(id: vip.id, name: "vip"))
                 #expect(try flow.messages[.upstreamRequest]?.body?.load() == Data("fixture-body".utf8))
             }
+        }
+    }
+
+    // MARK: Zero-Hold tap, PrefixThenStreamContinuation, HTTP/2 unknown-length, dynamic limits
+
+    @Test func zeroHoldRequestBodyTapStreamsWithoutSpool() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0)
+        let budgets = OwnedFileBudgets(limits: limits)
+        let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
+        let vip = rule("vip-tap", [row(.requestBody, .contains, "vip-world")])
+        try await ProxyFixture.run(rules: TestRules.provider([vip]), bodyRuntime: runtime) { fx in
+            let client = try await RawClient.connect(port: fx.proxyPort)
+            do {
+                try await client.send(head(port: fx.origin.port, fields: "Content-Length: 16\r\n") + "hello ")
+                try await waitUntil("origin contacted before second chunk") { fx.origin.acceptedConnections == 1 }
+                #expect((budgets.snapshot().bytes[.breakpoint] ?? 0) == 0, "Zero-Hold tap must not use spool budget")
+                try await client.send("vip-world!")
+                try await client.waitUntilClosed()
+                #expect(String(decoding: client.remainingBytes(), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
+                try await client.close()
+            } catch { try? await client.close(); throw error }
+            #expect(fx.origin.receivedRequests.last?.body == Array("hello vip-world!".utf8))
+            let flow = try await flow(fx)
+            #expect(flow.ruleMark?.source == .rule(id: vip.id, name: "vip-tap"))
+            #expect(flow.provenance.ruleMatches?.ruleIDs == [vip.id])
+            try await waitUntil("budgets released: \(budgets.snapshot())") { budgets.snapshot().reservedBytes == 0 }
+            #expect(spoolFiles(runtime).isEmpty)
+        }
+    }
+
+    @Test func chunkedRequestOverflowSpillsPrefixWithout502() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0, conditionBodyBytes: 4096)
+        let budgets = OwnedFileBudgets(limits: limits)
+        let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
+        let hold = rule("hold", [row(.requestBody, .contains, "never-present")], [setRequestHeader("X-Hit", "1")])
+        try await ProxyFixture.run(rules: TestRules.provider([hold]), bodyRuntime: runtime) { fx in
+            let chunks = (0..<16).map { i in String(repeating: Character(UnicodeScalar(65 + i)!), count: 2048) }
+            let expectedBody = Array(chunks.joined().utf8)
+            let client = try await RawClient.connect(port: fx.proxyPort)
+            do {
+                var wire = head(port: fx.origin.port, fields: "Transfer-Encoding: chunked\r\n")
+                for part in chunks { wire += chunk(part) }
+                wire += "0\r\n\r\n"
+                try await client.send(wire)
+                try await client.waitUntilClosed()
+                let reply = String(decoding: client.remainingBytes(), as: UTF8.self)
+                #expect(reply.hasPrefix("HTTP/1.1 200 OK\r\n"), "overflow must spill cleanly without 502: \(reply.prefix(120))")
+                try await client.close()
+            } catch { try? await client.close(); throw error }
+            let received = try #require(fx.origin.receivedRequests.last)
+            #expect(received.head.headers.first(name: "x-hit") == nil)
+            #expect(received.body == expectedBody)
+            let flow = try await flow(fx)
+            #expect(flow.provenance.ruleMatches?.outcomes == [RuleOutcome(ruleID: hold.id, code: .bodyTooLarge)])
+            try await waitUntil("budgets released: \(budgets.snapshot())") { budgets.snapshot().reservedBytes == 0 }
+            try await waitUntil("spool files released: \(spoolFiles(runtime))") { spoolFiles(runtime).isEmpty }
+        }
+    }
+
+    @Test func earlyDecisionRequestSpillsPrefixAndEditsHeader() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0)
+        let budgets = OwnedFileBudgets(limits: limits)
+        let runtime = BreakpointBodyRuntime(budgets: budgets, limits: limits)
+        let early = rule("early", [row(.requestBody, .contains, "vip")], [setRequestHeader("X-VIP", "yes")])
+        try await ProxyFixture.run(rules: TestRules.provider([early]), bodyRuntime: runtime) { fx in
+            let client = try await RawClient.connect(port: fx.proxyPort)
+            do {
+                try await client.send(head(port: fx.origin.port, fields: "Transfer-Encoding: chunked\r\n") + chunk("hello vip "))
+                // Early decision must spill prefix and forward head+prefix BEFORE chunk 2 arrives.
+                try await waitUntil("origin contacted on early decision") { fx.origin.acceptedConnections == 1 }
+                try await client.send(chunk("tail-bytes") + "0\r\n\r\n")
+                try await client.waitUntilClosed()
+                #expect(String(decoding: client.remainingBytes(), as: UTF8.self).hasPrefix("HTTP/1.1 200 OK\r\n"))
+                try await client.close()
+            } catch { try? await client.close(); throw error }
+            let received = try #require(fx.origin.receivedRequests.last)
+            #expect(received.head.headers.first(name: "x-vip") == "yes")
+            #expect(received.body == Array("hello vip tail-bytes".utf8))
+            let flow = try await flow(fx)
+            #expect(flow.provenance.ruleMatches?.ruleIDs == [early.id])
+            try await waitUntil("budgets released: \(budgets.snapshot())") { budgets.snapshot().reservedBytes == 0 }
+            try await waitUntil("spool files released: \(spoolFiles(runtime))") { spoolFiles(runtime).isEmpty }
+        }
+    }
+
+    @Test func http2UnknownLengthRequestBodyMatches() async throws {
+        let edit = rule("h2-edit", [row(.requestBody, .contains, "vip-part2")], [setRequestHeader("x-h2-hit", "1"), .mark(red)])
+        try await HTTP2TestOrigin.withOrigin(protocols: ["h2"]) { origin in
+            try await HTTP2ProxyFixture.withProxy(origin: origin, downstreamH2: true, rules: TestRules.provider([edit])) { fixture, client in
+                let hpack = HPACKHeaders([
+                    (":method", "POST"),
+                    (":scheme", "https"),
+                    (":authority", "localhost:\(origin.port)"),
+                    (":path", "/h2stream"),
+                    ("content-type", "text/plain"),
+                ])
+                let pending = try await client.startRawRequest(headers: hpack)
+                try await pending.body("part1-")
+                try await pending.body("vip-part2", endStream: true)
+                let reply = try await pending.response.get()
+                #expect(reply.status == 200)
+                #expect(origin.counts.bodies["/h2stream"] == "part1-vip-part2")
+                #expect(origin.counts.requestHeaders.first?.first(name: "x-h2-hit") == "1")
+                try await waitForCompletedFlows(fixture.store, atLeast: 1)
+                let flow = try #require(fixture.store.allFlows().first { $0.path == "/h2stream" })
+                #expect(flow.ruleMark?.source == .rule(id: edit.id, name: "h2-edit"))
+            }
+        }
+    }
+
+    @Test func dynamicConditionBodyBytesAppliesToLiveKeepAliveConnection() async throws {
+        let hit = rule("live-cap", [row(.requestBody, .contains, "live-needle")])
+        let payload = String(repeating: "x", count: 8_192) + "live-needle"
+        try await ProxyFixture.run(rules: TestRules.provider([hit])) { fx in
+            let client = try await RawClient.connect(port: fx.proxyPort)
+            do {
+                let req = "POST http://127.0.0.1:\(fx.origin.port)/echo HTTP/1.1\r\n"
+                    + "Host: 127.0.0.1:\(fx.origin.port)\r\nContent-Type: text/plain\r\n"
+                    + "Content-Length: \(payload.utf8.count)\r\n\r\n" + payload
+
+                // 1) Default 50 MiB limit: matches.
+                try await client.send(req)
+                _ = try await client.receive(until: "live-needle")
+                try await waitForCompletedFlows(fx.store, atLeast: 1)
+                #expect(fx.store.allFlows().last?.ruleMark?.source == .rule(id: hit.id, name: "live-cap"))
+
+                // 2) Shrink cap live on the SAME keep-alive connection: skipped as .bodyTooLarge.
+                fx.server.updateConditionBodyBytes(1024)
+                try await client.send(req)
+                _ = try await client.receive(until: "live-needle")
+                try await waitForCompletedFlows(fx.store, atLeast: 2)
+                let second = try #require(fx.store.allFlows().last)
+                #expect(second.ruleMark == nil)
+                #expect(second.provenance.ruleMatches?.outcomes == [RuleOutcome(ruleID: hit.id, code: .bodyTooLarge)])
+
+                // 3) Raise cap live on the SAME keep-alive connection: matches again.
+                fx.server.updateConditionBodyBytes(65_536)
+                try await client.send(req)
+                _ = try await client.receive(until: "live-needle")
+                try await waitForCompletedFlows(fx.store, atLeast: 3)
+                #expect(fx.store.allFlows().last?.ruleMark?.source == .rule(id: hit.id, name: "live-cap"))
+
+                try await client.close()
+            } catch { try? await client.close(); throw error }
         }
     }
 }

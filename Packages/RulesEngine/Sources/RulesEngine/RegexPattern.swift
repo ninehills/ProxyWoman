@@ -137,6 +137,54 @@ public final class RegexPattern: Sendable {
         return run(text, limit: capped ? maxDuration! : budget.maxDuration, allowanceBound: capped, inputCap: maxInputBytes)
     }
 
+    var bodyBudget: RegexBudget { budget }
+
+    /// Evaluates one streaming body window within `searchRange` against a shared per-body `deadline`.
+    /// When `withoutAnchoringBounds` is true, sentinel characters outside `searchRange` suppress false
+    /// `^`/`$`/`\A`/`\z` hits at internal chunk boundaries. Does not reset breaker strikes until the
+    /// caller confirms body completion via `recordBodyCompletion()`.
+    func matchesBodyWindow(
+        _ text: String,
+        searchRange: NSRange,
+        withoutAnchoringBounds: Bool,
+        deadline: Duration,
+        countsStrikes: Bool,
+        checkDeadlineBeforeRun: Bool
+    ) -> RegexMatchResult {
+        guard !breaker.isOpen(limit: budget.maxStrikes) else { return .disabled }
+        let clock = budget.clock
+        if checkDeadlineBeforeRun, clock() > deadline {
+            if countsStrikes { breaker.recordTimeout(limit: budget.maxStrikes) }
+            return .timedOut
+        }
+        var matched = false
+        var timedOut = false
+        let options: NSRegularExpression.MatchingOptions =
+            withoutAnchoringBounds ? [.reportProgress, .withoutAnchoringBounds] : [.reportProgress]
+        expression.enumerateMatches(in: text, options: options, range: searchRange) { result, flags, stop in
+            if result != nil {
+                matched = true
+                stop.pointee = true
+            } else if flags.contains(.progress), !timedOut, clock() > deadline {
+                timedOut = true
+                stop.pointee = true
+            }
+        }
+        if matched {
+            breaker.recordCompletion()
+            return .matched
+        }
+        if timedOut {
+            if countsStrikes { breaker.recordTimeout(limit: budget.maxStrikes) }
+            return .timedOut
+        }
+        return .noMatch
+    }
+
+    func recordBodyCompletion() {
+        breaker.recordCompletion()
+    }
+
     /// Like `matches(_:)`, but the time also comes out of the exchange's shared `allowance`: one
     /// match gets at most the standard budget and at most what is left. A timeout caused by the
     /// allowance running out is not the pattern's fault, so it is not a strike.

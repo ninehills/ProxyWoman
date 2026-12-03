@@ -51,6 +51,8 @@ public struct RulesLimits: Sendable, Equatable {
     public var conditionBodyBytes: Int
     /// Overall cap on collecting one body for conditions (the idle deadline is `rewriteSeconds`).
     public var conditionBodyTotalSeconds: Int
+    /// Service-wide memory budget for concurrent streaming body scans, in bytes.
+    public var bodyScanMemoryBytes: Int
     /// A handwritten response's text, in UTF-8 bytes.
     public var handwrittenResponseBytes: Int
     /// All delay actions of one exchange added up, in milliseconds; the rest is cut off.
@@ -80,11 +82,11 @@ public struct RulesLimits: Sendable, Equatable {
         rewriteBodyBytes: Int = 8_388_608, rewriteSeconds: Int = 30, rewriteTotalSeconds: Int = 600,
         ruleActions: Int = 16, ruleConditionRows: Int = 32, ruleCount: Int = 500, groupDepth: Int = 3,
         migrationNoticePairs: Int = 2_000, markTextBytes: Int = 256, commentBytes: Int = 4_096,
-        conditionBodyBytes: Int = 1_048_576, conditionBodyTotalSeconds: Int = 60,
+        conditionBodyBytes: Int = 52_428_800, conditionBodyTotalSeconds: Int = 60,
         handwrittenResponseBytes: Int = 65_536, delayMillisecondsMax: Int = 60_000,
         packFileBytes: Int = 134_217_728, packExpandedBytes: Int = 268_435_456,
         packAssetBytes: Int = 67_108_864, packEntries: Int = 600, packManifestBytes: Int = 65_536,
-        packGroups: Int = 500
+        packGroups: Int = 500, bodyScanMemoryBytes: Int = 16_777_216
     ) {
         self.configBytes = configBytes
         self.fieldBytes = fieldBytes
@@ -118,6 +120,7 @@ public struct RulesLimits: Sendable, Equatable {
         self.commentBytes = commentBytes
         self.conditionBodyBytes = conditionBodyBytes
         self.conditionBodyTotalSeconds = conditionBodyTotalSeconds
+        self.bodyScanMemoryBytes = bodyScanMemoryBytes
         self.handwrittenResponseBytes = handwrittenResponseBytes
         self.delayMillisecondsMax = delayMillisecondsMax
         self.packFileBytes = packFileBytes

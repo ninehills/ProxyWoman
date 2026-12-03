@@ -59,6 +59,28 @@ private final class PeekerFixture: Sendable {
         }
     }
 
+    func makeStreaming(
+        expectedLength: Int64?,
+        direction: HTTPMessageDirection = .request,
+        headers: [HeaderField] = [HeaderField(name: "Content-Type", value: "text/plain")],
+        plan: BodyMatchPlan,
+        cache: PatternCache = .shared,
+        materializeWithinRewriteCap: Bool = false,
+        allowEarlyExit: Bool = false
+    ) async throws -> NIOLoopBound<ExchangeBodyPeeker> {
+        let events = self.events, io = self.io, limits = self.limits, loop = self.loop
+        return try await onLoop {
+            let peeker = try ExchangeBodyPeeker(
+                loop: loop, io: io, limits: limits, expectedLength: expectedLength, headers: headers,
+                direction: direction, plan: plan, cache: cache,
+                materializeWithinRewriteCap: materializeWithinRewriteCap, allowEarlyExit: allowEarlyExit,
+                changed: { events.changed() },
+                completed: { events.streamingCompleted($0) },
+                failed: { events.failed($0) })
+            return NIOLoopBound(peeker, eventLoop: loop)
+        }
+    }
+
     func feed(_ gate: NIOLoopBound<ExchangeBodyPeeker>, _ chunks: [String], end: Bool = true) async throws {
         try await onLoop {
             for chunk in chunks { gate.value.append(ByteBuffer(string: chunk)) }
@@ -67,8 +89,14 @@ private final class PeekerFixture: Sendable {
     }
 
     func waitReleased() async throws {
-        try await waitUntil("budgets \(budgets.snapshot()) and files \(files) released") {
-            budgets.snapshot().reservedBytes == 0 && files.isEmpty
+        let deadline = ContinuousClock.now + .seconds(5)
+        while budgets.snapshot().reservedBytes != 0 || !files.isEmpty {
+            await loop.run()
+            if budgets.snapshot().reservedBytes == 0 && files.isEmpty { return }
+            guard ContinuousClock.now < deadline else {
+                throw WaitTimeout(description: "budgets \(budgets.snapshot()) and files \(files) released")
+            }
+            try await Task.sleep(for: .milliseconds(20))
         }
     }
 }
@@ -78,17 +106,31 @@ private final class PeekerEvents: Sendable {
     struct State: Sendable {
         var changes = 0
         var completions: [(ExactBodySource, BodyPeek)] = []
+        var streamingCompletions: [BodyPeekCompletion] = []
         var failures: [BodyRewriteFailure] = []
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var snapshot: State { state.withLock { $0 } }
     func changed() { state.withLock { $0.changes += 1 } }
     func completed(_ source: ExactBodySource, _ peek: BodyPeek) { state.withLock { $0.completions.append((source, peek)) } }
+    func streamingCompleted(_ completion: BodyPeekCompletion) { state.withLock { $0.streamingCompletions.append(completion) } }
     func failed(_ failure: BodyRewriteFailure) { state.withLock { $0.failures.append(failure) } }
 
     func completion() async throws -> (ExactBodySource, BodyPeek) {
         try await waitUntil("a completion; \(snapshot.failures)") { !snapshot.completions.isEmpty }
         return snapshot.completions[0]
+    }
+    func streamingCompletion(on loop: NIOAsyncTestingEventLoop) async throws -> BodyPeekCompletion {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while snapshot.streamingCompletions.isEmpty {
+            await loop.run()
+            if !snapshot.streamingCompletions.isEmpty { break }
+            guard ContinuousClock.now < deadline else {
+                throw WaitTimeout(description: "a streaming completion; failures: \(snapshot.failures)")
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        return snapshot.streamingCompletions[0]
     }
     func failure() async throws -> BodyRewriteFailure {
         try await waitUntil("a failure; \(snapshot.completions.count) completions") { !snapshot.failures.isEmpty }
@@ -285,5 +327,164 @@ private func readAll(_ source: ExactBodySource) async throws -> String {
         source.cancel()
         try await f.waitReleased()
         try await f.close()
+    }
+
+    // MARK: Streaming plan mode
+
+    @Test func streamingPlanMatchesAcross64KiBBoundary() async throws {
+        let f = PeekerFixture()
+        let key = BodyPredicateKey(op: .contains, value: "CROSS_BOUNDARY_NEEDLE", caseSensitive: true)
+        let plan = BodyMatchPlan(predicates: [key])
+        let prefix = String(repeating: "a", count: 65_530)
+        let suffix = String(repeating: "b", count: 8_192)
+        let full = prefix + "CROSS_BOUNDARY_NEEDLE" + suffix
+        let gate = try await f.makeStreaming(expectedLength: Int64(full.utf8.count), plan: plan, allowEarlyExit: false)
+        try await f.onLoop { gate.value.start() }
+        // Split right across the 65,536-byte boundary.
+        let splitIdx = full.index(full.startIndex, offsetBy: 65_536)
+        try await f.feed(gate, [String(full[..<splitIdx]), String(full[splitIdx...])])
+        let completion = try await f.events.streamingCompletion(on: f.loop)
+        guard case .complete(let source, let peek) = completion else {
+            Issue.record("expected .complete, got \(completion)")
+            try await f.close()
+            return
+        }
+        guard case .evaluated(let report) = peek else {
+            Issue.record("expected .evaluated, got \(peek)")
+            source.cancel()
+            try await f.close()
+            return
+        }
+        #expect(report.results[key] == .matched)
+        #expect(try await readAll(source) == full)
+        #expect(f.events.snapshot.failures.isEmpty)
+        source.cancel()
+        try await f.waitReleased()
+        try await f.close()
+    }
+
+    @Test func streamingUnknownLengthCompletesNormally() async throws {
+        let f = PeekerFixture()
+        let key = BodyPredicateKey(op: .contains, value: "vip-chunk", caseSensitive: false)
+        let plan = BodyMatchPlan(predicates: [key])
+        let gate = try await f.makeStreaming(expectedLength: nil, plan: plan, allowEarlyExit: false)
+        try await f.onLoop { gate.value.start() }
+        try await f.feed(gate, ["alpha-", "VIP-CHUNK-", "omega"])
+        let completion = try await f.events.streamingCompletion(on: f.loop)
+        guard case .complete(let source, let peek) = completion else {
+            Issue.record("expected .complete, got \(completion)")
+            try await f.close()
+            return
+        }
+        guard case .evaluated(let report) = peek else {
+            Issue.record("expected .evaluated, got \(peek)")
+            source.cancel()
+            try await f.close()
+            return
+        }
+        #expect(report.results[key] == .matched)
+        #expect(try await readAll(source) == "alpha-VIP-CHUNK-omega")
+        source.cancel()
+        try await f.waitReleased()
+        try await f.close()
+    }
+
+    @Test func streamingUnknownLengthOverflowSpillsPrefixWithoutFailure() async throws {
+        let limits = RulesLimits(minimumFreeDiskBytes: 0, conditionBodyBytes: 4096)
+        let f = PeekerFixture(limits: limits)
+        let key = BodyPredicateKey(op: .contains, value: "never-present", caseSensitive: true)
+        let plan = BodyMatchPlan(predicates: [key])
+        let gate = try await f.makeStreaming(expectedLength: nil, plan: plan, allowEarlyExit: true)
+        try await f.onLoop { gate.value.start() }
+        let chunks = (0..<8).map { i in String(repeating: Character(UnicodeScalar(65 + i)!), count: 2048) }
+        let expected = chunks.joined()
+        try await f.feed(gate, chunks)
+        let completion = try await f.events.streamingCompletion(on: f.loop)
+        guard case .prefix(let source, let tail, let peek) = completion else {
+            Issue.record("expected .prefix, got \(completion)")
+            try await f.close()
+            return
+        }
+        #expect(peek == .skipped(.bodyTooLarge))
+        #expect(f.events.snapshot.failures.isEmpty)
+        var reassembled = ""
+        if let source {
+            #expect(source.size == 4096)
+            reassembled += try await readAll(source)
+        }
+        var sawEnd = false
+        for part in tail {
+            switch part {
+            case .body(let buf): reassembled += String(buffer: buf)
+            case .end: sawEnd = true
+            }
+        }
+        #expect(sawEnd)
+        #expect(reassembled == expected)
+        source?.cancel()
+        try await f.waitReleased()
+        try await f.close()
+    }
+
+    @Test func streamingEarlyDecisionSpillsPrefixBeforeEnd() async throws {
+        let f = PeekerFixture()
+        let key = BodyPredicateKey(op: .contains, value: "vip", caseSensitive: false)
+        let plan = BodyMatchPlan(predicates: [key])
+        let gate = try await f.makeStreaming(expectedLength: nil, plan: plan, allowEarlyExit: true)
+        try await f.onLoop { gate.value.start() }
+        // Feed first chunk WITHOUT calling finishBody: early decision should emit .prefix immediately.
+        try await f.feed(gate, ["hello vip "], end: false)
+        let completion = try await f.events.streamingCompletion(on: f.loop)
+        guard case .prefix(let source, let tail, let peek) = completion else {
+            Issue.record("expected .prefix, got \(completion)")
+            try await f.close()
+            return
+        }
+        guard case .evaluated(let report) = peek else {
+            Issue.record("expected .evaluated, got \(peek)")
+            source?.cancel()
+            try await f.close()
+            return
+        }
+        #expect(report.results[key] == .matched)
+        var reassembled = ""
+        if let source { reassembled += try await readAll(source) }
+        for part in tail {
+            if case .body(let buf) = part { reassembled += String(buffer: buf) }
+        }
+        #expect(reassembled == "hello vip ")
+        #expect(f.events.snapshot.failures.isEmpty)
+        source?.cancel()
+        try await f.waitReleased()
+        try await f.close()
+    }
+
+    @Test func streamingBodyScanBudgetReservedAndExhaustionDegradesCleanly() async throws {
+        // Part A: active streaming peeker reserves exactly 256 KiB in .bodyScan and releases on abandon.
+        let f = PeekerFixture()
+        let key = BodyPredicateKey(op: .contains, value: "vip", caseSensitive: true)
+        let plan = BodyMatchPlan(predicates: [key])
+        let gate = try await f.makeStreaming(expectedLength: 10, plan: plan, allowEarlyExit: false)
+        #expect(f.budgets.snapshot().bytes[.bodyScan] == ExchangeBodyPeeker.scanBudgetBytes)
+        try await f.onLoop { gate.value.abandon() }
+        try await f.waitReleased()
+        try await f.close()
+
+        // Part B: when .bodyScan budget is too small, start() degrades cleanly without spooling or failing.
+        let tight = PeekerFixture(limits: RulesLimits(minimumFreeDiskBytes: 0, bodyScanMemoryBytes: 1024))
+        let degraded = try await tight.makeStreaming(expectedLength: 10, plan: plan, allowEarlyExit: true)
+        #expect(tight.budgets.snapshot().reservedBytes == 0)
+        try await tight.onLoop { degraded.value.start() }
+        let completion = try await tight.events.streamingCompletion(on: tight.loop)
+        guard case .prefix(let source, let tail, let peek) = completion else {
+            Issue.record("expected degraded .prefix, got \(completion)")
+            try await tight.close()
+            return
+        }
+        #expect(source == nil && tail.isEmpty)
+        #expect(peek == .skipped(.bodySkippedUnavailable))
+        #expect(tight.events.snapshot.failures.isEmpty)
+        try await tight.waitReleased()
+        try await tight.close()
     }
 }

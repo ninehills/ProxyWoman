@@ -21,6 +21,8 @@ let package = Package(
     targets: [
         .target(name: "CWebSocketZlib", path: "Packages/CWebSocketZlib", publicHeadersPath: "include",
                 linkerSettings: [.linkedLibrary("z")]),
+        .target(name: "CBodyCodec", path: "Packages/CBodyCodec", publicHeadersPath: "include",
+                linkerSettings: [.linkedLibrary("z")]),
         .target(
             name: "Localization",
             path: "Packages/Localization/Sources/Localization",
@@ -43,7 +45,7 @@ let package = Package(
         ),
         .target(
             name: "RulesEngine",
-            dependencies: ["FlowStore"],
+            dependencies: ["FlowStore", "CBodyCodec"],
             path: "Packages/RulesEngine/Sources/RulesEngine"
         ),
         .testTarget(

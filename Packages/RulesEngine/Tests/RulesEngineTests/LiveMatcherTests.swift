@@ -216,20 +216,28 @@ private let textType = [header("Content-Type", "text/plain")]
         return (body, directory)
     }
 
-    @Test func bodyOnDiskIsSkippedAndCounted() throws {
+    @Test func bodyOnDiskIsStreamedAndMatchedAndOversizedIsSkipped() throws {
         let (body, directory) = try onDiskBody()
         defer { try? FileManager.default.removeItem(at: directory) }
         var flow = legacy(1)
         flow.messages[.downstreamRequest] = request(.downstreamRequest, path: "/")
         flow.messages[.upstreamResponse] = response(.upstreamResponse, status: 200, headers: textType, body: body)
+        // Spilled >1 MiB body on disk is now streamed and matched under the 50 MiB default cap.
         let contains = group(row(.responseBody, .contains, "a"))
         let report = LiveMatcher.evaluate(contains, over: [flow])
-        #expect(report == LiveMatchReport(matchedIDs: [], scanned: 1, skippedInProgress: 0, skippedLargeBodies: 1))
-        // An unknown row is not "no row matches": the none combination does not match either.
+        #expect(report == LiveMatchReport(matchedIDs: [1], scanned: 1, skippedInProgress: 0, skippedLargeBodies: 0))
+        // `none` mode matches when the spilled body does not contain the absent substring.
         let none = LiveMatcher.evaluate(group(row(.responseBody, .contains, "zzz"), mode: .none), over: [flow])
-        #expect(none.matchedIDs.isEmpty && none.skippedLargeBodies == 1)
-        // A condition that never reads the body does not skip it.
-        let headersOnly = LiveMatcher.evaluate(group(row(.statusCode, .equals, "200")), over: [flow])
+        #expect(none == LiveMatchReport(matchedIDs: [1], scanned: 1, skippedInProgress: 0, skippedLargeBodies: 0))
+        // A spilled body exceeding `conditionBodyBytes` is skipped and counted.
+        let tightLimits = RulesLimits(conditionBodyBytes: 1_000_000)
+        let oversized = LiveMatcher.evaluate(contains, over: [flow], limits: tightLimits)
+        #expect(oversized == LiveMatchReport(matchedIDs: [], scanned: 1, skippedInProgress: 0, skippedLargeBodies: 1))
+        let oversizedNone = LiveMatcher.evaluate(
+            group(row(.responseBody, .contains, "zzz"), mode: .none), over: [flow], limits: tightLimits)
+        #expect(oversizedNone.matchedIDs.isEmpty && oversizedNone.skippedLargeBodies == 1)
+        // A condition that never reads the body does not skip it even when over cap.
+        let headersOnly = LiveMatcher.evaluate(group(row(.statusCode, .equals, "200")), over: [flow], limits: tightLimits)
         #expect(headersOnly.matchedIDs == [1] && headersOnly.skippedLargeBodies == 0)
     }
 

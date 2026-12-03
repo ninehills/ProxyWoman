@@ -787,7 +787,7 @@
 "rules.conditionSummary.separator" = "; ";
 "ruleOutcome.unknownSize" = "La règle « %1$@ » a une condition impossible à évaluer : la taille du message est inconnue.";
 "ruleOutcome.appUnknown" = "La règle « %1$@ » a une condition impossible à évaluer : l’app à l’origine de cette requête n’est pas encore connue.";
-"ruleOutcome.bodyTooLarge" = "La règle « %1$@ » a une condition impossible à évaluer : le corps dépasse 1 Mio et n’a pas été lu.";
+"ruleOutcome.bodyTooLarge" = "La règle « %1$@ » a une condition impossible à évaluer : le corps dépasse la taille limite et n’a pas été lu.";
 "ruleOutcome.bodySkippedOnDisk" = "La règle « %1$@ » a une condition impossible à évaluer : le corps est stocké sur le disque et n’a pas été lu.";
 "ruleOutcome.bodySkippedStreaming" = "La règle « %1$@ » a une condition impossible à évaluer : le corps est en flux ou de longueur inconnue et n’a pas été lu.";
 

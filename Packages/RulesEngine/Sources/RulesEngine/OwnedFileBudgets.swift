@@ -15,6 +15,8 @@ public enum OwnedFileBudgetCategory: String, Sendable, Hashable, CaseIterable {
     case io
     /// In-flight breakpoint editor replacement values, including queued commands.
     case editor
+    /// Service-wide memory budget for concurrent streaming body scans (`bodyScanMemoryBytes`).
+    case bodyScan
 }
 
 /// One service-wide set of owned-file budgets, shared by the asset store and every body file I/O
@@ -50,6 +52,7 @@ public final class OwnedFileBudgets: Sendable {
             .compose: Int64(max(0, limits.composeSpoolBytes)),
             .io: Int64(max(0, limits.ioBufferBytes)),
             .editor: Int64(max(0, limits.editorMemoryBytes)),
+            .bodyScan: Int64(max(0, limits.bodyScanMemoryBytes)),
         ]
         minimumFreeDiskBytes = Int64(max(0, limits.minimumFreeDiskBytes))
         self.freeDiskBytes = freeDiskBytes

@@ -116,6 +116,14 @@ public struct HTTPBodySlice: Sendable, Equatable {
     }
 
     public func load() throws -> Data { try load(maxBytes: count).data }
+
+    /// Opens a revocable read lease on the underlying body along with this slice's clamped bounds.
+    public func openReadLease() throws -> (lease: HTTPBodyReadLease, offset: Int, count: Int) {
+        let lease = try ref.openReadLease()
+        let clampedOffset = min(max(0, offset), lease.size)
+        let clampedCount = min(max(0, count), lease.size - clampedOffset)
+        return (lease, clampedOffset, clampedCount)
+    }
 }
 
 /// What one boundary actually carried, kept next to the other boundaries instead of overwriting them.
