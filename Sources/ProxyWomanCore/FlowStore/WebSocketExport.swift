@@ -1,498 +1,327 @@
 import Foundation
-import os
-
-public enum WebSocketExportStatus: String, Sendable { case complete, partial, cancelled }
+public enum WebSocketExportStatus: String, Sendable, Encodable { case complete, partial, cancelled }
 public enum WebSocketExportReason: String, Sendable, Encodable {
-    case activeAtCutoff, changedAfterCutoff, evicted, payloadUnavailable, unprocessed
-    case cancelled, tokenInvalidated, ordinalExhausted, invalidPolicy, consumerLimit, metadataBudget, io
-    var cancels: Bool { self == .cancelled || self == .tokenInvalidated || self == .ordinalExhausted }
+  case activeAtCutoff, changedAfterCutoff, evicted, payloadUnavailable, unprocessed, cancelled, tokenInvalidated, ordinalExhausted, invalidPolicy, consumerLimit, metadataBudget, io
+  var cancels: Bool { self == .cancelled || self == .tokenInvalidated || self == .ordinalExhausted }
 }
-public struct WebSocketExportEvidence: Sendable, Equatable, Encodable {
-    public let cause: WebSocketExportReason
-    public let firstID: UInt64
-    public var lastID, count: UInt64
+struct WSExportRange: Equatable, Encodable { var cause: WSReason, firstID, lastID, count: UInt64 }
+struct WSExportUnknown: Equatable, Encodable { let cause: WSReason, unknownIDCount: UInt64 }
+struct WSExportResult { let status: WebSocketExportStatus, exported, omittedAtCutoff, missing: UInt64, trailerWritten, lowerBound, rangesComplete: Bool, evidence: [WSExportRange], unknown: [WSExportUnknown] }
+struct WebSocketExportFailure: Error {
+  let reason: WSReason, progress: WSExportResult?, underlying: (any Error)?
+  init(_ r: WSReason, _ p: WSExportResult? = nil, _ u: (any Error)? = nil) { (reason, progress, underlying) = (r, p, u) }
 }
-public struct WebSocketExportUnknown: Sendable, Equatable, Encodable {
-    public let cause: WebSocketExportReason
-    public let unknownIDCount: UInt64
+struct WSSaveResult { let retainedBytes: Int, complete, truncated: Bool }
+protocol WSSink: Sendable {
+  func write(_ bytes: Data) throws
+  func truncate(_ offset: UInt64) throws
+  func seek(_ offset: UInt64) throws
+  func close() throws
 }
-public struct WebSocketExportResult: Sendable {
-    public let status: WebSocketExportStatus
-    let cutoff: WebSocketExportCutoff
-    public let exported, omittedAtCutoff, missing: UInt64
-    public let trailerWritten, lowerBound, rangesComplete: Bool
-    public let evidence: [WebSocketExportEvidence]
-    public let unknown: [WebSocketExportUnknown]
+struct WSFileSink: WSSink {
+  let fh: FileHandle
+  init(_ u: URL) throws {
+    guard FileManager.default.createFile(atPath: u.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+    fh = try FileHandle(forWritingTo: u)
+  }
+  func write(_ b: Data) throws { try fh.write(contentsOf: b) }
+  func truncate(_ o: UInt64) throws { try fh.truncate(atOffset: o) }
+  func seek(_ o: UInt64) throws { try fh.seek(toOffset: o) }
+  func close() throws { try fh.close() }
 }
-public struct WebSocketExportFailure: Error, Sendable {
-    public let reason: WebSocketExportReason
-    public let progress: WebSocketExportResult?
-    public let underlying: (any Error)?
-    init(_ reason: WebSocketExportReason, progress: WebSocketExportResult? = nil, underlying: (any Error)? = nil) { (self.reason, self.progress, self.underlying) = (reason, progress, underlying) }
+enum WSExportStage { case manifest, metadata, application, wirePayload, text, newline, end, read(Int), written(Int) }
+typealias WSExportProbe = @Sendable (WSExportStage) -> Void
+enum WebSocketJSONLExporter {
+  static func export(store s: FlowStore, token t: WSToken, to u: URL) async throws -> WSExportResult { try await WSExporter.run(s, t, nil, u) { try await $0.runJSONL() } }
+  static func export(store s: FlowStore, token t: WSToken, sink k: any WSSink, probe p: WSExportProbe? = nil) async throws -> WSExportResult { try await WSExporter.run(s, t, nil, nil, k, p) { try await $0.runJSONL() } }
 }
-public struct WebSocketPayloadSaveResult: Sendable {
-    public let retainedBytes: Int
-    public let complete, truncated: Bool
+enum WebSocketPayloadExporter {
+  static func save(store s: FlowStore, token t: WSToken, eventID e: UInt64, kind k: WSKind, expectedRevision r: UInt64, to u: URL) async throws -> WSSaveResult { try await WSExporter.run(s, t, (e, r, k), u) { try await $0.runRaw() } }
+  static func save(store s: FlowStore, token t: WSToken, eventID e: UInt64, kind k: WSKind, expectedRevision r: UInt64, sink sk: any WSSink, probe p: WSExportProbe? = nil) async throws -> WSSaveResult {
+    try await WSExporter.run(s, t, (e, r, k), nil, sk, p) { try await $0.runRaw() }
+  }
 }
-struct WebSocketExportCutoff: Sendable, Equatable {
-    let token: WebSocketSessionToken, revision, eventID, retainedAtCutoff, eligibleAtCutoff, omittedAtCutoff: UInt64, firstAvailableEventID: UInt64?, priorEvictionObserved: Bool
-}
-enum WebSocketExportQualification: String, Sendable { case eligible, activeAtCutoff, changedAfterCutoff }
-struct WebSocketExportRow: Sendable {
-    let metadata: WebSocketEventMetadata, changeOrdinal: UInt64, qualification: WebSocketExportQualification, payloads: [WebSocketPayloadKind: (id: ObjectIdentifier, available: Bool)]
-    private let eventCharge: WebSocketCharge, pageCharge: WebSocketCharge?
-    var id: UInt64 { metadata.id }
-    init(_ row: WebSocketStoredEvent, cutoff: WebSocketExportCutoff, pageCharge: WebSocketCharge? = nil) {
-        let q = row.qualification(for: cutoff)
-        (metadata, changeOrdinal, eventCharge, self.pageCharge, qualification) = (row.metadata, row.lastChangeOrdinal, row.charge, pageCharge, q)
-        payloads = row.payloads.mapValues { (ObjectIdentifier($0.cell), q == .eligible && row.pendingExportRevocations & $0.cell.kind.revocationBit == 0 && $0.cell.isLive) }
+final class WSExporter: @unchecked Sendable {
+  typealias Row = (ev: WSEvent, avail: UInt8, pc: WSCharge?)
+  let st: FlowStore, tok: WSToken, sel: (row: Row, kind: WSKind)?, id = UUID(), gate = NSLock()
+  let rev, maxID, elig, omit: UInt64, first: UInt64?, evict: Bool, sum: WSSum, chgs: [WSCharge], enc = isoEnc([.withoutEscapingSlashes])
+  var why: WSReason?, comm: UInt64 = 0, exp: UInt64 = 0, iUnk: UInt64 = 0, iEv: [WSExportRange] = [], fEv: [WSExportRange] = [], fUnk: [WSReason: UInt64] = [:]
+  var sink: (any WSSink)?, prb: WSExportProbe?, buf = Data(capacity: 32_768), off: UInt64 = 0, l0: UInt64 = 0, row: Row?, trl = false
+  var cLim: Int { min(262_144, st.wsLim.readerPayloadBytes) }
+  init(_ st: FlowStore, _ tok: WSToken, _ ss: WSSession, _ chg: WSCharge, _ rev: UInt64, _ sel: (row: Row, kind: WSKind)?) {
+    let (ret, el): (UInt64, UInt64) = sel != nil ? (1, 1) : (UInt64(ss.ev.rows.count), ss.ev.rows.values.reduce(0) { $0 + ($1.meta.isCaptureTerminal ? 1 : 0) })
+    (self.st, self.tok, self.rev, maxID, elig, omit) = (st, tok, rev, sel?.row.ev.meta.id ?? ss.mID, el, ret - el)
+    (first, evict, self.sel, sum, chgs) = (sel?.row.ev.meta.id ?? ss.sum.firstAvailableEventID, sel == nil && ss.evM != nil, sel, ss.sum, [chg, ss.hsC, ss.tC] + Array(ss.dC.values))
+    guard sel == nil else { return }
+    for id in ss.ev.keys where ss.ev[id]?.meta.isCaptureTerminal == false {
+      if !Self.addRng(id, .activeAtCutoff, &iEv) {
+        iUnk = omit - iEv.reduce(0) { $0 + $1.count }
+        break
+      }
     }
-}
-
-final class WebSocketExportCore: @unchecked Sendable {
-    let selected: (eventID: UInt64, kind: WebSocketPayloadKind)?, id = UUID(), gate = NSLock(), cutoff: WebSocketExportCutoff, summary: WebSocketSummary
-    private let charges: [WebSocketCharge]
-    var reason: WebSocketExportReason?, committedThrough: UInt64 = 0, exported: UInt64 = 0, initialUnknown: UInt64 = 0
-    var initial: [WebSocketExportEvidence] = [], final: [WebSocketExportEvidence] = [], finalUnknown: [WebSocketExportReason: UInt64] = [:]
-    var pendingMask: UInt8 { selected?.kind.revocationBit ?? 3 }
-    init(cutoff: WebSocketExportCutoff, session: WebSocketStoredSession, charge: WebSocketCharge, selected: (UInt64, WebSocketPayloadKind)?) {
-        (self.selected, self.cutoff, self.summary, self.charges) = (selected, cutoff, session.summary, [charge, session.handshakeCharge, session.terminalCharge] + Array(session.diagnosticCharges.values))
+  }
+  static func mkRow(_ ev: WSEvent, _ rev: UInt64, _ pc: WSCharge? = nil) -> Row { (ev, ev.ineligible(rev) == nil ? WSKind.allCases.reduce(0) { $0 | (ev.pRev & $1.bit == 0 && ev.pl[$1]?.cell.isLive == true ? $1.bit : 0) } : 0, pc) }
+  static func begin(_ st: FlowStore, _ tok: WSToken, _ selIn: (id: UInt64, rev: UInt64, kind: WSKind)? = nil) throws -> WSExporter {
+    guard st.wsLim.pageRows > 0 && st.wsLim.readerPayloadBytes > 0 else { throw WSFail(.invalidPolicy) }
+    guard let chg = st.wsMeta(selIn == nil ? 8192 : 8320) else { throw WSFail(.metadataBudget) }
+    return try st.ws { w in
+      guard w.exp.count < 8 else { throw WSFail(.consumerLimit) }
+      guard !w.full, let ss = w.sess(tok) else { throw WSFail(w.full ? .ordinalExhausted : .tokenInvalidated) }
+      var sel: (Row, WSKind)?
+      if let s = selIn {
+        guard let r = ss.ev[s.id] else { throw WSFail(.evicted) }
+        if let bad: WSReason = !r.meta.isCaptureTerminal ? .activeAtCutoff : (r.meta.revision != s.rev || !r.eligible(w.rev, s.id)) ? .changedAfterCutoff
+          : (r.pRev & s.kind.bit != 0 || r.pl[s.kind]?.cell.isLive != true) ? .payloadUnavailable : nil { throw WSFail(bad) }
+        sel = (mkRow(r, w.rev), s.kind)
+      } else if ss.ev.rows.values.contains(where: { $0.eligible(w.rev, ss.mID) && $0.pRev != 0 }) { throw WSFail(.payloadUnavailable) }
+      let ex = WSExporter(st, tok, ss, chg, w.rev, sel)
+      w.exp[ex.id] = ex
+      return ex
     }
-    func includes(_ event: WebSocketStoredEvent) -> Bool { selected.map { event.metadata.id == $0.eventID } ?? (event.metadata.id > committedThrough && event.exportEligible(cutoff)) }
-    func invalidate(_ next: WebSocketExportReason, id: UInt64? = nil) {
-        if reason == nil || (next.cancels && reason?.cancels != true) { reason = next }
-        guard let id, !final.contains(where: { $0.firstID <= id && id <= $0.lastID }) else { return }
-        if !Self.insertRange(id: id, cause: next, into: &final) { finalUnknown[next, default: 0] += 1 }
+  }
+  static func run<R>(_ st: FlowStore, _ tok: WSToken, _ sel: (UInt64, UInt64, WSKind)? = nil, _ url: URL? = nil, _ sink: (any WSSink)? = nil, _ prb: WSExportProbe? = nil, _ body: (WSExporter) async throws -> R) async throws -> R {
+    let ex: WSExporter
+    do { ex = try begin(st, tok, sel) } catch {
+      try? sink?.close()
+      throw error
     }
-    static func insertRange(id: UInt64, cause: WebSocketExportReason, into r: inout [WebSocketExportEvidence]) -> Bool {
-        let i = r.firstIndex { $0.firstID > id } ?? r.count
-        let l = i > 0 && r[i - 1].cause == cause && r[i - 1].lastID < .max && r[i - 1].lastID + 1 == id
-        let rt = i < r.count && r[i].cause == cause && id < .max && id + 1 == r[i].firstID
-        if l {
-            (r[i - 1].lastID, r[i - 1].count) = (rt ? r[i].lastID : id, r[i - 1].count + 1 + (rt ? r[i].count : 0))
-            if rt { r.remove(at: i) }
-        } else if rt { r[i] = .init(cause: cause, firstID: id, lastID: r[i].lastID, count: r[i].count + 1) }
-        else if r.count < 32 { r.insert(.init(cause: cause, firstID: id, lastID: id, count: 1), at: i) }
-        else { return false }
-        return true
+    ex.prb = prb
+    return try await withTaskCancellationHandler {
+      defer { ex.finish() }
+      do { ex.sink = try sink ?? WSFileSink(url!) } catch { throw WSFail(.io, ex.prog(false, true), error) }
+      return try await body(ex)
+    } onCancel: { ex.revoke(.cancelled) }
+  }
+  func has(_ ev: WSEvent) -> Bool { sel.map { ev.meta.id == $0.row.ev.meta.id } ?? (ev.meta.id > comm && ev.eligible(rev, maxID)) }
+  func inv(_ next: WSReason, _ id: UInt64? = nil) {
+    if why == nil || (next.cancels && why?.cancels != true) { why = next }
+    guard let id, !fEv.contains(where: { $0.firstID <= id && id <= $0.lastID }) else { return }
+    if !Self.addRng(id, next, &fEv) { fUnk[next, default: 0] += 1 }
+  }
+  static func addRng(_ id: UInt64, _ cause: WSReason, _ r: inout [WSExportRange]) -> Bool {
+    let i = r.firstIndex { $0.firstID > id } ?? r.count
+    let l = i > 0 && r[i - 1].cause == cause && r[i - 1].lastID < .max && r[i - 1].lastID + 1 == id
+    let rt = i < r.count && r[i].cause == cause && id < .max && id + 1 == r[i].firstID
+    if l {
+      (r[i - 1].lastID, r[i - 1].count) = (rt ? r[i].lastID : id, r[i - 1].count + 1 + (rt ? r[i].count : 0))
+      if rt { r.remove(at: i) }
+    } else if rt { (r[i].firstID, r[i].count) = (id, r[i].count + 1) }
+    else if r.count < 32 { r.insert(.init(cause: cause, firstID: id, lastID: id, count: 1), at: i) }
+    else { return false }
+    return true
+  }
+  func finish() {
+    _ = gate.withLock { st.ws {
+      inv(.cancelled)
+      return $0.exp.removeValue(forKey: id)
+    } }
+  }
+  func revoke(_ r: WSReason) {
+    st.ws { _ in inv(r) }
+    gate.withLock {}
+  }
+  func fail(_ r: WSReason) throws -> Never {
+    revoke(r)
+    throw WSFail(r)
+  }
+  func valid(_ cm: Bool = false) throws { try st.ws { w in
+    guard w.exp[id] === self, let ss = w.sess(tok) else { throw WSFail(.tokenInvalidated) }
+    if let r = why { throw WSFail(r) }
+    guard let row else { return }
+    let rid = row.ev.meta.id, ks = sel.map { [$0.kind] } ?? WSKind.allCases
+    let bad: WSReason? = if let cur = ss.ev[rid], cur.eligible(rev, maxID), cur.meta.revision == row.ev.meta.revision, cur.cOrd == row.ev.cOrd, cur.pRev & (sel?.kind.bit ?? 3) == 0 {
+      ks.allSatisfy({ cur.pl[$0]?.cell === row.ev.pl[$0]?.cell && (cur.pl[$0]?.cell.isLive == true) == (row.avail & $0.bit != 0) }) ? nil : .payloadUnavailable
+    } else { .changedAfterCutoff }
+    if let bad {
+      inv(bad, rid)
+      throw WSFail(bad)
     }
-}
-
-extension FlowStore {
-    func mutateWebSocketState<T>(_ body: (inout State) throws -> T) rethrows -> (T, [WebSocketExportCore]) {
-        try state.withLockUnchecked { s in
-            assert(s.webSockets.newlyInvalidatedExports.isEmpty, "leaked export drain set")
-            let value = try body(&s), invalidated = s.webSockets.newlyInvalidatedExports
-            s.webSockets.newlyInvalidatedExports.removeAll()
-            return (value, invalidated)
+    if cm { (exp, comm) = (exp + 1, rid) }
+  } }
+  func prog(_ tr: Bool = false, _ io: Bool = false) -> WSExportResult { st.ws { _ in
+    let miss = elig - exp, known = fEv.reduce(0) { $0 + $1.count } + fUnk.values.reduce(0, +)
+    var ev: [WSExportRange] = [], unk = fUnk
+    if iUnk > 0 { unk[.activeAtCutoff] = iUnk }
+    if miss > known { unk[.unprocessed] = miss - known }
+    for r in iEv + fEv { if ev.count < 32 { ev.append(r) } else { unk[r.cause, default: 0] += r.count } }
+    while ev.count + unk.count > 32, let r = ev.popLast() { unk[r.cause, default: 0] += r.count }
+    let u = unk.sorted { $0.key.rawValue < $1.key.rawValue }.map { WSExportUnknown(cause: $0.key, unknownIDCount: $0.value) }
+    let s: WebSocketExportStatus = why?.cancels == true ? .cancelled : (io || miss > 0 || omit > 0 || evict || why != nil ? .partial : .complete)
+    return WSExportResult(status: s, exported: exp, omittedAtCutoff: omit, missing: miss, trailerWritten: tr, lowerBound: false, rangesComplete: u.isEmpty, evidence: ev, unknown: u)
+  } }
+  func check(_ s: WSExportStage? = nil, _ v: Bool = false) throws {
+    if let s { prb?(s) }
+    if Task.isCancelled { try fail(.cancelled) }
+    if v { try gate.withLock { try valid() } }
+  }
+  func emit(_ d: Data, _ cm: Bool) throws { try gate.withLock {
+    try valid()
+    let (next, ov) = off.addingReportingOverflow(UInt64(d.count))
+    guard !ov else { throw CocoaError(.fileWriteUnknown) }
+    try sink!.write(d)
+    off = next
+    if cm {
+      try valid(row != nil)
+      l0 = off
+    }
+  } }
+  func flush(_ nl: Bool = false) throws {
+    try check()
+    if !buf.isEmpty {
+      let n = buf.count
+      try emit(buf, false)
+      buf.removeAll(keepingCapacity: true)
+      try check(.written(n))
+    }
+    if nl {
+      try check(.newline)
+      try emit(Data([10]), true)
+    }
+  }
+  func w(_ b: Data) throws {
+    var i = b.startIndex
+    while i < b.endIndex {
+      if buf.count == 32_768 { try flush() }
+      let n = min(32_768 - buf.count, b.endIndex - i)
+      buf.append(b[i..<(i + n)])
+      i += n
+    }
+  }
+  func w(_ s: String) throws { try w(Data(s.utf8)) }
+  func wOpen(_ v: some Encodable, _ sfx: String, _ nulls: [(String, Any?)] = []) throws {
+    try w(try enc.encode(v).dropLast())
+    for (k, val) in nulls where val == nil { try w(",\"\(k)\":null") }
+    try w(sfx)
+  }
+  func read(_ k: WSKind, _ d: Row, _ off: Int) throws -> WSPaySnap {
+    try check(nil, true)
+    guard let sn = st.wsPayload(tok, d.ev.meta.id, k, off, cLim, d.ev.meta.revision) else { try fail(.payloadUnavailable) }
+    try check(.read(sn.bytes.count))
+    return sn
+  }
+  func pay(_ k: WSKind, _ d: Row) throws {
+    try check(k == .application ? .application : .wirePayload)
+    guard d.avail & k.bit != 0 else { return try w("{\"available\":false,\"unavailableReason\":\"\(d.ev.pl[k] == nil ? "notCaptured" : "unavailableAtBinding")\"}") }
+    var p = 0, rem = Data()
+    while true {
+      let sn = try read(k, d, p)
+      if p == 0 { try w("{\"available\":true,\"encoding\":\"base64\",\"retainedBytes\":\(sn.totalRetainedBytes),\"complete\":\(sn.complete),\"truncated\":\(sn.truncated),\"data\":\"") }
+      let b = rem.isEmpty ? sn.bytes : (rem + sn.bytes), full = (b.count / 3) * 3
+      for o in stride(from: 0, to: full, by: 24_576) { try w(b.slice(o, min(24_576, full - o)).base64EncodedData()) }
+      (rem, p) = (b.slice(full, b.count - full), p + sn.bytes.count)
+      if p == sn.totalRetainedBytes { break }
+    }
+    try w(rem.base64EncodedData() + Data("\"}".utf8))
+  }
+  func closeS() -> (any Error)? {
+    do { try gate.withLock { try sink!.close() } } catch { return error }
+    return nil
+  }
+  func abort(_ err: any Error, _ end: Bool, _ cls: Bool) -> (WSReason, (any Error)?) {
+    let f = err as? WSFail, r = f?.reason ?? .io
+    revoke(r)
+    var ioErr: (any Error)? = f == nil || r == .io ? (f?.underlying ?? err) : nil
+    buf.removeAll()
+    do {
+      try gate.withLock {
+        try sink!.truncate(l0)
+        try sink!.seek(l0)
+        off = l0
+        guard end else { return }
+        let p = prog(), b = Data(("{\"schemaVersion\":1,\"type\":\"end\",\"status\":\"\(p.status.rawValue)\",\"reason\":\"\(r.rawValue)\","
+          + "\"exported\":\(p.exported),\"omittedAtCutoff\":\(p.omittedAtCutoff),\"missing\":\(p.missing),\"lowerBound\":\(p.lowerBound),\"rangesUnavailable\":true}\n").utf8)
+        precondition(b.count <= 1024)
+        try sink!.write(b)
+        trl = true
+      }
+    } catch { ioErr = ioErr ?? error }
+    if !cls, let ce = closeS() { ioErr = ioErr ?? ce }
+    return (r, ioErr)
+  }
+  func runJSONL() async throws -> WSExportResult {
+    var err: (any Error)?
+    do {
+      try check(.manifest)
+      let s = sum, h = s.handshake, lim = st.wsLim, cap = min(200, lim.pageRows)
+      func dir(_ d: WSDirSummary) -> JObj { ["capture": d.capture, "wireBytes": d.wireBytes, "applicationBytes": d.applicationBytes,
+        "droppedEvents": d.droppedEvents, "completedClose": d.completedClose, "closeCode": jn(d.closeCode), "diagnostics": d.diagnostic.map { [$0] } ?? []] }
+      let ses: JObj = ["flowID": tok.flowID, "sessionID": tok.sessionID, "generation": tok.generation, "lifecycle": s.lifecycle, "openedAt": jn(s.openedAt),
+        "closedAt": jn(s.closedAt), "lowerBound": s.lowerBound, "clientToServer": dir(s.clientToServer), "serverToClient": dir(s.serverToClient), "pausedIntervals": s.pausedIntervals]
+      let cut: JObj = ["revision": rev, "eventID": maxID, "firstAvailableEventID": jn(first), "retainedAtCutoff": elig + omit, "eligibleAtCutoff": elig, "omittedAtCutoff": omit, "priorEvictionObserved": evict]
+      try wOpen(jo(["schemaVersion": 1, "type": "manifest", "session": ses, "cutoff": cut, "omissionPolicy": "activeAtCutoffNeverAdded;missingIsEligibleMinusCommitted;noHistoricalSnapshot",
+        "wireByteDomain": wsWireDom, "applicationByteDomain": wsAppDom, "initialOmissions": iEv, "unknownOmittedIDCount": iUnk]), ",\"handshake\":")
+      try wOpen(h, "},\"limits\":", [("requestURI", h.requestURI), ("selectedProtocol", h.selectedProtocol)])
+      try wOpen(lim, ",\"effectivePageRows\":\(cap),\"effectiveReaderPayloadBytes\":\(cLim),\"writeBytes\":32768}}")
+      try flush(true)
+      var cur: UInt64?
+      while true {
+        try check(nil, true)
+        guard let pc = st.wsMeta(cap * 128), let rs = st.ws({ w -> [Row]? in !w.full ? w.sess(tok)?.ev.slice(cur, false, cap + 1, maxID).map { Self.mkRow($0, rev, pc) } : nil }) else {
+          try check(nil, true)
+          throw WSFail(.metadataBudget)
         }
-    }
-    func drainWebSocketExports(_ cores: [WebSocketExportCore], includeInvalid: Bool = false) {
-        let extra = includeInvalid ? state.withLock { $0.webSockets.exportConsumers.values.filter { $0.reason != nil } } : []
-        var seen = Set<ObjectIdentifier>()
-        for core in cores + extra where seen.insert(ObjectIdentifier(core)).inserted { core.gate.withLock {} }
-    }
-    func beginWebSocketExport(token: WebSocketSessionToken, selected: (eventID: UInt64, expectedRevision: UInt64, kind: WebSocketPayloadKind)? = nil) throws -> (core: WebSocketExportCore, selectedRow: WebSocketExportRow?) {
-        guard webSocketLimits.pageRows > 0 && webSocketLimits.readerPayloadBytes > 0 else { throw WebSocketExportFailure(.invalidPolicy) }
-        guard let charge = webSocketBudget.reserve(category: .metadata, bytes: selected == nil ? 8192 : 8320)?.consumeOwner() else { throw WebSocketExportFailure(.metadataBudget) }
-        return try state.withLock { s in
-            guard s.webSockets.exportConsumers.count < 8 else { throw WebSocketExportFailure(.consumerLimit) }
-            guard !s.webSockets.exportOrdinalsExhausted, let session = s.webSockets.session(token) else { throw WebSocketExportFailure(s.webSockets.exportOrdinalsExhausted ? .ordinalExhausted : .tokenInvalidated) }
-            let cutoff: WebSocketExportCutoff
-            var selectedRow: WebSocketExportRow?
-            if let sel = selected {
-                guard let row = session.events[sel.eventID] else { throw WebSocketExportFailure(.evicted) }
-                cutoff = WebSocketExportCutoff(token: token, revision: s.webSockets.revision, eventID: sel.eventID, retainedAtCutoff: 1, eligibleAtCutoff: 1, omittedAtCutoff: 0, firstAvailableEventID: sel.eventID, priorEvictionObserved: false)
-                let bad: WebSocketExportReason? = !row.metadata.isCaptureTerminal ? .activeAtCutoff
-                    : (row.metadata.revision != sel.expectedRevision || !row.exportEligible(cutoff)) ? .changedAfterCutoff
-                    : (row.pendingExportRevocations & sel.kind.revocationBit != 0 || row.payloads[sel.kind]?.cell.isLive != true) ? .payloadUnavailable : nil
-                if let bad { throw WebSocketExportFailure(bad) }
-                selectedRow = WebSocketExportRow(row, cutoff: cutoff)
-            } else {
-                let eligible = session.events.values.reduce(UInt64(0)) { $0 + ($1.metadata.isCaptureTerminal ? 1 : 0) }, retained = UInt64(session.events.count)
-                cutoff = WebSocketExportCutoff(
-                    token: token, revision: s.webSockets.revision, eventID: session.highestEventID,
-                    retainedAtCutoff: retained, eligibleAtCutoff: eligible, omittedAtCutoff: retained - eligible,
-                    firstAvailableEventID: session.summary.firstAvailableEventID, priorEvictionObserved: session.evictedThrough != nil)
-                guard !session.events.values.contains(where: { $0.exportEligible(cutoff) && $0.pendingExportRevocations != 0 }) else { throw WebSocketExportFailure(.payloadUnavailable) }
+        let page = rs.prefix(cap)
+        for d in page {
+          guard d.ev.ineligible(rev) != .changedAfterCutoff else { throw WSFail(.changedAfterCutoff) }
+          guard d.ev.ineligible(rev) == nil else { continue }
+          row = d
+          defer { row = nil }
+          try check(.metadata, true)
+          let v = d.ev.meta
+          try wOpen(v, ",\"schemaVersion\":1,\"type\":\"event\",\"application\":", [("completedAt", v.completedAt), ("closeCode", v.closeCode)])
+          try pay(.application, d)
+          try w(",\"wirePayload\":")
+          try pay(.wirePayload, d)
+          if v.kind == .text, v.utf8 == .valid, v.isExportComplete, v.decodedBytes <= UInt64(cLim), d.avail & 1 != 0 {
+            let sn = try read(.application, d, 0)
+            if sn.complete && !sn.truncated && UInt64(sn.totalRetainedBytes) == v.decodedBytes && sn.bytes.count == sn.totalRetainedBytes, let tx = sn.bytes.utf8 {
+              try check(.text)
+              try w(Data(",\"text\":".utf8) + (try enc.encode(tx)))
             }
-            let core = WebSocketExportCore(cutoff: cutoff, session: session, charge: charge, selected: selected.map { ($0.eventID, $0.kind) })
-            if selected == nil {
-                session.events.forEach(cursor: nil, descending: false) { row in
-                    guard !row.metadata.isCaptureTerminal else { return true }
-                    if WebSocketExportCore.insertRange(id: row.metadata.id, cause: .activeAtCutoff, into: &core.initial) { return true }
-                    core.initialUnknown = cutoff.omittedAtCutoff - core.initial.reduce(0) { $0 + $1.count }
-                    return false
-                }
-            }
-            s.webSockets.exportConsumers[core.id] = core
-            return (core, selectedRow)
+          }
+          try w("}")
+          try flush(true)
         }
-    }
-    func finishWebSocketExport(_ core: WebSocketExportCore) {
-        let removed: WebSocketExportCore? = core.gate.withLock { state.withLock {
-            core.invalidate(.cancelled)
-            return $0.webSockets.exportConsumers.removeValue(forKey: core.id)
-        } }
-        withExtendedLifetime(removed) {}
-    }
-    func revokeWebSocketExport(_ core: WebSocketExportCore, reason: WebSocketExportReason) {
-        state.withLock { _ in core.invalidate(reason) }
-        core.gate.withLock {}
-    }
-    func validateWebSocketExport(_ core: WebSocketExportCore, row: WebSocketExportRow? = nil, commit: Bool = false) throws {
-        try state.withLock { s in
-            guard s.webSockets.exportConsumers[core.id] === core, let session = s.webSockets.session(core.cutoff.token) else { throw WebSocketExportFailure(.tokenInvalidated) }
-            if let reason = core.reason { throw WebSocketExportFailure(reason) }
-            guard let row else { return }
-            func fail(_ r: WebSocketExportReason) throws -> Never {
-                core.invalidate(r, id: row.id)
-                throw WebSocketExportFailure(r)
-            }
-            guard let event = session.events[row.id], event.exportEligible(core.cutoff), event.metadata.revision == row.metadata.revision,
-                  event.lastChangeOrdinal == row.changeOrdinal, event.pendingExportRevocations & core.pendingMask == 0 else { try fail(.changedAfterCutoff) }
-            for kind in WebSocketPayloadKind.allCases where core.selected == nil || core.selected?.kind == kind {
-                let expected = row.payloads[kind], payload = event.payloads[kind]
-                guard payload.map({ ObjectIdentifier($0.cell) }) == expected?.id, (payload?.cell.isLive == true) == (expected?.available ?? false) else { try fail(.payloadUnavailable) }
-            }
-            if commit { (core.exported, core.committedThrough) = (core.exported + 1, row.id) }
-        }
-    }
-    func webSocketExportPage(cutoff: WebSocketExportCutoff, after: UInt64?, limit: Int) -> (rows: [WebSocketExportRow], nextCursor: UInt64?, finished: Bool)? {
-        let count = max(0, min(limit, min(200, webSocketLimits.pageRows)))
-        guard count > 0, let charge = webSocketBudget.reserve(category: .metadata, bytes: count * 128)?.consumeOwner() else { return nil }
-        return state.withLock { s in
-            guard !s.webSockets.exportOrdinalsExhausted, let session = s.webSockets.session(cutoff.token) else { return nil }
-            var rows: [WebSocketExportRow] = [], examined = 0
-            session.events.forEach(cursor: after, descending: false) { row in
-                guard row.metadata.id <= cutoff.eventID else { return false }
-                examined += 1
-                if rows.count < count { rows.append(WebSocketExportRow(row, cutoff: cutoff, pageCharge: charge)) }
-                return examined <= count
-            }
-            return (rows, rows.last?.id, examined <= count)
-        }
-    }
-    func webSocketExportProgress(_ core: WebSocketExportCore, trailer: Bool, io: Bool = false) -> WebSocketExportResult {
-        state.withLock { _ in
-            let missing = core.cutoff.eligibleAtCutoff - core.exported
-            var evidence: [WebSocketExportEvidence] = [], unknownCounts = core.finalUnknown
-            if core.initialUnknown > 0 { unknownCounts[.activeAtCutoff] = core.initialUnknown }
-            let known = core.final.reduce(UInt64(0)) { $0 + $1.count } + core.finalUnknown.values.reduce(0, +)
-            if missing > known { unknownCounts[.unprocessed] = missing - known }
-            for r in core.initial + core.final { if evidence.count < 32 { evidence.append(r) } else { unknownCounts[r.cause, default: 0] += r.count } }
-            while evidence.count + unknownCounts.count > 32, let r = evidence.popLast() { unknownCounts[r.cause, default: 0] += r.count }
-            let unknown = unknownCounts.keys.sorted { $0.rawValue < $1.rawValue }.map { WebSocketExportUnknown(cause: $0, unknownIDCount: unknownCounts[$0]!) }
-            let status: WebSocketExportStatus = core.reason?.cancels == true ? .cancelled
-                : (io || missing > 0 || core.cutoff.omittedAtCutoff > 0 || core.cutoff.priorEvictionObserved || core.reason != nil ? .partial : .complete)
-            return WebSocketExportResult(
-                status: status, cutoff: core.cutoff, exported: core.exported, omittedAtCutoff: core.cutoff.omittedAtCutoff,
-                missing: missing, trailerWritten: trailer, lowerBound: false, rangesComplete: unknown.isEmpty,
-                evidence: evidence, unknown: unknown)
-        }
-    }
-}
-
-protocol WebSocketExportSink: Sendable {
-    func write(_ bytes: Data) throws
-    func truncate(at offset: UInt64) throws
-    func seek(to offset: UInt64) throws
-    func close() throws
-}
-struct WebSocketFileSink: WebSocketExportSink {
-    let handle: FileHandle
-    init(url: URL) throws {
-        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
-        handle = try FileHandle(forWritingTo: url)
-    }
-    func write(_ bytes: Data) throws { try handle.write(contentsOf: bytes) }
-    func truncate(at offset: UInt64) throws { try handle.truncate(atOffset: offset) }
-    func seek(to offset: UInt64) throws { try handle.seek(toOffset: offset) }
-    func close() throws { try handle.close() }
-}
-enum WebSocketExportStage: Sendable { case manifest, metadata, application, wirePayload, text, newline, end, read(Int), written(Int) }
-typealias WebSocketExportProbe = @Sendable (WebSocketExportStage) -> Void
-
-public enum WebSocketJSONLExporter {
-    public static func export(store: FlowStore, token: WebSocketSessionToken, to url: URL) async throws -> WebSocketExportResult {
-        try await WebSocketJSONLWriter.runExport(store: store, token: token, url: url) { w, _ in try await w.run() }
-    }
-    static func export(
-        store: FlowStore, token: WebSocketSessionToken, sink: any WebSocketExportSink, probe: WebSocketExportProbe? = nil
-    ) async throws -> WebSocketExportResult {
-        try await WebSocketJSONLWriter.runExport(store: store, token: token, sink: sink, probe: probe) { w, _ in try await w.run() }
-    }
-}
-public enum WebSocketPayloadExporter {
-    public static func save(
-        store: FlowStore, token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
-        expectedRevision: UInt64, to url: URL
-    ) async throws -> WebSocketPayloadSaveResult {
-        try await WebSocketJSONLWriter.runExport(store: store, token: token, selected: (eventID, expectedRevision, kind), url: url) { try await $0.runRaw($1!) }
-    }
-    static func save(
-        store: FlowStore, token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
-        expectedRevision: UInt64, sink: any WebSocketExportSink, probe: WebSocketExportProbe? = nil
-    ) async throws -> WebSocketPayloadSaveResult {
-        try await WebSocketJSONLWriter.runExport(store: store, token: token, selected: (eventID, expectedRevision, kind), sink: sink, probe: probe) { try await $0.runRaw($1!) }
-    }
-}
-
-private final class WebSocketJSONLWriter {
-    let store: FlowStore, core: WebSocketExportCore, sink: any WebSocketExportSink, probe: WebSocketExportProbe?
-    let encoder = makeISOJSONEncoder(outputFormatting: [.withoutEscapingSlashes])
-    var buffer = Data(capacity: 32_768), offset: UInt64 = 0, lineStart: UInt64 = 0
-    var row: WebSocketExportRow?, trailerWritten = false, revokedEndAttempted = false
-    var readerChunkLimit: Int { min(262_144, store.webSocketLimits.readerPayloadBytes) }
-    init(store: FlowStore, core: WebSocketExportCore, sink: any WebSocketExportSink, probe: WebSocketExportProbe?) {
-        (self.store, self.core, self.sink, self.probe) = (store, core, sink, probe)
-    }
-    static func runExport<R>(
-        store: FlowStore, token: WebSocketSessionToken, selected: (UInt64, UInt64, WebSocketPayloadKind)? = nil,
-        url: URL? = nil, sink provided: (any WebSocketExportSink)? = nil, probe: WebSocketExportProbe? = nil,
-        body: (WebSocketJSONLWriter, WebSocketExportRow?) async throws -> R
-    ) async throws -> R {
-        let (core, selectedRow): (WebSocketExportCore, WebSocketExportRow?)
-        do { (core, selectedRow) = try store.beginWebSocketExport(token: token, selected: selected) } catch {
-            try? provided?.close()
-            throw error
-        }
-        let sink: any WebSocketExportSink
-        do { sink = try provided ?? WebSocketFileSink(url: url!) } catch {
-            let progress = store.webSocketExportProgress(core, trailer: false, io: true)
-            store.finishWebSocketExport(core)
-            throw WebSocketExportFailure(.io, progress: progress, underlying: error)
-        }
-        return try await withTaskCancellationHandler {
-            defer { store.finishWebSocketExport(core) }
-            return try await body(WebSocketJSONLWriter(store: store, core: core, sink: sink, probe: probe), selectedRow)
-        } onCancel: { store.revokeWebSocketExport(core, reason: .cancelled) }
-    }
-    func check() throws {
-        guard Task.isCancelled else { return }
-        store.revokeWebSocketExport(core, reason: .cancelled)
-        throw WebSocketExportFailure(.cancelled)
-    }
-    func stage(_ v: WebSocketExportStage) throws {
-        probe?(v)
-        try check()
-    }
-    func validate() throws {
-        try check()
-        try core.gate.withLock { try store.validateWebSocketExport(core, row: row) }
-    }
-    func writeLocked(_ data: Data, commit: Bool = false) throws {
-        try core.gate.withLock {
-            try store.validateWebSocketExport(core, row: row)
-            let (next, overflow) = offset.addingReportingOverflow(UInt64(data.count))
-            guard !overflow else { throw CocoaError(.fileWriteUnknown) }
-            try sink.write(data)
-            offset = next
-            guard commit else { return }
-            try store.validateWebSocketExport(core, row: row, commit: row != nil)
-            lineStart = offset
-        }
-    }
-    func flush() throws {
-        try check()
-        guard !buffer.isEmpty else { return }
-        try writeLocked(buffer)
-        let n = buffer.count
-        buffer.removeAll(keepingCapacity: true)
-        try stage(.written(n))
-    }
-    func write(_ bytes: Data) throws {
-        var i = bytes.startIndex
-        while i < bytes.endIndex {
-            if buffer.count == 32_768 { try flush() }
-            let take = min(32_768 - buffer.count, bytes.endIndex - i)
-            buffer.append(bytes[i..<(i + take)])
-            i += take
-        }
-    }
-    func write(_ s: String) throws { try write(Data(s.utf8)) }
-    func writeOpenObject(_ value: some Encodable, nulls: [(String, Bool)] = [], suffix: String = "") throws {
-        try write(Data(try encoder.encode(value).dropLast()))
-        for (k, isNil) in nulls where isNil { try write(",\"\(k)\":null") }
-        if !suffix.isEmpty { try write(suffix) }
-    }
-    func newline() throws {
+        cur = page.last?.ev.meta.id
+        if rs.count <= cap { break }
+        await Task.yield()
+      }
+      try check(.end)
+      let p = prog()
+      try w(try enc.encode(jo(["schemaVersion": 1, "type": "end", "status": p.status, "exported": p.exported, "omittedAtCutoff": p.omittedAtCutoff,
+        "missing": p.missing, "lowerBound": p.lowerBound, "rangesComplete": p.rangesComplete, "evidence": p.evidence, "unknown": p.unknown])))
+      try flush(true)
+      (trl, err) = (true, closeS())
+    } catch { err = abort(error, true, false).1 }
+    let r = prog(trl, err != nil)
+    if let err { throw WSFail(.io, r, err) }
+    return r
+  }
+  func runRaw() async throws -> WSSaveResult {
+    let s = sel!, m = s.row.ev.meta
+    row = s.row
+    var cls = false, p = 0, res: WSSaveResult?
+    do {
+      while true {
+        let ch = try read(s.kind, s.row, p)
+        res = res ?? .init(retainedBytes: ch.totalRetainedBytes, complete: ch.complete && !ch.truncated && m.isExportComplete, truncated: ch.truncated || m.integrity == .captureTruncated)
+        try w(ch.bytes)
         try flush()
-        try stage(.newline)
-        try writeLocked(Data([10]), commit: true)
+        p += ch.bytes.count
+        if p >= ch.totalRetainedBytes { break }
+        guard !ch.bytes.isEmpty else { throw WSFail(.payloadUnavailable) }
+        await Task.yield()
+      }
+      try check()
+      try gate.withLock {
+        try valid(true)
+        cls = true
+        try sink!.close()
+      }
+      return res!
+    } catch {
+      let (r, ioErr) = abort(error, false, cls)
+      throw WSFail(ioErr != nil ? .io : r, prog(false, ioErr != nil), ioErr)
     }
-    func manifest() throws {
-        try stage(.manifest)
-        let c = core.cutoff, s = core.summary, h = s.handshake, p = s.pausedIntervals
-        func dir(_ d: WebSocketDirectionSummary) -> [String: JSONBox] {
-            jsonObj(
-                ("capture", d.capture), ("wireBytes", d.wireBytes), ("applicationBytes", d.applicationBytes),
-                ("droppedEvents", d.droppedEvents), ("completedClose", d.completedClose),
-                ("closeCode", JSONBox.nullable(d.closeCode)), ("diagnostics", d.diagnostic.map { [$0] } ?? []))
-        }
-        let paused = jsonObj(
-            ("totalCount", p.totalCount), ("firstStartedAt", JSONBox.nullable(p.firstStartedAt)),
-            ("lastEndedAt", JSONBox.nullable(p.lastEndedAt)), ("currentStartedAt", JSONBox.nullable(p.currentStartedAt)))
-        let session = jsonObj(
-            ("flowID", c.token.flowID), ("sessionID", c.token.sessionID.uuidString), ("generation", c.token.generation),
-            ("lifecycle", s.lifecycle), ("openedAt", JSONBox.nullable(s.openedAt)), ("closedAt", JSONBox.nullable(s.closedAt)),
-            ("lowerBound", s.lowerBound), ("clientToServer", dir(s.clientToServer)),
-            ("serverToClient", dir(s.serverToClient)), ("pausedIntervals", paused))
-        let cutoff = jsonObj(
-            ("revision", c.revision), ("eventID", c.eventID), ("firstAvailableEventID", JSONBox.nullable(c.firstAvailableEventID)),
-            ("retainedAtCutoff", c.retainedAtCutoff), ("eligibleAtCutoff", c.eligibleAtCutoff),
-            ("omittedAtCutoff", c.omittedAtCutoff), ("priorEvictionObserved", c.priorEvictionObserved))
-        try writeOpenObject(jsonObj(
-            ("schemaVersion", 1), ("type", "manifest"), ("session", session), ("cutoff", cutoff),
-            ("omissionPolicy", "activeAtCutoffNeverAdded;missingIsEligibleMinusCommitted;noHistoricalSnapshot"),
-            ("wireByteDomain", "observedDecryptedPostHTTPIncludingFrameAndMask"),
-            ("applicationByteDomain", "decodedTextBinaryExcludingControl"),
-            ("initialOmissions", core.initial), ("unknownOmittedIDCount", core.initialUnknown)), suffix: ",\"handshake\":")
-        try writeOpenObject(h, nulls: [("requestURI", h.requestURI == nil), ("selectedProtocol", h.selectedProtocol == nil)], suffix: "},\"limits\":")
-        try writeOpenObject(store.webSocketLimits, suffix: ",\"effectivePageRows\":\(min(200, store.webSocketLimits.pageRows)),\"effectiveReaderPayloadBytes\":\(readerChunkLimit),\"writeBytes\":32768}}")
-        try newline()
-    }
-    func event(_ d: WebSocketExportRow) throws {
-        row = d
-        defer { row = nil }
-        try stage(.metadata)
-        try validate()
-        let v = d.metadata
-        try writeOpenObject(v, nulls: [("completedAt", v.completedAt == nil), ("closeCode", v.closeCode == nil)], suffix: ",\"schemaVersion\":1,\"type\":\"event\",\"application\":")
-        try payload(.application, d)
-        try write(",\"wirePayload\":")
-        try payload(.wirePayload, d)
-        if v.kind == .text, v.utf8 == .valid, v.isExportComplete, v.decodedBytes <= UInt64(readerChunkLimit), d.payloads[.application]?.available == true {
-            let snap = try read(.application, d, offset: 0)
-            if snap.complete && !snap.truncated && UInt64(snap.totalRetainedBytes) == v.decodedBytes && snap.bytes.count == snap.totalRetainedBytes, let text = String(data: snap.bytes, encoding: .utf8) {
-                try stage(.text)
-                try write(",\"text\":")
-                try write(try encoder.encode(text))
-            }
-        }
-        try write("}")
-        try newline()
-    }
-    func read(_ kind: WebSocketPayloadKind, _ d: WebSocketExportRow, offset: Int) throws -> WebSocketPayloadSnapshot {
-        try validate()
-        guard let snap = store.webSocketPayloadChunk(token: core.cutoff.token, eventID: d.id, kind: kind, offset: offset, maxBytes: readerChunkLimit, expectedRevision: d.metadata.revision) else {
-            store.revokeWebSocketExport(core, reason: .payloadUnavailable)
-            throw WebSocketExportFailure(.payloadUnavailable)
-        }
-        try stage(.read(snap.bytes.count))
-        return snap
-    }
-    func payload(_ kind: WebSocketPayloadKind, _ d: WebSocketExportRow) throws {
-        try stage(kind == .application ? .application : .wirePayload)
-        let info = d.payloads[kind]
-        guard info?.available == true else { return try write(try encoder.encode(jsonObj(("available", false), ("unavailableReason", info == nil ? "notCaptured" : "unavailableAtBinding")))) }
-        var pos = 0, rem = Data()
-        while true {
-            let snap = try read(kind, d, offset: pos)
-            if pos == 0 { try write("{\"available\":true,\"encoding\":\"base64\",\"retainedBytes\":\(snap.totalRetainedBytes),\"complete\":\(snap.complete),\"truncated\":\(snap.truncated),\"data\":\"") }
-            let data = rem.isEmpty ? snap.bytes : (rem + snap.bytes), full = (data.count / 3) * 3
-            for off in stride(from: 0, to: full, by: 24_576) { try write(data[(data.startIndex + off)..<(data.startIndex + min(off + 24_576, full))].base64EncodedData()) }
-            (rem, pos) = (Data(data[(data.startIndex + full)...]), pos + snap.bytes.count)
-            if pos == snap.totalRetainedBytes { break }
-            try check()
-        }
-        if !rem.isEmpty { try write(rem.base64EncodedData()) }
-        try write("\"}")
-    }
-    func closeSink() -> (any Error)? {
-        do { try core.gate.withLock { try sink.close() } } catch { return error }
-        return nil
-    }
-    func abort(_ error: any Error, trailer: Bool, closed: Bool) -> (reason: WebSocketExportReason, underlying: (any Error)?) {
-        let failure = error as? WebSocketExportFailure, reason = failure?.reason ?? .io
-        store.revokeWebSocketExport(core, reason: reason)
-        var ioError: (any Error)? = (failure == nil || reason == .io) ? (failure?.underlying ?? error) : nil
-        do {
-            buffer.removeAll(keepingCapacity: true)
-            try core.gate.withLock {
-                try sink.truncate(at: lineStart)
-                try sink.seek(to: lineStart)
-                offset = lineStart
-            }
-            if trailer && !revokedEndAttempted {
-                revokedEndAttempted = true
-                let r = store.webSocketExportProgress(core, trailer: false)
-                let line = "{\"schemaVersion\":1,\"type\":\"end\",\"status\":\"\(r.status.rawValue)\",\"reason\":\"\(reason.rawValue)\","
-                    + "\"exported\":\(r.exported),\"omittedAtCutoff\":\(r.omittedAtCutoff),\"missing\":\(r.missing),"
-                    + "\"lowerBound\":\(r.lowerBound),\"rangesUnavailable\":true}\n"
-                let bytes = Data(line.utf8)
-                precondition(bytes.count <= 1024)
-                try core.gate.withLock { try sink.write(bytes) }
-                trailerWritten = true
-            }
-        } catch { if ioError == nil { ioError = error } }
-        if !closed, let closeError = closeSink(), ioError == nil { ioError = closeError }
-        return (reason, ioError)
-    }
-    private func drainPage(_ cursor: inout UInt64?) throws -> Bool {
-        try validate()
-        guard let page = store.webSocketExportPage(cutoff: core.cutoff, after: cursor, limit: 200) else {
-            try validate()
-            throw WebSocketExportFailure(.metadataBudget)
-        }
-        for d in page.rows {
-            if d.qualification == .eligible { try event(d) }
-            else if d.qualification == .changedAfterCutoff { throw WebSocketExportFailure(.changedAfterCutoff) }
-        }
-        cursor = page.nextCursor
-        return page.finished
-    }
-    func run() async throws -> WebSocketExportResult {
-        var primary: (any Error)?
-        do {
-            try manifest()
-            var cursor: UInt64?
-            while try !drainPage(&cursor) {
-                await Task.yield()
-                try check()
-            }
-            try stage(.end)
-            let r = store.webSocketExportProgress(core, trailer: false)
-            try write(try encoder.encode(jsonObj(
-                ("schemaVersion", 1), ("type", "end"), ("status", r.status.rawValue), ("exported", r.exported),
-                ("omittedAtCutoff", r.omittedAtCutoff), ("missing", r.missing), ("lowerBound", r.lowerBound),
-                ("rangesComplete", r.rangesComplete), ("evidence", r.evidence), ("unknown", r.unknown))))
-            try newline()
-            (trailerWritten, primary) = (true, closeSink())
-        } catch { primary = abort(error, trailer: true, closed: false).underlying }
-        let result = store.webSocketExportProgress(core, trailer: trailerWritten, io: primary != nil)
-        if let primary { throw WebSocketExportFailure(.io, progress: result, underlying: primary) }
-        return result
-    }
-    func runRaw(_ selectedRow: WebSocketExportRow) async throws -> WebSocketPayloadSaveResult {
-        row = selectedRow
-        var closed = false
-        let m = selectedRow.metadata
-        do {
-            guard let kind = core.selected?.kind else { throw WebSocketExportFailure(.invalidPolicy) }
-            var pos = 0, result: WebSocketPayloadSaveResult?
-            while true {
-                let chunk = try read(kind, selectedRow, offset: pos)
-                if result == nil {
-                    result = WebSocketPayloadSaveResult(retainedBytes: chunk.totalRetainedBytes, complete: chunk.complete && !chunk.truncated && m.isExportComplete, truncated: chunk.truncated || m.integrity == .captureTruncated)
-                }
-                try write(chunk.bytes)
-                try flush()
-                pos += chunk.bytes.count
-                if pos >= chunk.totalRetainedBytes { break }
-                guard !chunk.bytes.isEmpty else { throw WebSocketExportFailure(.payloadUnavailable) }
-                await Task.yield()
-            }
-            try check()
-            try core.gate.withLock {
-                try store.validateWebSocketExport(core, row: selectedRow, commit: true)
-                closed = true
-                try sink.close()
-            }
-            return result!
-        } catch {
-            let (reason, ioError) = abort(error, trailer: false, closed: closed)
-            throw WebSocketExportFailure(ioError != nil ? .io : reason, progress: store.webSocketExportProgress(core, trailer: false, io: ioError != nil), underlying: ioError)
-        }
-    }
+  }
 }

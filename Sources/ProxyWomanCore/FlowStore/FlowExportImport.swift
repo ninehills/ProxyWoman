@@ -1,233 +1,139 @@
 import Foundation
-
-struct JSONBox: Encodable {
-    private let body: (Encoder) throws -> Void
-    init(_ value: some Encodable) { body = value.encode(to:) }
-    private init(body: @escaping (Encoder) throws -> Void) { self.body = body }
-    static func nullable(_ value: (some Encodable)?) -> JSONBox {
-        JSONBox {
-            var c = $0.singleValueContainer()
-            if let value { try c.encode(value) } else { try c.encodeNil() }
-        }
-    }
-    func encode(to encoder: Encoder) throws { try body(encoder) }
+struct JBox: Encodable {
+  let v: any Encodable
+  func encode(to e: Encoder) throws { try v.encode(to: e) }
 }
-func jsonObj(_ pairs: (String, (any Encodable)?)...) -> [String: JSONBox] { Dictionary(uniqueKeysWithValues: pairs.compactMap { k, v in v.map { (k, JSONBox($0)) } }) }
-let utcISOStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true, timeZone: TimeZone(secondsFromGMT: 0)!)
-func makeISOJSONEncoder(outputFormatting: JSONEncoder.OutputFormatting = []) -> JSONEncoder {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = outputFormatting
-    encoder.dateEncodingStrategy = .custom { date, encoder in
-        var c = encoder.singleValueContainer()
-        try c.encode(utcISOStyle.format(date))
-    }
-    return encoder
+struct JObj: Encodable, ExpressibleByDictionaryLiteral {
+  var d: [String: JBox]
+  init(dictionaryLiteral ps: (String, (any Encodable)?)...) { d = Dictionary(uniqueKeysWithValues: ps.compactMap { k, v in v.map { (k, JBox(v: $0)) } }) }
+  func encode(to e: Encoder) throws { try d.encode(to: e) }
 }
-
-public enum HARExporter {
-    public static func export(
-        _ flows: [Flow], creatorName: String, creatorVersion: String,
-        webSocketSummaryForFlow: (Flow) -> WebSocketHARSummary? = { _ in nil },
-        includeHidden: Bool = false, decodeBody: (_ data: Data, _ contentEncoding: String?) -> Data? = { _, _ in nil }
-    ) throws -> Data {
-        let entries = flows.filter { (includeHidden || !$0.isHidden) && $0.method != "CONNECT" && $0.state != .tunnel }.map { entry(for: $0, webSocket: webSocketSummaryForFlow($0), decodeBody: decodeBody) }
-        return try makeISOJSONEncoder(outputFormatting: [.prettyPrinted, .sortedKeys]).encode(jsonObj(("log", jsonObj(("version", "1.2"), ("creator", jsonObj(("name", creatorName), ("version", creatorVersion))), ("entries", entries)))))
-    }
-    private static func entry(for flow: Flow, webSocket: WebSocketHARSummary?, decodeBody: (Data, String?) -> Data?) -> [String: JSONBox] {
-        let time = (flow.duration ?? 0) * 1000, hasSnaps = !flow.messages.isEmpty
-        var unreadable: Set<HTTPMessageBoundary> = []
-        let reqSnap = hasSnaps ? flow.clientVisibleMessage(.request) : nil, respSnap = hasSnaps ? flow.clientVisibleMessage(.response) : nil
-        let activeReq = reqSnap?.target != nil ? reqSnap : nil, target = activeReq?.target, reqHeaders = activeReq?.headers ?? flow.requestHeaders
-        let reqBody = loadBody(activeReq?.body, fallback: activeReq == nil ? flow.requestBody : nil)
-        if let activeReq, reqBody.failed { unreadable.insert(activeReq.boundary) }
-        let postData: [String: JSONBox]? = reqBody.data.isEmpty && !reqBody.failed ? nil : jsonObj(
-            ("mimeType", reqHeaders.value(for: "content-type") ?? ""), ("text", String(data: reqBody.data, encoding: .utf8) ?? reqBody.data.base64EncodedString()), ("comment", reqBody.failed ? "body unreadable" : nil))
-        let reqJSON = jsonObj(
-            ("method", target?.method ?? flow.method), ("url", target?.url ?? flow.url), ("httpVersion", (activeReq != nil ? activeReq?.wireVersion : flow.transport.downstreamRequest)?.rawValue ?? ""),
-            ("cookies", MessageParsing.requestCookies(reqHeaders).map { HeaderField(name: $0.name, value: $0.value) }), ("headers", reqHeaders),
-            ("queryString", MessageParsing.queryItems(path: target?.pathAndQuery ?? flow.path).map { HeaderField(name: $0.name, value: $0.value) }),
-            ("postData", postData), ("headersSize", -1), ("bodySize", activeReq.map { Int(clamping: $0.observedBytes) } ?? reqBody.data.count))
-        let respHeaders = hasSnaps ? (respSnap?.headers ?? []) : flow.responseHeaders
-        let respLoaded = loadBody(hasSnaps ? respSnap?.body : nil, fallback: hasSnaps ? nil : flow.responseBody)
-        if hasSnaps, respLoaded.failed, let respSnap { unreadable.insert(respSnap.boundary) }
-        let decoded = respHeaders.value(for: "content-encoding").flatMap { decodeBody(respLoaded.data, $0) }, body = decoded ?? respLoaded.data, text = String(data: body, encoding: .utf8)
-        let contentJSON = jsonObj(
-            ("size", body.count), ("mimeType", respHeaders.value(for: "content-type") ?? ""),
-            ("text", text ?? body.base64EncodedString()), ("compression", decoded.map { respLoaded.data.count - $0.count }),
-            ("encoding", text == nil ? "base64" : nil), ("comment", respLoaded.failed ? "body unreadable" : nil))
-        let respJSON = jsonObj(
-            ("status", hasSnaps ? (respSnap?.status ?? 0) : (flow.statusCode ?? 0)), ("statusText", hasSnaps ? (respSnap?.reason ?? "") : (flow.statusReason ?? "")),
-            ("httpVersion", (hasSnaps ? respSnap?.wireVersion : flow.transport.downstreamResponse)?.rawValue ?? ""),
-            ("cookies", MessageParsing.responseCookies(respHeaders).map { HeaderField(name: $0.name, value: $0.value) }), ("headers", respHeaders),
-            ("content", contentJSON), ("redirectURL", respHeaders.value(for: "location") ?? ""), ("headersSize", -1),
-            ("bodySize", hasSnaps ? Int(clamping: respSnap?.observedBytes ?? 0) : respLoaded.data.count))
-        let boundaries: [String: [String: JSONBox]]? = hasSnaps ? Dictionary(uniqueKeysWithValues: flow.messages.map { k, s in
-            (k.rawValue, jsonObj(
-                ("wireVersion", s.wireVersion), ("streamID", s.streamID), ("transferState", s.transferState),
-                ("bodyState", s.bodyState), ("observedBytes", s.observedBytes), ("bodyBytes", s.body?.count),
-                ("method", s.target?.method), ("url", s.target?.url), ("status", s.status),
-                ("trailers", s.trailers.isEmpty ? nil : s.trailers), ("bodyReadFailed", unreadable.contains(k) ? true : nil)))
-        }) : nil
-        let ext = jsonObj(
-            ("upstreamRequestVersion", flow.transport.upstreamRequest), ("upstreamResponseVersion", flow.transport.upstreamResponse),
-            ("downstreamStreamID", flow.transport.downstreamStreamID), ("upstreamStreamID", flow.transport.upstreamStreamID),
-            ("requestTrailers", flow.requestTrailers), ("responseTrailers", flow.responseTrailers),
-            ("provenance", provenanceJSON(flow.provenance, execute: flow)), ("boundaries", boundaries), ("mark", flow.displayMark.map(markJSON)))
-        return jsonObj(
-            ("startedDateTime", utcISOStyle.format(flow.startedAt)), ("time", time), ("request", reqJSON), ("response", respJSON),
-            ("cache", [String: JSONBox]()), ("timings", jsonObj(("send", 0.0), ("wait", time), ("receive", 0.0))),
-            ("_proxywoman", ext), ("_proxywomanWebSocket", webSocket), ("comment", flow.comment))
-    }
-    private static func markJSON(_ mark: FlowMark) -> [String: JSONBox] {
-        let (src, runID, ruleID, ruleName): (String, String?, String?, String?) = switch mark.source {
-        case .manual: ("manual", nil, nil, nil)
-        case .rule(let id, let name): ("rule", nil, id.uuidString, name)
-        case .execute(let run, let id, let name): ("execute", run.uuidString, id.uuidString, name)
-        }
-        return jsonObj(("background", mark.background), ("foreground", mark.foreground), ("text", mark.text), ("source", src), ("runID", runID), ("ruleID", ruleID), ("ruleName", ruleName))
-    }
-    private static func provenanceJSON(_ value: FlowProvenance, execute flow: Flow) -> [String: JSONBox] {
-        let exec = flow.execute.map { jsonObj(("runID", $0.runID.uuidString), ("ruleIDs", $0.matches.ruleIDs.map(\.uuidString)), ("modified", flow.executeOverlay != nil)) }
-        guard value.isKnown else { return jsonObj(("known", false), ("execute", exec)) }
-        let compose: (sendID: String, flowID: Int?, boundary: HTTPMessageBoundary?)? = if case .compose(let s, let f, let b) = value.source { (s.uuidString, f, b) } else { nil }
-        let m = value.ruleMatches
-        return jsonObj(
-            ("known", true), ("execute", exec), ("rulesModified", value.rulesModified ? true : nil), ("source", compose != nil ? "compose" : "passive"), ("virtualClient", compose != nil ? true : nil),
-            ("composeSendID", compose?.sendID), ("composeSourceFlowID", compose?.flowID), ("composeSourceBoundary", compose?.boundary),
-            ("ruleRevision", m?.revision), ("ruleIDs", m?.ruleIDs.map(\.uuidString)), ("ruleMatchTotal", m?.total), ("ruleMatchOmitted", m?.omitted),
-            ("ruleOutcomes", m?.outcomes.map { jsonObj(("ruleID", $0.ruleID.uuidString), ("code", $0.code.rawValue)) }),
-            ("generatedResponse", value.generatedResponse.map { jsonObj(("assetID", $0.assetID?.uuidString), ("size", $0.size)) }), ("rulesDisabled", value.rulesDisabled ? true : nil),
-            ("trafficTools", value.tools.isEmpty ? nil : jsonObj(
-                ("blockedByEntry", value.tools.blockedByEntry?.uuidString), ("noCaching", value.tools.noCaching ? true : nil),
-                ("networkCondition", value.tools.networkCondition), ("repeatRunID", value.tools.repeatRun?.runID.uuidString),
-                ("repeatIndex", value.tools.repeatRun?.index), ("repeatTotal", value.tools.repeatRun?.total))))
-    }
-    private static func loadBody(_ slice: HTTPBodySlice?, fallback ref: BodyRef?) -> (data: Data, failed: Bool) {
-        do { return (try slice.map { $0.count > 0 ? try $0.load() : Data() } ?? (try ref?.load() ?? Data()), false) }
-        catch { return (Data(), true) }
-    }
+typealias WebSocketHARSummary = JObj
+func jo(_ o: JObj) -> JObj { o }
+func jn(_ v: (some Encodable)?) -> JBox { JBox(v: v) }
+let utcISO = Date.ISO8601FormatStyle(includingFractionalSeconds: true, timeZone: TimeZone(secondsFromGMT: 0)!)
+let wsWireDom = "observedDecryptedPostHTTPIncludingFrameAndMask", wsAppDom = "decodedTextBinaryExcludingControl"
+func isoEnc(_ fmt: JSONEncoder.OutputFormatting = []) -> JSONEncoder {
+  let e = JSONEncoder()
+  (e.outputFormatting, e.dateEncodingStrategy) = (fmt, .custom {
+    var c = $1.singleValueContainer()
+    try c.encode(utcISO.format($0))
+  })
+  return e
 }
-
-public struct WebSocketHARSummary: Sendable, Encodable {
-    private let token: WebSocketSessionToken, summary: WebSocketSummary, limits: WebSocketLimits
-    init(token: WebSocketSessionToken, summary: WebSocketSummary, limits: WebSocketLimits) {
-        var stripped = summary
-        stripped.handshake = WebSocketHandshake()
-        (self.token, self.summary, self.limits) = (token, stripped, limits)
-    }
-    public func encode(to encoder: Encoder) throws {
-        let c = summary.clientToServer, s = summary.serverToClient
-        try jsonObj(
-            ("schemaVersion", 1), ("messagesIncluded", false), ("token", token), ("lifecycle", summary.lifecycle),
-            ("clientCapture", c.capture), ("serverCapture", s.capture), ("clientWireBytes", c.wireBytes), ("serverWireBytes", s.wireBytes),
-            ("clientApplicationBytes", c.applicationBytes), ("serverApplicationBytes", s.applicationBytes), ("clientDroppedEvents", c.droppedEvents), ("serverDroppedEvents", s.droppedEvents),
-            ("lowerBound", summary.lowerBound), ("openedAt", summary.openedAt), ("closedAt", summary.closedAt),
-            ("clientCompletedClose", c.completedClose), ("serverCompletedClose", s.completedClose), ("clientCloseCode", c.closeCode), ("serverCloseCode", s.closeCode),
-            ("pausedIntervals", summary.pausedIntervals), ("limits", limits), ("wireByteDomain", "observedDecryptedPostHTTPIncludingFrameAndMask"), ("applicationByteDomain", "decodedTextBinaryExcludingControl")
-        ).encode(to: encoder)
-    }
+enum HARExporter {
+  static func export(_ fs: [Flow], creatorName cn: String, creatorVersion cv: String, webSocketSummaryForFlow ws: (Flow) -> WebSocketHARSummary? = { _ in nil },
+    includeHidden inc: Bool = false, decodeBody dec: (_ data: Data, _ contentEncoding: String?) -> Data? = { _, _ in nil }) throws -> Data {
+    let es = fs.filter { (inc || !$0.isHidden) && $0.method != "CONNECT" && $0.state != .tunnel }.map { entry($0, ws($0), dec) }
+    return try isoEnc([.prettyPrinted, .sortedKeys]).encode(jo(["log": jo(["version": "1.2", "creator": jo(["name": cn, "version": cv]), "entries": es])]))
+  }
+  static func entry(_ f: Flow, _ ws: WebSocketHARSummary?, _ dec: (Data, String?) -> Data?) -> JObj {
+    let tm = (f.duration ?? 0) * 1000, hs = !f.messages.isEmpty, bad = "body unreadable", tr = f.transport, mp = MessageParsing.self
+    func ct(_ h: [Hdr]) -> String { h.value(for: "content-type") ?? "" }
+    var un: Set<MsgBound> = []
+    let rs = f.clientVisibleMessage(.request), ar = rs?.target != nil ? rs : nil, ss = f.clientVisibleMessage(.response)
+    let t = ar?.target, rh = ar?.headers ?? f.requestHeaders, rb = body(ar?.body, ar == nil ? f.requestBody : nil)
+    if let ar, rb.1 { un.insert(ar.boundary) }
+    let post: JObj? = rb.0.isEmpty && !rb.1 ? nil : ["mimeType": ct(rh), "text": rb.0.utf8 ?? rb.0.base64EncodedString(), "comment": rb.1 ? bad : nil]
+    let req: JObj = ["method": t?.method ?? f.method, "url": t?.url ?? f.url, "httpVersion": (ar != nil ? ar!.wireVersion : tr.downstreamRequest)?.rawValue ?? "",
+      "cookies": mp.requestCookies(rh), "headers": rh, "queryString": mp.queryItems(path: t?.pathAndQuery ?? f.path),
+      "postData": post, "headersSize": -1, "bodySize": ar.map { Int(clamping: $0.observedBytes) } ?? rb.0.count]
+    let sh = hs ? (ss?.headers ?? []) : f.responseHeaders, sb = body(ss?.body, hs ? nil : f.responseBody)
+    if sb.1, let ss { un.insert(ss.boundary) }
+    let dc = sh.value(for: "content-encoding").flatMap { dec(sb.0, $0) }, bd = dc ?? sb.0, tx = bd.utf8
+    let cnt: JObj = ["size": bd.count, "mimeType": ct(sh), "text": tx ?? bd.base64EncodedString(),
+      "compression": dc.map { sb.0.count - $0.count }, "encoding": tx == nil ? "base64" : nil, "comment": sb.1 ? bad : nil]
+    let resp: JObj = ["status": hs ? (ss?.status ?? 0) : (f.statusCode ?? 0), "statusText": hs ? (ss?.reason ?? "") : (f.statusReason ?? ""),
+      "httpVersion": (hs ? ss?.wireVersion : tr.downstreamResponse)?.rawValue ?? "",
+      "cookies": mp.responseCookies(sh).map { NameValue(name: $0.name, value: $0.value) }, "headers": sh, "content": cnt,
+      "redirectURL": sh.value(for: "location") ?? "", "headersSize": -1, "bodySize": hs ? Int(clamping: ss?.observedBytes ?? 0) : sb.0.count]
+    let bs: [String: JObj]? = hs ? Dictionary(uniqueKeysWithValues: f.messages.map { k, s in
+      (k.rawValue, ["wireVersion": s.wireVersion, "streamID": s.streamID, "transferState": s.transferState, "bodyState": s.bodyState, "observedBytes": s.observedBytes,
+        "bodyBytes": s.body?.count, "method": s.target?.method, "url": s.target?.url, "status": s.status, "trailers": s.trailers.isEmpty ? nil : s.trailers, "bodyReadFailed": un.contains(k) ? true : nil])
+    }) : nil
+    let ext: JObj = ["upstreamRequestVersion": tr.upstreamRequest, "upstreamResponseVersion": tr.upstreamResponse, "downstreamStreamID": tr.downstreamStreamID, "upstreamStreamID": tr.upstreamStreamID,
+      "requestTrailers": f.requestTrailers, "responseTrailers": f.responseTrailers, "provenance": prov(f.provenance, f), "boundaries": bs, "mark": f.displayMark.map(mark)]
+    return ["startedDateTime": utcISO.format(f.startedAt), "time": tm, "request": req, "response": resp, "cache": jo([:]),
+      "timings": jo(["send": 0.0, "wait": tm, "receive": 0.0]), "_proxywoman": ext, "_proxywomanWebSocket": ws, "comment": f.comment]
+  }
+  static func mark(_ m: FlowMark) -> JObj {
+    let (src, run, rid, rn): (String, UUID?, UUID?, String?) = switch m.source { case .manual: ("manual", nil, nil, nil) case .rule(let id, let n): ("rule", nil, id, n) case .execute(let r, let id, let n): ("execute", r, id, n) }
+    return ["background": m.background, "foreground": m.foreground, "text": m.text, "source": src, "runID": run, "ruleID": rid, "ruleName": rn]
+  }
+  static func prov(_ v: FlowProvenance, _ f: Flow) -> JObj {
+    let ex: JObj? = f.execute.map { ["runID": $0.runID, "ruleIDs": $0.matches.ruleIDs, "modified": f.executeOverlay != nil] }
+    guard v.isKnown else { return ["known": false, "execute": ex] }
+    let cp: (UUID, Int?, MsgBound?)? = if case .compose(let s, let id, let b) = v.source { (s, id, b) } else { nil }
+    let m = v.ruleMatches, t = v.tools, r = t.repeatRun
+    return ["known": true, "execute": ex, "rulesModified": v.rulesModified ? true : nil, "source": cp != nil ? "compose" : "passive", "virtualClient": cp != nil ? true : nil,
+      "composeSendID": cp?.0, "composeSourceFlowID": cp?.1, "composeSourceBoundary": cp?.2, "ruleRevision": m?.revision, "ruleIDs": m?.ruleIDs,
+      "ruleMatchTotal": m?.total, "ruleMatchOmitted": m?.omitted, "ruleOutcomes": m?.outcomes.map { jo(["ruleID": $0.ruleID, "code": $0.code]) },
+      "generatedResponse": v.generatedResponse.map { jo(["assetID": $0.assetID, "size": $0.size]) }, "rulesDisabled": v.rulesDisabled ? true : nil,
+      "trafficTools": t.isEmpty ? nil : jo(["blockedByEntry": t.blockedByEntry, "noCaching": t.noCaching ? true : nil, "networkCondition": t.networkCondition,
+        "repeatRunID": r?.runID, "repeatIndex": r?.index, "repeatTotal": r?.total])]
+  }
+  static func body(_ sl: HTTPBodySlice?, _ ref: BodyRef?) -> (Data, Bool) { (try? sl.map { $0.count > 0 ? try $0.load() : Data() } ?? ref?.load() ?? Data()).map { ($0, false) } ?? (Data(), true) }
 }
-
-public enum HARImporter {
-    public struct ImportError: Error, Equatable, LocalizedError {
-        public var message: String
-        public var errorDescription: String? { message }
+enum HARImporter {
+  struct ImportError: Error, Equatable, LocalizedError {
+    var message: String
+    var errorDescription: String? { message }
+  }
+  struct Entry: Equatable {
+    var startedAt: Date, duration: TimeInterval?, method, scheme, host, path: String, port: Int
+    var requestHeaders, responseHeaders: [Hdr], requestBody, responseBody: Data?, statusCode: Int?, statusReason, comment: String?
+  }
+  static func parse(_ d: Data) throws -> [Entry] { do { return try JSONDecoder().decode(RF.self, from: d).log.entries.compactMap(row) } catch { throw ImportError(message: "not a HAR file (\(error.localizedDescription))") } }
+  @discardableResult static func add(_ es: [Entry], to st: FlowStore) -> Int {
+    for e in es {
+      let t = e.startedAt, rq = e.requestBody, rs = e.responseBody, rb = rq.map(st.makeManagedBody), sb = rs.map(st.makeManagedBody)
+      st.begin { Flow(id: $0, startedAt: t, scheme: e.scheme, method: e.method, host: e.host, port: e.port, path: e.path, requestHeaders: e.requestHeaders,
+        completedAt: e.duration.map { t.addingTimeInterval($0) } ?? t, responseHeaders: e.responseHeaders, requestBody: rb, responseBody: sb,
+        statusCode: e.statusCode, statusReason: e.statusReason, comment: e.comment, state: e.statusCode == nil ? .failed("no response in HAR") : .completed,
+        bytesSent: rq?.count ?? 0, bytesReceived: rs?.count ?? 0) }
     }
-    public struct Entry: Equatable, Sendable {
-        public var startedAt: Date
-        public var duration: TimeInterval?
-        public var method, scheme, host, path: String
-        public var port: Int
-        public var requestHeaders, responseHeaders: [HeaderField]
-        public var requestBody, responseBody: Data?
-        public var statusCode: Int?
-        public var statusReason, comment: String?
-    }
-
-    public static func parse(_ data: Data) throws -> [Entry] {
-        do { return try JSONDecoder().decode(File.self, from: data).log.entries.compactMap(entry) }
-        catch { throw ImportError(message: "not a HAR file (\(error.localizedDescription))") }
-    }
-    @discardableResult
-    public static func add(_ entries: [Entry], to store: FlowStore) -> Int {
-        for e in entries {
-            let req = e.requestBody.map(store.makeManagedBody), resp = e.responseBody.map(store.makeManagedBody)
-            store.begin { id in
-                var f = Flow(id: id, startedAt: e.startedAt, scheme: e.scheme, method: e.method, host: e.host, port: e.port, path: e.path, requestHeaders: e.requestHeaders)
-                (f.requestBody, f.bytesSent, f.responseBody, f.bytesReceived) = (req, e.requestBody?.count ?? 0, resp, e.responseBody?.count ?? 0)
-                (f.statusCode, f.statusReason, f.responseHeaders, f.comment) = (e.statusCode, e.statusReason, e.responseHeaders, e.comment)
-                (f.completedAt, f.state) = (e.duration.map { e.startedAt.addingTimeInterval($0) } ?? e.startedAt, e.statusCode == nil ? .failed("no response in HAR") : .completed)
-                return f
-            }
-        }
-        return entries.count
-    }
-
-    private static func entry(_ raw: RawEntry) -> Entry? {
-        guard let c = URLComponents(string: raw.request.url), let scheme = c.scheme?.lowercased(), scheme == "http" || scheme == "https", let host = c.host, !host.isEmpty else { return nil }
-        let path = (c.percentEncodedPath.isEmpty ? "/" : c.percentEncodedPath) + (c.percentEncodedQuery.map { "?\($0)" } ?? ""), status = raw.response?.status ?? 0
-        return Entry(
-            startedAt: (try? utcISOStyle.parse(raw.startedDateTime)) ?? (try? Date.ISO8601FormatStyle().parse(raw.startedDateTime)) ?? Date(),
-            duration: raw.time.flatMap { $0 >= 0 ? $0 / 1000 : nil }, method: raw.request.method.uppercased(), scheme: scheme, host: host, path: path, port: c.port ?? (scheme == "https" ? 443 : 80),
-            requestHeaders: filtered(raw.request.headers), responseHeaders: filtered(raw.response?.headers ?? []), requestBody: decode(raw.request.postData), responseBody: decode(raw.response?.content),
-            statusCode: status > 0 ? status : nil, statusReason: raw.response?.statusText.flatMap { $0.isEmpty ? nil : $0 }, comment: raw.comment.flatMap { $0.isEmpty ? nil : $0 })
-    }
-    private static func filtered(_ fields: [HeaderField]) -> [HeaderField] {
-        fields.filter {
-            let n = $0.name.lowercased()
-            return !n.hasPrefix(":") && n != "content-encoding" && n != "transfer-encoding"
-        }
-    }
-    private static func decode(_ c: Content?) -> Data? {
-        guard let text = c?.text, !text.isEmpty else { return nil }
-        return c?.encoding?.lowercased() == "base64" ? Data(base64Encoded: text) : Data(text.utf8)
-    }
-    private struct File: Decodable { var log: Log }
-    private struct Log: Decodable { var entries: [RawEntry] }
-    private struct RawEntry: Decodable { var startedDateTime: String, time: Double?, request: RawRequest, response: RawResponse?, comment: String? }
-    private struct RawRequest: Decodable { var method, url: String, headers: [HeaderField], postData: Content? }
-    private struct RawResponse: Decodable { var status: Int, statusText: String?, headers: [HeaderField], content: Content? }
-    private struct Content: Decodable { var text, encoding: String? }
+    return es.count
+  }
+  static func row(_ r: RE) -> Entry? {
+    let rq = r.request, rs = r.response
+    guard let c = URLComponents(string: rq.url), let sc = c.scheme?.lc, sc == "http" || sc == "https", let h = c.host, !h.isEmpty else { return nil }
+    func ne(_ s: String?) -> String? { s.flatMap { $0.isEmpty ? nil : $0 } }
+    let ep = c.percentEncodedPath, p = (ep.isEmpty ? "/" : ep) + (c.percentEncodedQuery.map { "?\($0)" } ?? ""), st = rs?.status ?? 0
+    return Entry(startedAt: (try? utcISO.parse(r.startedDateTime)) ?? (try? Date.ISO8601FormatStyle().parse(r.startedDateTime)) ?? Date(),
+      duration: r.time.flatMap { $0 >= 0 ? $0 / 1000 : nil }, method: rq.method.uppercased(), scheme: sc, host: h, path: p, port: c.port ?? (sc == "https" ? 443 : 80),
+      requestHeaders: filt(rq.headers), responseHeaders: filt(rs?.headers ?? []), requestBody: dec(rq.postData), responseBody: dec(rs?.content),
+      statusCode: st > 0 ? st : nil, statusReason: ne(rs?.statusText), comment: ne(r.comment))
+  }
+  static func filt(_ f: [Hdr]) -> [Hdr] { f.filter { !$0.name.hasPrefix(":") && !["content-encoding", "transfer-encoding"].contains($0.name.lc) } }
+  static func dec(_ c: RC?) -> Data? { c?.text.flatMap { $0.isEmpty ? nil : (c?.encoding?.lc == "base64" ? Data(base64Encoded: $0) : Data($0.utf8)) } }
+  struct RF: Decodable { var log: RL }
+  struct RL: Decodable { var entries: [RE] }
+  struct RE: Decodable { var startedDateTime: String, time: Double?, request: RQ, response: RS?, comment: String? }
+  struct RQ: Decodable { var method, url: String, headers: [Hdr], postData: RC? }
+  struct RS: Decodable { var status: Int, statusText: String?, headers: [Hdr], content: RC? }
+  struct RC: Decodable { var text, encoding: String? }
 }
-
-public struct CurlOptions: Sendable {
-    public var proxy: String?
-    public var preserveOriginalHeaders: Bool
-    public init(proxy: String? = nil, preserveOriginalHeaders: Bool = false) { (self.proxy, self.preserveOriginalHeaders) = (proxy, preserveOriginalHeaders) }
-}
-public enum CurlExporter {
-    public static func command(for flow: Flow, options: CurlOptions = CurlOptions()) -> String {
-        render(method: flow.method, url: flow.url, host: flow.host, port: flow.port, headers: flow.requestHeaders, body: flow.requestBody.flatMap { ref in ref.size > 0 ? bodyLine { try ref.load() } : nil }, options: options)
-    }
-    public static func command(for flow: Flow, options: CurlOptions = CurlOptions(), boundary: HTTPMessageBoundary) -> String? {
-        guard let snap = flow.messages[boundary], let target = snap.target else { return nil }
-        let body: (String, Bool)? = snap.bodyState != .complete
-            ? (" \\\n  # request body omitted: incomplete (\(snap.bodyState.rawValue), recorded \(snap.body?.count ?? 0) of \(snap.observedBytes) bytes)", false)
-            : snap.body.flatMap { slice in slice.count > 0 ? bodyLine { try slice.load() } : nil }
-        return render(method: target.method, url: target.url, host: target.host, port: target.port, headers: snap.headers, body: body, options: options)
-    }
-    private static func render(method: String, url: String, host: String, port: Int, headers: [HeaderField], body: (text: String, sendsData: Bool)?, options: CurlOptions) -> String {
-        let prefix = switch method.uppercased() {
-        case "GET": body?.sendsData == true ? "curl -X GET" : "curl"
-        case "HEAD": "curl -I"
-        default: "curl -X \(method)"
-        }
-        var cmd = "\(prefix) \(quoted(url))"
-        let auth = [host.lowercased(), "\(host.lowercased()):\(port)"]
-        for h in headers {
-            let n = h.name.lowercased()
-            if (n == "content-length" && !options.preserveOriginalHeaders) || (n == "host" && auth.contains(h.value.lowercased())) { continue }
-            cmd += " \\\n  -H \(quoted("\(h.name): \(h.value)"))"
-        }
-        if let body, body.sendsData { cmd += body.text }
-        if let proxy = options.proxy { cmd += " \\\n  --proxy \(quoted(proxy))" }
-        if let body, !body.sendsData { cmd += body.text }
-        return cmd
-    }
-    private static func bodyLine(_ load: () throws -> Data) -> (String, Bool)? {
-        guard let data = try? load() else { return (" \\\n  # request body omitted: unreadable (the recording may have been cleared)", false) }
-        guard !data.isEmpty else { return nil }
-        return String(data: data, encoding: .utf8).map { (" \\\n  --data-binary \(quoted($0))", true) } ?? (" \\\n  # request body omitted: binary (\(data.count) bytes)", false)
-    }
-    private static func quoted(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+struct CurlOptions { var proxy: String? = nil, preserveOriginalHeaders = false }
+enum CurlExporter {
+  static func command(for f: Flow, options o: CurlOptions = .init()) -> String { render(f.method, f.url, f.host, f.port, f.requestHeaders, f.requestBody.flatMap { r in r.size > 0 ? body { try r.load() } : nil }, o) }
+  static func command(for f: Flow, options o: CurlOptions = .init(), boundary b: MsgBound) -> String? {
+    guard let s = f.messages[b], let t = s.target else { return nil }
+    let bd: (String, Bool)? = s.bodyState != .complete ? omit("incomplete (\(s.bodyState.rawValue), recorded \(s.body?.count ?? 0) of \(s.observedBytes) bytes)") : s.body.flatMap { sl in sl.count > 0 ? body { try sl.load() } : nil }
+    return render(t.method, t.url, t.host, t.port, s.headers, bd, o)
+  }
+  static func render(_ m: String, _ u: String, _ h: String, _ p: Int, _ hs: [Hdr], _ bd: (text: String, sends: Bool)?, _ o: CurlOptions) -> String {
+    let um = m.uppercased(), h0 = h.lc, auth = [h0, "\(h0):\(p)"]
+    var c = "\(um == "GET" ? (bd?.sends == true ? "curl -X GET" : "curl") : um == "HEAD" ? "curl -I" : "curl -X \(m)") \(q(u))"
+    for f in hs where !((f.name.lc == "content-length" && !o.preserveOriginalHeaders) || (f.name.lc == "host" && auth.contains(f.value.lc))) { c += " \\\n  -H \(q("\(f.name): \(f.value)"))" }
+    if let bd, bd.sends { c += bd.text }
+    if let px = o.proxy { c += " \\\n  --proxy \(q(px))" }
+    if let bd, !bd.sends { c += bd.text }
+    return c
+  }
+  static func body(_ load: () throws -> Data) -> (String, Bool)? {
+    guard let d = try? load() else { return omit("unreadable (the recording may have been cleared)") }
+    return d.isEmpty ? nil : d.utf8.map { (" \\\n  --data-binary \(q($0))", true) } ?? omit("binary (\(d.count) bytes)")
+  }
+  static func omit(_ w: String) -> (String, Bool) { (" \\\n  # request body omitted: \(w)", false) }
+  static func q(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 }

@@ -1,481 +1,336 @@
 import Foundation
-import os
-
-struct WebSocketStore: Sendable {
-    var sessions: [Int: WebSocketStoredSession] = [:]
-    var generation: UInt64 = 0, epoch: UInt64 = 0, recordingRevision: UInt64 = 0, revision: UInt64 = 0, lifecycleRevision: UInt64 = 0, ingressSequence: UInt64 = 0, evictionExamined: UInt64 = 0
-    var enabled = true, exportOrdinalsExhausted = false, retainedEventCount = 0
-    var exportConsumers: [UUID: WebSocketExportCore] = [:], newlyInvalidatedExports: [WebSocketExportCore] = []
-    var subscriber: PeriodicSubscriber<WebSocketInvalidation>?, lastNotifiedRevision: UInt64?
-
-    func session(_ token: WebSocketSessionToken) -> WebSocketStoredSession? { sessions[token.flowID].flatMap { $0.token == token ? $0 : nil } }
-    func admitContent(token: WebSocketSessionToken, captureEpoch: UInt64, stamp: WebSocketCaptureStamp, direction: WebSocketDirection, expectedIngress: UInt64? = nil) -> StoreAcceptance {
-        guard let session = session(token) else { return .revoked }
-        guard enabled && captureEpoch == epoch && stamp.enabled && (expectedIngress == nil || (stamp.epoch == captureEpoch && expectedIngress == stamp.ingressSequence)) else { return .recordingPausedOrEpochChanged }
-        return session.content && session.summary.lifecycle == .open && session.summary[direction].capture.admitsContent ? .accepted : .captureBudgetExhausted
+struct WSStore {
+  var ss: [Int: WSSession] = [:], exp: [UUID: WSExporter] = [:], inv: [WSExporter] = []
+  var gen: UInt64 = 0, ep: UInt64 = 0, rRev: UInt64 = 0, rev: UInt64 = 0, lRev: UInt64 = 0, ing: UInt64 = 0, evExam: UInt64 = 0
+  var on = true, full = false, evN = 0, sub: Sub<WebSocketInvalidation>?, lastRev: UInt64?
+  func sess(_ tok: WSToken) -> WSSession? { ss[tok.flowID].flatMap { $0.tok == tok ? $0 : nil } }
+  func admit(_ tok: WSToken, _ ep: UInt64, _ st: WSStamp, _ d: WSDir, _ x: UInt64? = nil) -> StoreAcceptance {
+    guard let s = sess(tok) else { return .revoked }
+    guard on && ep == self.ep && st.enabled && (x == nil || (st.epoch == ep && x == st.ingressSequence)) else { return .recordingPausedOrEpochChanged }
+    return s.ok && s.sum.lifecycle == .open && s.sum[d].capture.admitsContent ? .accepted : .captureBudgetExhausted
+  }
+  mutating func changed(_ s: WSSession? = nil) {
+    let ov = satAdd(&rev, 1)
+    if rev == .max {
+      full = true
+      exp.values.forEach { inv($0, .ordinalExhausted) }
     }
-    mutating func changed(_ session: WebSocketStoredSession? = nil) {
-        var overflow = false
-        wsSaturatingAdd(&revision, 1, lowerBound: &overflow)
-        if revision == .max {
-            exportOrdinalsExhausted = true
-            exportConsumers.values.forEach { invalidateExport($0, .ordinalExhausted) }
-        }
-        if let session { (session.summary.revision, session.summary.lowerBound) = (revision, session.summary.lowerBound || overflow) }
+    if let s { (s.sum.revision, s.sum.lowerBound) = (rev, s.sum.lowerBound || ov) }
+  }
+  mutating func term(_ s: WSSession, _ d: WSDir? = nil, _ lr: WSReason? = nil, _ edit: (inout WSEvent, UInt64) -> Void) {
+    for id in s.ev.keys {
+      guard var r = s.ev[id], d.map({ r.meta.direction == $0 && !r.meta.isCaptureTerminal }) ?? (r.meta.completedAt == nil) else { continue }
+      if let lr, r.pl.values.contains(where: \.cell.isLive) { inv(s.tok, r, lr) }
+      inv(s.tok, r, .changedAfterCutoff)
+      (r.cOrd, r.tOrd) = (rev, r.tOrd ?? rev)
+      edit(&r, rev)
+      s.ev[id] = r
     }
-    mutating func terminateRows(in session: WebSocketStoredSession, where match: (WebSocketStoredEvent) -> Bool, livePayloadReason: WebSocketExportReason? = nil, _ edit: (inout WebSocketStoredEvent, UInt64) -> Void) {
-        for id in session.events.keys {
-            guard var row = session.events[id], match(row) else { continue }
-            if let r = livePayloadReason, row.payloads.values.contains(where: \.cell.isLive) { invalidateExportRow(row, token: session.token, reason: r) }
-            invalidateExportRow(row, token: session.token, reason: .changedAfterCutoff)
-            (row.lastChangeOrdinal, row.firstCaptureTerminalOrdinal) = (revision, row.firstCaptureTerminalOrdinal ?? revision)
-            edit(&row, revision)
-            session.events[id] = row
-        }
+  }
+  mutating func abandon(_ s: WSSession, _ d: WSDir) {
+    term(s, d) { r, _ in
+      r.meta.captureAbandoned = true
+      satAdd(&r.meta.revision, 1)
+      if r.meta.integrity == .transportComplete || r.meta.integrity == .captureTruncated { r.meta.integrity = .observationStopped }
     }
-    mutating func markExportRevocations(_ cells: [WebSocketPayloadAccumulator]) {
-        for cell in cells {
-            guard let session = session(cell.token), var row = session.events[cell.eventID],
-                  row.payloads[cell.kind]?.cell === cell, cell.isLive, row.pendingExportRevocations & cell.kind.revocationBit == 0 else { continue }
-            invalidateExportRow(row, token: cell.token, reason: .payloadUnavailable)
-            changed(session)
-            (row.lastChangeOrdinal, row.pendingExportRevocations) = (revision, row.pendingExportRevocations | cell.kind.revocationBit)
-            session.events[cell.eventID] = row
-        }
+  }
+  mutating func markRev(_ cs: [WSAcc]) {
+    for c in cs {
+      guard let s = sess(c.tok), var r = s.ev[c.eid], r.pl[c.kind]?.cell === c, c.isLive, r.pRev & c.kind.bit == 0 else { continue }
+      inv(c.tok, r, .payloadUnavailable)
+      changed(s)
+      (r.cOrd, r.pRev) = (rev, r.pRev | c.kind.bit)
+      s.ev[c.eid] = r
     }
-    func completeExportRevocation(_ cell: WebSocketPayloadAccumulator) {
-        guard let session = session(cell.token), var row = session.events[cell.eventID], row.payloads[cell.kind]?.cell === cell, !cell.isLive else { return }
-        row.pendingExportRevocations &= ~cell.kind.revocationBit
-        session.events[cell.eventID] = row
-    }
-    mutating func invalidateExport(_ core: WebSocketExportCore, _ reason: WebSocketExportReason, id: UInt64? = nil) {
-        let fresh = core.reason == nil
-        core.invalidate(reason, id: id)
-        if fresh { newlyInvalidatedExports.append(core) }
-    }
-    mutating func invalidateExportRow(_ event: WebSocketStoredEvent, token: WebSocketSessionToken, reason: WebSocketExportReason) {
-        for core in exportConsumers.values where core.cutoff.token == token && core.includes(event) { invalidateExport(core, reason, id: event.metadata.id) }
-    }
-    mutating func invalidateExportToken(_ token: WebSocketSessionToken) {
-        for core in exportConsumers.values where core.cutoff.token == token { invalidateExport(core, .tokenInvalidated) }
-    }
+  }
+  mutating func inv(_ ex: WSExporter, _ r: WSReason, _ id: UInt64? = nil) {
+    if ex.why == nil { inv.append(ex) }
+    ex.inv(r, id)
+  }
+  mutating func inv(_ tok: WSToken, _ ev: WSEvent?, _ r: WSReason) {
+    for ex in exp.values where ex.tok == tok && (ev.map(ex.has) ?? true) { inv(ex, r, ev?.meta.id) }
+  }
 }
-
-final class WebSocketStoredSession: @unchecked Sendable {
-    enum Phase: Sendable { case pending, active, completed, retiring }
-    let token: WebSocketSessionToken, metadata, handshakeCharge, terminalCharge: WebSocketCharge
-    var summary: WebSocketSummary, scratch: WebSocketCharge?, content: Bool, ended: Set<WebSocketDirection> = [], events = WebSocketEventLog()
-    var accumulators: [ObjectIdentifier: (cell: WebSocketPayloadAccumulator, phase: Phase)] = [:]
-    var cancellation: (@Sendable () -> Void)?, diagnosticCharges: [WebSocketDirection: WebSocketCharge] = [:], terminalDiagnosticDirection: WebSocketDirection?
-    var highestEventID: UInt64 = 0, evictedThrough: UInt64? = nil, payloadBytes = 0
-    init(token: WebSocketSessionToken, handshake: WebSocketHandshake, metadata: WebSocketCharge, handshakeCharge: WebSocketCharge, terminal: WebSocketCharge, scratch: WebSocketCharge?, content: Bool) {
-        (self.token, self.summary, self.metadata, self.handshakeCharge, self.terminalCharge, self.scratch, self.content) = (token, WebSocketSummary(handshake: handshake), metadata, handshakeCharge, terminal, scratch, content)
-        if !content { (summary.clientToServer.capture, summary.serverToClient.capture) = (.metadataOnly, .metadataOnly) }
-    }
-    func register(_ cell: WebSocketPayloadAccumulator) -> Bool {
-        guard !accumulators.values.contains(where: { $0.phase == .pending && $0.cell.eventID == cell.eventID && $0.cell.kind == cell.kind }) else { return false }
-        accumulators[ObjectIdentifier(cell)] = (cell, .pending)
-        return true
-    }
-    func mark(_ payloads: [WebSocketPayloadKind: WebSocketStoredPayload], phase: Phase) {
-        for p in payloads.values { accumulators[ObjectIdentifier(p.cell)] = phase == .completed ? nil : (p.cell, phase) }
-    }
-    func cancel() {
-        (accumulators.values.map(\.cell) + events.values.flatMap(\.payloads.values).map(\.cell)).forEach { $0.forceRevoke() }
-        cancellation?()
-    }
+final class WSSession: @unchecked Sendable {
+  let tok: WSToken, meta, hsC, tC: WSCharge
+  var sum: WSSum, scr: WSCharge?, ok: Bool, ended: Set<WSDir> = [], ev = WSEventLog()
+  var accs: [OID: (cell: WSAcc, active: Bool)] = [:], onEnd: (@Sendable () -> Void)?
+  var dC: [WSDir: WSCharge] = [:], tD: WSDir?, mID: UInt64 = 0, evM: UInt64?, sz = 0
+  init(_ tok: WSToken, _ hs: WSHS, _ m: WSCharge, _ h: WSCharge, _ t: WSCharge, _ sc: WSCharge?, _ ok: Bool, _ on: Bool) {
+    (self.tok, sum, meta, hsC, tC, scr, self.ok) = (tok, WSSum(handshake: hs), m, h, t, sc, ok)
+    if let c: WebSocketCaptureState = !ok ? .metadataOnly : (!on ? sum.pauseCapture : nil) { (sum.clientToServer.capture, sum.serverToClient.capture) = (c, c) }
+  }
+  func mark(_ pl: [WSKind: WSPayload], _ a: Bool?) { for p in pl.values { accs[OID(p.cell)] = a.map { (p.cell, $0) } } }
+  func cancel() {
+    (accs.values.map(\.cell) + ev.rows.values.flatMap(\.pl.values).map(\.cell)).forEach { $0.forceRevoke() }
+    onEnd?()
+  }
 }
-
-struct WebSocketStoredEvent: Sendable {
-    var metadata: WebSocketEventMetadata, lastChangeOrdinal: UInt64, firstCaptureTerminalOrdinal: UInt64?, pendingExportRevocations: UInt8 = 0
-    let epoch: UInt64, charge: WebSocketCharge
-    var payloads: [WebSocketPayloadKind: WebSocketStoredPayload]
-    var payloadBytes: Int { payloads.values.reduce(0) { $0 + $1.count } }
-    func qualification(for cutoff: WebSocketExportCutoff) -> WebSocketExportQualification {
-        guard metadata.isCaptureTerminal, let term = firstCaptureTerminalOrdinal, term <= cutoff.revision else { return .activeAtCutoff }
-        return lastChangeOrdinal <= cutoff.revision ? .eligible : .changedAfterCutoff
-    }
-    func exportEligible(_ cutoff: WebSocketExportCutoff) -> Bool { metadata.id <= cutoff.eventID && qualification(for: cutoff) == .eligible }
+struct WSEvent {
+  var meta: WSMeta, cOrd: UInt64, tOrd: UInt64?, pRev: UInt8 = 0, ep: UInt64, chg: WSCharge, pl: [WSKind: WSPayload]
+  var bytes: Int { pl.values.reduce(0) { $0 + $1.count } }
+  func ineligible(_ rev: UInt64) -> WSReason? { meta.isCaptureTerminal && (tOrd.map { $0 <= rev } ?? false) ? (cOrd <= rev ? nil : .changedAfterCutoff) : .activeAtCutoff }
+  func eligible(_ rev: UInt64, _ maxID: UInt64) -> Bool { meta.id <= maxID && ineligible(rev) == nil }
 }
-
-struct WebSocketCleanup {
-    var revocations: [WebSocketPayloadAccumulator] = [], keepAlive: [any Sendable] = [], actions: [@Sendable () -> Void] = []
-    mutating func add(payloads: some Sequence<WebSocketStoredPayload>) {
-        revocations += payloads.map(\.cell)
-        keepAlive += payloads.map { $0 as any Sendable }
-    }
-}
-
-public struct WebSocketInvalidation: Sendable, Equatable { public let generation, revision: UInt64 }
-public struct WebSocketPage: Sendable {
-    public let rows: [WebSocketEventMetadata]
-    public let summary: WebSocketSummary
-    public let generation, revision: UInt64
-    public let firstAvailableEventID, nextCursor: UInt64?
-    public let missingBeforeCursor: Bool
-}
-public struct WebSocketPayloadSnapshot: Sendable, Equatable {
-    public let bytes: Data
-    public let token: WebSocketSessionToken
-    public let eventID, revision: UInt64
-    public let totalRetainedBytes, offset: Int
-    public let complete, truncated: Bool
-    public let utf8: WebSocketUTF8Status
-}
-
+public struct WebSocketInvalidation: Sendable, Equatable { let generation, revision: UInt64 }
+struct WebSocketPage { let rows: [WSMeta], summary: WSSum, generation, revision: UInt64, firstAvailableEventID, nextCursor: UInt64?, missingBeforeCursor: Bool }
+public struct WebSocketPayloadSnapshot: Sendable, Equatable { let bytes: Data, token: WSToken, eventID, revision: UInt64, totalRetainedBytes, offset: Int, complete, truncated: Bool, utf8: WSUTF8Status }
 extension FlowStore {
-    private func finishWebSocketCleanup(_ cleanup: WebSocketCleanup, invalidated: [WebSocketExportCore], includeInvalid: Bool = false) {
-        drainWebSocketExports(invalidated, includeInvalid: includeInvalid)
-        cleanup.revocations.forEach { $0.forceRevoke() }
-        cleanup.actions.forEach { $0() }
-        guard !cleanup.revocations.isEmpty else { return }
-        state.withLockUnchecked { s in
-            for cell in cleanup.revocations {
-                s.webSockets.completeExportRevocation(cell)
-                s.webSockets.session(cell.token)?.accumulators.removeValue(forKey: ObjectIdentifier(cell))
-            }
+  func wsMeta(_ n: Int) -> WSCharge? { webSocketBudget.res(.metadata, n) }
+  func ws<T>(_ body: (inout WSStore) throws -> T) rethrows -> T { try state.withLockUnchecked { try body(&$0.ws) } }
+  func wsSess(_ tok: WSToken, _ ok: (WSSession) -> Bool = { _ in true }, _ body: (inout WSStore, WSSession, inout Drain) -> Bool) { runDrain { st, w in
+    guard let s = st.ws.sess(tok), ok(s) else { return }
+    st.ws.changed(s)
+    if body(&st.ws, s, &w) { st.ws.changed(s) }
+  } }
+  func beginWebSocket(flowID fid: Int, handshake hs: WSHS, contentAllowed allow: Bool = true) -> WSToken? {
+    let bgt = webSocketBudget
+    guard let hc = hs.res(bgt), let mc = wsMeta(2048), let tc = wsMeta(512) else { return nil }
+    let cap = max(0, wsLim.observingSessions), want = ws { allow && $0.ss.values.filter(\.ok).count < cap }
+    let sc = want ? bgt.res(.working, 32_768) : nil
+    return runDrain { s, _ -> WSToken? in
+      guard s.flows[fid] != nil && s.ws.ss[fid] == nil else { return nil }
+      let ok = want && sc != nil && s.ws.ss.values.filter(\.ok).count < cap, tok = WSToken(flowID: fid, sessionID: UUID(), generation: s.ws.gen)
+      let ss = WSSession(tok, hs, mc, hc, tc, ok ? sc : nil, ok, s.ws.on)
+      (s.ws.ss[fid], s.ws.lRev) = (ss, s.ws.lRev &+ 1)
+      s.ws.changed(ss)
+      return tok
+    }
+  }
+  func takeWebSocketScratchReservation(token tok: WSToken) -> WSRes? { ws { w -> WSCharge? in
+    guard let s = w.sess(tok), let sc = s.scr else { return nil }
+    s.scr = nil
+    return sc
+  }.map { WSRes(owner: $0) } }
+  func webSocketRecordingState() -> WSRecordingState { ws { WSRecordingState(enabled: $0.on, epoch: $0.ep, revision: $0.rRev) } }
+  func webSocketCaptureStamp(token tok: WSToken) -> WSStamp? { ws { w in
+    guard let s = w.sess(tok), s.sum.lifecycle == .open else { return nil }
+    if w.ing == .max {
+      s.sum.lowerBound = true
+      return nil
+    }
+    w.ing += 1
+    return WSStamp(epoch: w.ep, enabled: w.on, ingressSequence: w.ing)
+  } }
+  func makeWebSocketAccumulator(token tok: WSToken, eventID eid: UInt64, epoch ep: UInt64, kind k: WSKind) -> WSAcc? {
+    guard let m = wsMeta(512) else { return nil }
+    let acc = WSAcc(tok, eid, ep, k, k == .application ? wsLim.decodedPrefixBytes : wsLim.wirePrefixBytes, webSocketBudget, m)
+    return ws { w in
+      guard let s = w.sess(tok), s.ok, s.sum.lifecycle == .open, w.on && ep == w.ep, s.ev[eid] != nil || eid > s.mID,
+        !s.accs.values.contains(where: { !$0.active && $0.cell.eid == eid && $0.cell.kind == k }) else { return false }
+      s.accs[OID(acc)] = (acc, false)
+      return true
+    } ? acc : nil
+  }
+  func setWebSocketRecording(enabled en: Bool, revision r: UInt64) { runDrain(true) { st, c in
+    guard r > st.ws.rRev else { return }
+    st.ws.rRev = r
+    guard en != st.ws.on else { return }
+    let on = en && st.ws.ep < .max
+    st.ws.on = on
+    satAdd(&st.ws.ep, 1)
+    let now = Date()
+    for s in st.ws.ss.values {
+      st.ws.changed(s)
+      if !on { c.rev += s.accs.values.map(\.cell) }
+      guard s.sum.lifecycle == .open else { continue }
+      for d in WSDir.allCases where !s.sum[d].capture.isStopped && s.sum[d].capture != .metadataOnly { s.sum[d].capture = on ? .resumePendingBoundary : s.sum.pauseCapture }
+      if !on {
+        st.ws.term(s, nil, .payloadUnavailable) { ev, rev in
+          c.add(ev.pl.values)
+          (s.sz, ev.pl, ev.meta.retainedBytes, ev.meta.integrity, ev.meta.revision) = (s.sz - ev.bytes, [:], 0, .partialPaused, rev)
         }
+        if s.sum.pausedIntervals.currentStartedAt == nil { s.sum.pause(now, nil) }
+      } else { s.sum.pause(nil, now) }
+      st.ws.changed(s)
     }
-    @discardableResult
-    private func withWebSocketCleanup<T>(includeInvalid: Bool = false, _ body: (inout State, inout WebSocketCleanup) -> T) -> T {
-        var cleanup = WebSocketCleanup()
-        let (result, invalidated) = mutateWebSocketState { s -> T in
-            let r = body(&s, &cleanup)
-            s.webSockets.markExportRevocations(cleanup.revocations)
-            return r
-        }
-        finishWebSocketCleanup(cleanup, invalidated: invalidated, includeInvalid: includeInvalid)
-        return result
+    st.ws.changed()
+  } }
+  func registerWebSocketCancellation(token tok: WSToken, action fn: @escaping @Sendable () -> Void) -> Bool {
+    let ok = ws { w in
+      guard let s = w.sess(tok), s.ok, s.onEnd == nil, s.sum.lifecycle == .open else { return false }
+      s.onEnd = fn
+      return true
     }
-    public func beginWebSocket(flowID: Int, handshake: WebSocketHandshake, contentAllowed: Bool = true) -> WebSocketSessionToken? {
-        guard let hc = handshake.reservation(in: webSocketBudget)?.consumeOwner(),
-              let mc = webSocketBudget.reserve(category: .metadata, bytes: 2048)?.consumeOwner(),
-              let tc = webSocketBudget.reserve(category: .metadata, bytes: 512)?.consumeOwner() else { return nil }
-        let cap = max(0, webSocketLimits.observingSessions), wantContent = state.withLockUnchecked { contentAllowed && $0.webSockets.sessions.values.filter(\.content).count < cap }
-        let scratch = wantContent ? webSocketBudget.reserve(category: .working, bytes: 32_768)?.consumeOwner() : nil
-        return withWebSocketCleanup { s, _ -> WebSocketSessionToken? in
-            guard s.flows[flowID] != nil && s.webSockets.sessions[flowID] == nil else { return nil }
-            let content = wantContent && scratch != nil && s.webSockets.sessions.values.filter(\.content).count < cap
-            let token = WebSocketSessionToken(flowID: flowID, sessionID: UUID(), generation: s.webSockets.generation)
-            let session = WebSocketStoredSession(token: token, handshake: handshake, metadata: mc, handshakeCharge: hc, terminal: tc, scratch: content ? scratch : nil, content: content)
-            if content && !s.webSockets.enabled {
-                let c: WebSocketCaptureState = handshake.assessment == .opaqueExtension ? .opaquePausedUntilReconnect : .paused
-                (session.summary.clientToServer.capture, session.summary.serverToClient.capture) = (c, c)
-            }
-            (s.webSockets.sessions[flowID], s.webSockets.lifecycleRevision) = (session, s.webSockets.lifecycleRevision &+ 1)
-            s.webSockets.changed(session)
-            return token
-        }
+    if !ok { fn() }
+    return ok
+  }
+  enum WSPubStage { case prepared, accepted }
+  static func cell(_ p: borrowing WSOwned?) -> WSAcc? { switch p { case .some(let v): v.cell case .none: nil } }
+  func publishWebSocket(_ batch: consuming WebSocketEventBatch, token tok: WSToken, captureEpoch ep: UInt64, barrier: (@Sendable (WSPubStage) -> Void)? = nil) -> StoreAcceptance {
+    let m = batch.metadata, id = m.id, dir = m.direction, st = batch.stamp, app = batch.application, wire = batch.wirePayload, lim = wsLim, bgt = webSocketBudget
+    let aCell = Self.cell(app), wCell = Self.cell(wire), maxPB = max(0, lim.sessionPayloadBytes)
+    var c = Drain(), acc = false, inv: [WSExporter] = []
+    defer {
+      if !acc { c.rev += [aCell, wCell].compactMap { $0 } }
+      drain(inv, c)
     }
-    public func takeWebSocketScratchReservation(token: WebSocketSessionToken) -> WebSocketReservation? {
-        state.withLockUnchecked { s -> WebSocketCharge? in
-            guard let session = s.webSockets.session(token) else { return nil }
-            defer { session.scratch = nil }
-            return session.scratch
-        }.map(WebSocketReservation.init)
+    let pre = ws { $0.admit(tok, ep, st, dir, m.order.ingressSequence) }
+    guard pre == .accepted else { return pre }
+    let ac = aCell?.counts ?? (0, 0), wc = wCell?.counts ?? (0, 0)
+    guard let fc = mulOv(m.fragments.count, 64), let bc = addOv(512, fc), let cnt = addOv(ac.0, wc.0), let req = addOv(ac.1, wc.1),
+      id > 0, m.fragments.count <= max(0, lim.fragmentDescriptors), m.diagnostics.count <= 8, m.diagnostics.allSatisfy(\.bounded), cnt <= maxPB else { return .captureBudgetExhausted }
+    let mc = bc + m.diagnostics.reduce(0) { $0 + $1.metaCost }
+    func room(_ w: WSStore?, _ s: WSSession) -> Bool {
+      let ex = s.ev[id], add = ex == nil ? 1 : 0
+      return s.ev.rows.count <= max(0, lim.sessionEvents) - add && cnt <= maxPB - (s.sz - (ex?.bytes ?? 0)) && (w.map { $0.evN <= max(0, lim.storeEvents) - add } ?? true)
     }
-    public func webSocketRecordingState() -> WebSocketRecordingState { state.withLockUnchecked { WebSocketRecordingState(enabled: $0.webSockets.enabled, epoch: $0.webSockets.epoch, revision: $0.webSockets.recordingRevision) } }
-    public func webSocketCaptureStamp(token: WebSocketSessionToken) -> WebSocketCaptureStamp? {
-        state.withLockUnchecked { s in
-            guard let session = s.webSockets.session(token), session.summary.lifecycle == .open else { return nil }
-            guard s.webSockets.ingressSequence < .max else {
-                session.summary.lowerBound = true
-                return nil
-            }
-            s.webSockets.ingressSequence += 1
-            return WebSocketCaptureStamp(epoch: s.webSockets.epoch, enabled: s.webSockets.enabled, ingressSequence: s.webSockets.ingressSequence)
-        }
+    func evict(_ so: Bool, _ need: () -> Bool) -> Bool {
+      while need() {
+        guard runDrain(false, { st, w -> Bool in
+          guard let tgt = st.ws.sess(tok), st.ws.on, st.ws.ep == ep else { return false }
+          var vic: (WSSession, WSEvent)?, ex: UInt64 = 0
+          for s in (so && !room(nil, tgt)) ? [tgt] : Array(st.ws.ss.values) {
+            ex &+= 1
+            if let ev = s.ev.oldest(s === tgt ? id : nil, &ex), vic == nil || ev.meta.order < vic!.1.meta.order { vic = (s, ev) }
+          }
+          st.ws.evExam &+= ex
+          guard let (s, ev) = vic else { return false }
+          let em = ev.meta
+          st.ws.inv(s.tok, ev, .evicted)
+          s.mark(ev.pl, false)
+          s.ev[em.id] = nil
+          (s.sz, st.ws.evN, s.evM, s.sum.firstAvailableEventID) = (s.sz - ev.bytes, st.ws.evN - 1, max(s.evM ?? 0, em.id), s.ev.firstID)
+          s.sum.addDropped(1, em.direction)
+          st.ws.changed(s)
+          w.add(ev.pl.values, ev)
+          return true
+        }) else { return false }
+      }
+      return true
     }
-    public func makeWebSocketAccumulator(token: WebSocketSessionToken, eventID: UInt64, epoch: UInt64, kind: WebSocketPayloadKind) -> WebSocketPayloadAccumulator? {
-        guard let charge = webSocketBudget.reserve(category: .metadata, bytes: 512)?.consumeOwner() else { return nil }
-        let handle = WebSocketPayloadAccumulator(token: token, eventID: eventID, epoch: epoch, kind: kind, limit: kind == .application ? webSocketLimits.decodedPrefixBytes : webSocketLimits.wirePrefixBytes, budget: webSocketBudget, metadata: charge)
-        let ok = state.withLockUnchecked { s in
-            guard let session = s.webSockets.session(token), session.content, session.summary.lifecycle == .open,
-                  s.webSockets.enabled && epoch == s.webSockets.epoch, session.events[eventID] != nil || eventID > session.highestEventID else { return false }
-            return session.register(handle)
-        }
-        if !ok { handle.forceRevoke() }
-        return ok ? handle : nil
+    var chg: WSCharge?, pl: [WSKind: WSPayload] = [:]
+    guard evict(true, { !ws { w in w.sess(tok).map { room(w, $0) } ?? false } }),
+      evict(false, {
+        chg = wsMeta(mc)
+        return chg == nil
+      }),
+      evict(false, { req > max(0, lim.retainedBytes) - bgt.usedBytes(category: .retained) }) else { return .captureBudgetExhausted }
+    func prep(_ p: consuming WSOwned?, _ k: WSKind) -> Bool {
+      guard let p else { return true }
+      guard p.kind == k && p.cell.tok == tok && p.cell.eid == id && p.cell.ep == ep, let x = bgt.transferToRetained(p)?.prepared() else { return false }
+      pl[k] = x
+      return true
     }
-    public func setWebSocketRecording(enabled: Bool, revision: UInt64) {
-        withWebSocketCleanup(includeInvalid: true) { s, cleanup in
-            guard revision > s.webSockets.recordingRevision else { return }
-            s.webSockets.recordingRevision = revision
-            guard enabled != s.webSockets.enabled else { return }
-            s.webSockets.enabled = enabled && s.webSockets.epoch < .max
-            if s.webSockets.epoch < .max { s.webSockets.epoch += 1 }
-            let now = Date()
-            for session in s.webSockets.sessions.values {
-                s.webSockets.changed(session)
-                if !s.webSockets.enabled { cleanup.revocations += session.accumulators.values.map(\.cell) }
-                guard session.summary.lifecycle == .open else { continue }
-                for d in WebSocketDirection.allCases {
-                    let old = session.summary[d].capture
-                    if old == .contentStoppedUntilReconnect || old == .opaquePausedUntilReconnect || old == .metadataOnly { continue }
-                    session.summary[d].capture = !s.webSockets.enabled ? (session.summary.handshake.assessment == .opaqueExtension ? .opaquePausedUntilReconnect : .paused) : .resumePendingBoundary
-                }
-                if !s.webSockets.enabled {
-                    s.webSockets.terminateRows(in: session, where: { $0.metadata.completedAt == nil }, livePayloadReason: .payloadUnavailable) { event, rev in
-                        cleanup.add(payloads: event.payloads.values)
-                        session.payloadBytes -= event.payloadBytes
-                        event.payloads.removeAll()
-                        (event.metadata.retainedBytes, event.metadata.integrity, event.metadata.revision) = (0, .partialPaused, rev)
-                    }
-                    if session.summary.pausedIntervals.currentStartedAt == nil { session.summary.recordPausedInterval(start: now, end: nil) }
-                } else { session.summary.recordPausedInterval(start: nil, end: now) }
-                s.webSockets.changed(session)
-            }
-            s.webSockets.changed()
-        }
+    guard prep(app, .application), prep(wire, .wirePayload) else { return .captureBudgetExhausted }
+    barrier?(.prepared)
+    let (res, newly) = wsLock { s -> StoreAcceptance in
+      let adm = s.ws.admit(tok, ep, st, dir)
+      guard adm == .accepted, let ss = s.ws.sess(tok) else { return adm }
+      guard room(s.ws, ss) else { return .captureBudgetExhausted }
+      if let old = ss.ev[id] {
+        guard old.ep == ep && old.meta.order == m.order && old.meta.direction == dir && !old.meta.isCaptureTerminal else { return .recordingPausedOrEpochChanged }
+        ss.mark(old.pl, false)
+        c.add(old.pl.values, old)
+        ss.sz -= old.bytes
+      } else if id <= ss.mID { return .revoked }
+      else { s.ws.evN += 1 }
+      var r = m
+      s.ws.changed(ss)
+      let rev = s.ws.rev
+      (r.revision, r.retainedBytes) = (rev, UInt64(cnt))
+      ss.ev[id] = WSEvent(meta: r, cOrd: rev, tOrd: r.isCaptureTerminal ? rev : nil, ep: ep, chg: chg!, pl: pl)
+      (ss.mID, ss.sz, ss.sum.firstAvailableEventID, ss.sum[dir].capture) = (max(ss.mID, id), ss.sz + cnt, ss.ev.firstID, .observing)
+      ss.mark(pl, r.completedAt != nil ? nil : true)
+      s.ws.markRev(c.rev)
+      return .accepted
     }
-    public func registerWebSocketCancellation(token: WebSocketSessionToken, action: @escaping @Sendable () -> Void) -> Bool {
-        let ok = state.withLockUnchecked { s in
-            guard let session = s.webSockets.session(token), session.content, session.cancellation == nil, session.summary.lifecycle == .open else { return false }
-            session.cancellation = action
-            return true
-        }
-        if !ok { action() }
-        return ok
+    (inv, acc) = (newly, res == .accepted)
+    if acc { barrier?(.accepted) }
+    return res
+  }
+  func recordWebSocketState(_ upd: WSStateUpdate, token tok: WSToken) {
+    var cand: WSCharge?
+    if case .capture(_, _, let d?) = upd {
+      guard d.bounded else { return }
+      cand = wsMeta(d.metaCost)
     }
-    public func publishWebSocket(_ batch: consuming WebSocketEventBatch, token: WebSocketSessionToken, captureEpoch: UInt64) -> StoreAcceptance { publishWebSocket(batch, token: token, captureEpoch: captureEpoch, barrier: nil) }
-    enum WebSocketPublicationStage: Sendable { case prepared, accepted }
-    func publishWebSocket(_ batch: consuming WebSocketEventBatch, token: WebSocketSessionToken, captureEpoch: UInt64, barrier: (@Sendable (WebSocketPublicationStage) -> Void)?) -> StoreAcceptance {
-        let metadata = batch.metadata, stamp = batch.stamp, application = batch.application, wire = batch.wirePayload
-        let appCell = Self.cell(of: application), wireCell = Self.cell(of: wire)
-        var cleanup = WebSocketCleanup(), accepted = false, invalidated: [WebSocketExportCore] = []
-        defer {
-            if !accepted { cleanup.revocations += [appCell, wireCell].compactMap { $0 } }
-            finishWebSocketCleanup(cleanup, invalidated: invalidated)
-        }
-        let prelim = state.withLockUnchecked { $0.webSockets.admitContent(token: token, captureEpoch: captureEpoch, stamp: stamp, direction: metadata.direction, expectedIngress: metadata.order.ingressSequence) }
-        guard prelim == .accepted else { return prelim }
-        let (fc, ov1) = metadata.fragments.count.multipliedReportingOverflow(by: 64), (bc, ov2) = 512.addingReportingOverflow(fc)
-        let (count, ov3) = (appCell?.retainedCount ?? 0).addingReportingOverflow(wireCell?.retainedCount ?? 0)
-        let (required, ov4) = (appCell?.retainedRequirement ?? 0).addingReportingOverflow(wireCell?.retainedRequirement ?? 0)
-        guard !ov1 && !ov2 && !ov3 && !ov4, metadata.id > 0, metadata.fragments.count <= max(0, webSocketLimits.fragmentDescriptors),
-              metadata.diagnostics.count <= 8, metadata.diagnostics.allSatisfy(\.bounded), count <= max(0, webSocketLimits.sessionPayloadBytes) else { return .captureBudgetExhausted }
-        let metaCost = bc + metadata.diagnostics.reduce(0) { $0 + $1.metadataCost }
-        func evictWhile(_ sessionOnly: Bool, incoming: Int = 0, _ needs: () -> Bool) -> Bool {
-            while needs() {
-                guard evictWebSocketCompleted(token: token, excluding: metadata.id, sessionOnly: sessionOnly, incomingBytes: incoming, epoch: captureEpoch) else { return false }
-            }
-            return true
-        }
-        var charge: WebSocketCharge?
-        guard evictWhile(true, incoming: count, { !state.withLockUnchecked { s in s.webSockets.session(token).map { roomForWebSocket(s.webSockets, session: $0, id: metadata.id, bytes: count) } ?? false } }),
-              evictWhile(false, {
-                  charge = webSocketBudget.reserve(category: .metadata, bytes: metaCost)?.consumeOwner()
-                  return charge == nil
-              }),
-              evictWhile(false, { required > max(0, webSocketLimits.retainedBytes) - webSocketBudget.usedBytes(category: .retained) }) else { return .captureBudgetExhausted }
-        var payloads: [WebSocketPayloadKind: WebSocketStoredPayload] = [:]
-        guard prepareWebSocketPayload(application, kind: .application, token: token, eventID: metadata.id, epoch: captureEpoch, into: &payloads),
-              prepareWebSocketPayload(wire, kind: .wirePayload, token: token, eventID: metadata.id, epoch: captureEpoch, into: &payloads) else { return .captureBudgetExhausted }
-        barrier?(.prepared)
-        let (result, newlyInvalidated) = mutateWebSocketState { s -> StoreAcceptance in
-            let admission = s.webSockets.admitContent(token: token, captureEpoch: captureEpoch, stamp: stamp, direction: metadata.direction)
-            guard admission == .accepted, let session = s.webSockets.session(token) else { return admission }
-            guard roomForWebSocket(s.webSockets, session: session, id: metadata.id, bytes: count) else { return .captureBudgetExhausted }
-            if let old = session.events[metadata.id] {
-                guard old.epoch == captureEpoch && old.metadata.order == metadata.order && old.metadata.direction == metadata.direction && !old.metadata.isCaptureTerminal else { return .recordingPausedOrEpochChanged }
-                session.mark(old.payloads, phase: .retiring)
-                cleanup.add(payloads: old.payloads.values)
-                cleanup.keepAlive.append(old)
-                session.payloadBytes -= old.payloadBytes
-            } else if metadata.id <= session.highestEventID { return .revoked }
-            else { s.webSockets.retainedEventCount += 1 }
-            var row = metadata
-            s.webSockets.changed(session)
-            (row.revision, row.retainedBytes) = (s.webSockets.revision, UInt64(count))
-            session.events[metadata.id] = WebSocketStoredEvent(metadata: row, lastChangeOrdinal: s.webSockets.revision, firstCaptureTerminalOrdinal: row.isCaptureTerminal ? s.webSockets.revision : nil, epoch: captureEpoch, charge: charge!, payloads: payloads)
-            (session.highestEventID, session.payloadBytes, session.summary.firstAvailableEventID, session.summary[metadata.direction].capture) = (max(session.highestEventID, metadata.id), session.payloadBytes + count, session.events.firstID, .observing)
-            session.mark(payloads, phase: row.completedAt != nil ? .completed : .active)
-            s.webSockets.markExportRevocations(cleanup.revocations)
-            return .accepted
-        }
-        (invalidated, accepted) = (newlyInvalidated, result == .accepted)
-        if accepted { barrier?(.accepted) }
-        return result
+    wsSess(tok) { w, s, c in
+      switch upd {
+      case .capture(let dir, let cap, let diag):
+        guard !s.sum[dir].capture.isStopped, !cap.admitsContent || (w.on && s.sum[dir].capture.admitsContent) else { return false }
+        s.sum[dir].capture = cap
+        if cap.isStopped { w.abandon(s, dir) }
+        if let old = s.dC.removeValue(forKey: dir) { c.keep.append(old) }
+        (s.sum[dir].diagnostic, s.dC[dir], s.tD) = cand != nil ? (diag, cand, s.tD) : (diag != nil && s.tD == nil ? (WSDiag(code: diag!.code), nil, dir) : (nil, nil, s.tD))
+      case .observedBytes(let dir, let wire, let app, let lb):
+        let o1 = satAdd(&s.sum[dir].wireBytes, wire), o2 = satAdd(&s.sum[dir].applicationBytes, app)
+        if lb || o1 || o2 { s.sum.lowerBound = true }
+      case .pausedInterval(let st, let en): s.sum.pause(st, en)
+      case .droppedEvents(let dir, let n): s.sum.addDropped(n, dir)
+      case .closeCode(let dir, let code): s.sum[dir].closeCode = code
+      case .closeFrame(let dir, let code): (s.sum[dir].completedClose, s.sum[dir].closeCode) = (true, code)
+      }
+      return true
     }
-    private static func cell(of payload: borrowing WebSocketOwnedPayload?) -> WebSocketPayloadAccumulator? {
-        switch payload {
-        case .some(let v): v.cell
-        case .none: nil
-        }
+  }
+  func retire(_ s: WSSession, _ ic: Bool, _ c: inout Drain) {
+    (s.ok, c.rev) = (false, c.rev + s.accs.values.filter { !$0.active }.map(\.cell))
+    if let sc = s.scr { c.keep.append(sc) }
+    if let fn = s.onEnd { if ic { c.post.append(fn) } else { c.keep.append(fn) } }
+    (s.scr, s.onEnd) = (nil, nil)
+  }
+  func releaseWebSocketObservation(token tok: WSToken) { wsSess(tok, \.ok) { w, s, c in
+    retire(s, false, &c)
+    for d in WSDir.allCases {
+      w.abandon(s, d)
+      if s.sum[d].capture.admitsContent || s.sum[d].capture == .paused { s.sum[d].capture = .contentStoppedUntilReconnect }
     }
-    private func prepareWebSocketPayload(_ payload: consuming WebSocketOwnedPayload?, kind: WebSocketPayloadKind, token: WebSocketSessionToken, eventID: UInt64, epoch: UInt64, into dict: inout [WebSocketPayloadKind: WebSocketStoredPayload]) -> Bool {
-        guard let payload else { return true }
-        guard payload.kind == kind && payload.cell.token == token && payload.cell.eventID == eventID && payload.cell.epoch == epoch,
-              let stored = webSocketBudget.transferToRetained(payload)?.prepared() else { return false }
-        dict[kind] = stored
-        return true
+    return true
+  } }
+  func endWebSocket(token tok: WSToken, transport tr: WebSocketTransportEnd) { wsSess(tok, { $0.ended.insert(tr.direction).inserted }) { w, s, c in
+    let d = tr.direction
+    s.sum[d].capture = .contentStoppedUntilReconnect
+    w.term(s, d) { ev, rev in
+      (ev.meta.completedAt, ev.meta.monotonicEnd, ev.meta.revision) = (tr.at, tr.monotonic, rev == .max ? .max : rev + 1)
+      if ev.meta.integrity != .partialPaused { ev.meta.integrity = .incompleteTransport }
+      s.mark(ev.pl, nil)
     }
-    private func roomForSession(_ session: WebSocketStoredSession, id: UInt64, bytes: Int) -> Bool {
-        let existing = session.events[id]
-        return session.events.count <= max(0, webSocketLimits.sessionEvents) - (existing == nil ? 1 : 0) && bytes <= max(0, webSocketLimits.sessionPayloadBytes) - (session.payloadBytes - (existing?.payloadBytes ?? 0))
+    if s.ended.count == 2 {
+      let both = s.sum.clientToServer.completedClose && s.sum.serverToClient.completedClose
+      (s.sum.closedAt, s.sum.lifecycle, w.lRev) = (tr.at, both ? .transportClosed : .transportEndedWithoutClose, w.lRev &+ 1)
+      retire(s, true, &c)
     }
-    private func roomForWebSocket(_ ws: WebSocketStore, session: WebSocketStoredSession, id: UInt64, bytes: Int) -> Bool {
-        roomForSession(session, id: id, bytes: bytes) && ws.retainedEventCount <= max(0, webSocketLimits.storeEvents) - (session.events[id] == nil ? 1 : 0)
+    return true
+  } }
+  func webSocketToken(flowID fid: Int) -> WSToken? { ws { $0.ss[fid]?.tok } }
+  func webSocketSummary(token tok: WSToken) -> WSSum? { ws { $0.sess(tok)?.sum } }
+  func webSocketHARSummary(token tok: WSToken) -> WebSocketHARSummary? { ws { $0.sess(tok).map {
+    let s = $0.sum
+    var o: JObj = ["schemaVersion": 1, "messagesIncluded": false, "token": tok, "lifecycle": s.lifecycle, "lowerBound": s.lowerBound,
+      "openedAt": s.openedAt, "closedAt": s.closedAt, "pausedIntervals": s.pausedIntervals, "limits": wsLim, "wireByteDomain": wsWireDom, "applicationByteDomain": wsAppDom]
+    for (p, x) in [("client", s.clientToServer), ("server", s.serverToClient)] {
+      o.d.merge(jo(["\(p)Capture": x.capture, "\(p)WireBytes": x.wireBytes, "\(p)ApplicationBytes": x.applicationBytes,
+        "\(p)DroppedEvents": x.droppedEvents, "\(p)CompletedClose": x.completedClose, "\(p)CloseCode": x.closeCode]).d) { _, b in b }
     }
-    private func evictWebSocketCompleted(token: WebSocketSessionToken, excluding: UInt64, sessionOnly: Bool, incomingBytes: Int = 0, epoch: UInt64) -> Bool {
-        withWebSocketCleanup { s, cleanup -> Bool in
-            guard let target = s.webSockets.session(token), s.webSockets.enabled, s.webSockets.epoch == epoch else { return false }
-            let candidates = (sessionOnly && !roomForSession(target, id: excluding, bytes: incomingBytes)) ? [target] : Array(s.webSockets.sessions.values)
-            var victim: (WebSocketStoredSession, WebSocketStoredEvent)?, examined: UInt64 = 0
-            for session in candidates {
-                examined &+= 1
-                guard let event = session.events.oldestTerminal(excluding: session === target ? excluding : nil, examined: &examined) else { continue }
-                if victim == nil || event.metadata.order < victim!.1.metadata.order { victim = (session, event) }
-            }
-            s.webSockets.evictionExamined &+= examined
-            guard let (session, event) = victim else { return false }
-            s.webSockets.invalidateExportRow(event, token: session.token, reason: .evicted)
-            session.mark(event.payloads, phase: .retiring)
-            session.events[event.metadata.id] = nil
-            (session.payloadBytes, s.webSockets.retainedEventCount, session.evictedThrough, session.summary.firstAvailableEventID) =
-                (session.payloadBytes - event.payloadBytes, s.webSockets.retainedEventCount - 1, max(session.evictedThrough ?? 0, event.metadata.id), session.events.firstID)
-            session.summary.addDroppedEvents(1, direction: event.metadata.direction)
-            s.webSockets.changed(session)
-            cleanup.add(payloads: event.payloads.values)
-            cleanup.keepAlive.append(event)
-            return true
-        }
+    return o
+  } } }
+  func webSocketPage(token tok: WSToken, after c: UInt64?, limit l: Int) -> WebSocketPage? { wsPage(tok, c, l, false) }
+  func webSocketPage(token tok: WSToken, before c: UInt64?, limit l: Int) -> WebSocketPage? { wsPage(tok, c, l, true) }
+  func wsPage(_ tok: WSToken, _ cur: UInt64?, _ lim: Int, _ desc: Bool) -> WebSocketPage? {
+    let cap = max(0, min(lim, min(200, wsLim.pageRows)))
+    return ws { w in
+      guard let s = w.sess(tok) else { return nil }
+      let rows = s.ev.slice(cur, desc, cap).map(\.meta)
+      let miss = s.evM.map { e in desc ? ((rows.first?.id ?? cur).map { e < $0 } ?? true) : (cur.map { $0 < e } ?? true) } ?? false
+      return WebSocketPage(rows: rows, summary: s.sum, generation: w.gen, revision: w.rev, firstAvailableEventID: s.sum.firstAvailableEventID, nextCursor: desc ? rows.first?.id : rows.last?.id, missingBeforeCursor: miss)
     }
-    private func mutateWebSocketSession(_ token: WebSocketSessionToken, when ready: (WebSocketStoredSession) -> Bool = { _ in true }, _ body: (inout WebSocketStore, WebSocketStoredSession, inout WebSocketCleanup) -> Bool) {
-        withWebSocketCleanup { s, cleanup in
-            guard let session = s.webSockets.session(token), ready(session) else { return }
-            s.webSockets.changed(session)
-            if body(&s.webSockets, session, &cleanup) { s.webSockets.changed(session) }
-        }
+  }
+  func webSocketPayload(token tok: WSToken, eventID eid: UInt64, kind k: WSKind, maxBytes m: Int) -> WSPaySnap? { wsPayload(tok, eid, k, 0, m, nil) }
+  func webSocketPayloadChunk(token tok: WSToken, eventID eid: UInt64, kind k: WSKind, offset o: Int, maxBytes m: Int, expectedRevision r: UInt64) -> WSPaySnap? { wsPayload(tok, eid, k, o, m, r) }
+  func wsPayload(_ tok: WSToken, _ id: UInt64, _ k: WSKind, _ o: Int, _ m: Int, _ expRev: UInt64?) -> WSPaySnap? {
+    let lim = max(0, min(m, min(262_144, wsLim.readerPayloadBytes)))
+    return o >= 0 ? ws { w in
+      guard let ev = w.sess(tok)?.ev[id], expRev == nil || ev.meta.revision == expRev, let pl = ev.pl[k], let cp = pl.cell.copy(o, lim) else { return nil }
+      return WSPaySnap(bytes: cp.bytes, token: tok, eventID: id, revision: ev.meta.revision, totalRetainedBytes: cp.total, offset: o, complete: pl.complete, truncated: pl.truncated, utf8: ev.meta.utf8)
+    } : nil
+  }
+  func webSocketChanges() -> AsyncStream<WebSocketInvalidation> {
+    guard let chg = wsMeta(128) else { return AsyncStream { $0.finish() } }
+    return stream(\.ws.sub, .milliseconds(100), .bufferingNewest(1), chg, { $0.ws.lastRev = nil }) { s, id in
+      guard s.ws.sub?.id == id, s.ws.lastRev != s.ws.rev else { return nil }
+      s.ws.lastRev = s.ws.rev
+      return WebSocketInvalidation(generation: s.ws.gen, revision: s.ws.rev)
     }
-    public func recordWebSocketState(_ update: WebSocketMetadataOnlyUpdate, token: WebSocketSessionToken) {
-        var candidate: WebSocketCharge?
-        if case .capture(_, _, let d?) = update {
-            guard d.bounded else { return }
-            candidate = webSocketBudget.reserve(category: .metadata, bytes: d.metadataCost)?.consumeOwner()
-        }
-        mutateWebSocketSession(token) { ws, session, cleanup in
-            switch update {
-            case .capture(let direction, let capture, let diagnostic):
-                let cur = session.summary[direction].capture
-                guard cur != .contentStoppedUntilReconnect && cur != .opaquePausedUntilReconnect, !capture.admitsContent || (ws.enabled && cur.admitsContent) else { return false }
-                session.summary[direction].capture = capture
-                if capture == .contentStoppedUntilReconnect || capture == .opaquePausedUntilReconnect { abandonWebSocketRows(session, direction: direction, ws: &ws) }
-                if let old = session.diagnosticCharges.removeValue(forKey: direction) { cleanup.keepAlive.append(old) }
-                session.summary[direction].diagnostic = nil
-                if let candidate { (session.diagnosticCharges[direction], session.summary[direction].diagnostic) = (candidate, diagnostic) }
-                else if let diagnostic, session.terminalDiagnosticDirection == nil { (session.terminalDiagnosticDirection, session.summary[direction].diagnostic) = (direction, WebSocketDiagnostic(code: diagnostic.code)) }
-            case .observedBytes(let direction, let wire, let app, let lowerBound):
-                var dir = session.summary[direction]
-                wsSaturatingAdd(&dir.wireBytes, wire, lowerBound: &session.summary.lowerBound)
-                wsSaturatingAdd(&dir.applicationBytes, app, lowerBound: &session.summary.lowerBound)
-                (session.summary[direction], session.summary.lowerBound) = (dir, session.summary.lowerBound || lowerBound)
-            case .pausedInterval(let start, let end): session.summary.recordPausedInterval(start: start, end: end)
-            case .droppedEvents(let direction, let count): session.summary.addDroppedEvents(count, direction: direction)
-            case .closeCode(let direction, let code): session.summary[direction].closeCode = code
-            case .closeFrame(let direction, let code): (session.summary[direction].completedClose, session.summary[direction].closeCode) = (true, code)
-            }
-            return true
-        }
-    }
-    private func retireObservation(of session: WebSocketStoredSession, invokeCancellation: Bool, into cleanup: inout WebSocketCleanup) {
-        session.content = false
-        cleanup.revocations += session.accumulators.values.filter { $0.phase != .active }.map(\.cell)
-        if let s = session.scratch { cleanup.keepAlive.append(s) }
-        session.scratch = nil
-        if let action = session.cancellation {
-            if invokeCancellation { cleanup.actions.append(action) } else { cleanup.keepAlive.append(action) }
-            session.cancellation = nil
-        }
-    }
-    public func releaseWebSocketObservation(token: WebSocketSessionToken) {
-        mutateWebSocketSession(token, when: \.content) { ws, session, cleanup in
-            retireObservation(of: session, invokeCancellation: false, into: &cleanup)
-            for d in WebSocketDirection.allCases {
-                abandonWebSocketRows(session, direction: d, ws: &ws)
-                if session.summary[d].capture.admitsContent || session.summary[d].capture == .paused { session.summary[d].capture = .contentStoppedUntilReconnect }
-            }
-            return true
-        }
-    }
-    private func abandonWebSocketRows(_ session: WebSocketStoredSession, direction: WebSocketDirection, ws: inout WebSocketStore) {
-        ws.terminateRows(in: session, where: { $0.metadata.direction == direction && !$0.metadata.isCaptureTerminal }) { row, _ in
-            row.metadata.captureAbandoned = true
-            if row.metadata.integrity == .transportComplete || row.metadata.integrity == .captureTruncated { row.metadata.integrity = .observationStopped }
-            row.metadata.revision = row.metadata.revision == .max ? .max : row.metadata.revision + 1
-        }
-    }
-    public func endWebSocket(token: WebSocketSessionToken, transport: WebSocketTransportEnd) {
-        mutateWebSocketSession(token, when: { $0.ended.insert(transport.direction).inserted }) { ws, session, cleanup in
-            session.summary[transport.direction].capture = .contentStoppedUntilReconnect
-            ws.terminateRows(in: session, where: { $0.metadata.direction == transport.direction && !$0.metadata.isCaptureTerminal }) { event, rev in
-                (event.metadata.completedAt, event.metadata.monotonicEnd, event.metadata.revision) = (transport.at, transport.monotonic, rev == .max ? .max : rev + 1)
-                if event.metadata.integrity != .partialPaused { event.metadata.integrity = .incompleteTransport }
-                session.mark(event.payloads, phase: .completed)
-            }
-            if session.ended.count == 2 {
-                let bothClosed = session.summary.clientToServer.completedClose && session.summary.serverToClient.completedClose
-                (session.summary.closedAt, session.summary.lifecycle, ws.lifecycleRevision) =
-                    (transport.at, bothClosed ? .transportClosed : .transportEndedWithoutClose, ws.lifecycleRevision &+ 1)
-                retireObservation(of: session, invokeCancellation: true, into: &cleanup)
-            }
-            return true
-        }
-    }
-    public func webSocketToken(flowID: Int) -> WebSocketSessionToken? { state.withLock { $0.webSockets.sessions[flowID]?.token } }
-    public func webSocketSummary(token: WebSocketSessionToken) -> WebSocketSummary? { state.withLock { $0.webSockets.session(token)?.summary } }
-    public func webSocketHARSummary(token: WebSocketSessionToken) -> WebSocketHARSummary? { state.withLock { $0.webSockets.session(token).map { WebSocketHARSummary(token: token, summary: $0.summary, limits: webSocketLimits) } } }
-    public func webSocketPage(token: WebSocketSessionToken, after: UInt64?, limit: Int) -> WebSocketPage? { webSocketPage(token: token, cursor: after, limit: limit, descending: false) }
-    public func webSocketPage(token: WebSocketSessionToken, before: UInt64?, limit: Int) -> WebSocketPage? { webSocketPage(token: token, cursor: before, limit: limit, descending: true) }
-    private func webSocketPage(token: WebSocketSessionToken, cursor: UInt64?, limit: Int, descending: Bool) -> WebSocketPage? {
-        let count = max(0, min(limit, min(200, webSocketLimits.pageRows)))
-        return state.withLock { s in
-            guard let session = s.webSockets.session(token) else { return nil }
-            var rows: [WebSocketEventMetadata] = []
-            if count > 0 {
-                session.events.forEach(cursor: cursor, descending: descending) {
-                    rows.append($0.metadata)
-                    return rows.count < count
-                }
-                if descending { rows.reverse() }
-            }
-            let missing = descending ? (session.evictedThrough.map { e in (rows.first?.id ?? cursor).map { e < $0 } ?? true } ?? false) : (session.evictedThrough.map { cursor == nil || cursor! < $0 } ?? false)
-            return WebSocketPage(
-                rows: rows, summary: session.summary, generation: s.webSockets.generation, revision: s.webSockets.revision,
-                firstAvailableEventID: session.summary.firstAvailableEventID,
-                nextCursor: descending ? rows.first?.id : rows.last?.id, missingBeforeCursor: missing)
-        }
-    }
-    public func webSocketPayload(token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, maxBytes: Int) -> WebSocketPayloadSnapshot? {
-        payloadSnapshot(token: token, eventID: eventID, kind: kind, offset: 0, maxBytes: maxBytes, expectedRevision: nil)
-    }
-    public func webSocketPayloadChunk(
-        token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
-        offset: Int, maxBytes: Int, expectedRevision: UInt64
-    ) -> WebSocketPayloadSnapshot? {
-        payloadSnapshot(token: token, eventID: eventID, kind: kind, offset: offset, maxBytes: maxBytes, expectedRevision: expectedRevision)
-    }
-    private func payloadSnapshot(
-        token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
-        offset: Int, maxBytes: Int, expectedRevision: UInt64?
-    ) -> WebSocketPayloadSnapshot? {
-        let limit = max(0, min(maxBytes, min(262_144, webSocketLimits.readerPayloadBytes)))
-        guard offset >= 0 else { return nil }
-        return state.withLock { s in
-            guard let event = s.webSockets.session(token)?.events[eventID], expectedRevision == nil || event.metadata.revision == expectedRevision,
-                  let payload = event.payloads[kind], let copied = payload.cell.copyBytes(offset: offset, maxBytes: limit) else { return nil }
-            return WebSocketPayloadSnapshot(
-                bytes: copied.bytes, token: token, eventID: eventID, revision: event.metadata.revision,
-                totalRetainedBytes: copied.total, offset: offset, complete: payload.complete,
-                truncated: payload.truncated, utf8: event.metadata.utf8)
-        }
-    }
-    public func webSocketChanges() -> AsyncStream<WebSocketInvalidation> {
-        guard let charge = webSocketBudget.reserve(category: .metadata, bytes: 128)?.consumeOwner() else { return AsyncStream { $0.finish() } }
-        return makePeriodicStream(slot: \.webSockets.subscriber, interval: .milliseconds(100), buffering: .bufferingNewest(1), charge: charge, onInstall: { $0.webSockets.lastNotifiedRevision = nil }) { s, id in
-            guard s.webSockets.subscriber?.id == id, s.webSockets.lastNotifiedRevision != s.webSockets.revision else { return nil }
-            s.webSockets.lastNotifiedRevision = s.webSockets.revision
-            return WebSocketInvalidation(generation: s.webSockets.generation, revision: s.webSockets.revision)
-        }
-    }
+  }
 }
