@@ -1,4 +1,3 @@
-// Simplified Chinese is the production fallback. Keep semantic keys stable.
 "advancedPane.conditionBodyLimit" = "Body condition size limit";
 "advancedPane.conditionBodyLimitHelp" = "Maximum request or response body size scanned by rule conditions. Bodies are scanned in streaming chunks with constant memory; larger bodies are skipped.";
 "advancedPane.conditionBodyLimitOption" = "%1$ld MiB";
@@ -26,7 +25,6 @@
 "advancedProxySheet.disableProxy" = "Turn Off System Proxy";
 "advancedProxySheet.done" = "Done";
 "advancedProxySheet.enableProxy" = "Turn On System Proxy";
-"advancedProxySheet.httpMode" = "HTTP Mode";
 "advancedProxySheet.localIP" = "Local IP";
 "advancedProxySheet.noIPv4" = "No usable IPv4 address found";
 "advancedProxySheet.notRunning" = "Not running";
@@ -152,7 +150,6 @@
 "common.apply" = "Apply";
 "common.cancel" = "Cancel";
 "common.close" = "Close";
-"common.confirm" = "Confirm";
 "common.copyValue" = "Copy Value";
 "common.empty" = "No content";
 "common.raw" = "Raw";
@@ -205,19 +202,16 @@
 "generalPane.tail" = "End";
 "generalPane.truncation" = "Truncation";
 "generalPane.truncationLabel" = "Truncation:";
-"generalPane.useHTTP2" = "Use HTTP/2";
 "generalPane.vertical" = "Vertical";
 "hexDump.truncated" = "… (truncated, %1$ld bytes total)";
 "imagePreview.pixelDimensions" = "%1$ld × %2$ld pixels";
 "jSONTreeView.copyKey" = "Copy Key";
 "mainToolbar.clearHelp" = "Clear all sessions";
-"mainToolbar.layoutHelp" = "Show details below or beside the list";
 "mainToolbar.listening" = "%1$@ · Listening on %2$@";
 "mainToolbar.pauseHelp" = "Pause capture (the proxy keeps forwarding)";
 "mainToolbar.proxyStopped" = "Proxy not running";
 "mainToolbar.recordingPaused" = "Capture paused";
 "mainToolbar.resumeRecording" = "Resume Capture";
-"mainToolbar.sidebarHelp" = "Show or hide the sidebar";
 "mainToolbar.starting" = "Starting…";
 "mainWindow.certificateRequired" = "HTTPS requests can’t be decrypted yet: install and trust the %1$@ root certificate first.";
 "mainWindow.enableAnyway" = "Turn On Anyway";
@@ -231,7 +225,6 @@
 "messagePane.copyAll" = "Copy All";
 "messagePane.key" = "Key";
 "messagePane.none" = "None";
-"messagePane.openNewWindow" = "Open in New Window";
 "messagePane.readFailed" = "Couldn’t read content: %1$@";
 "messagePane.receiving" = "Receiving…";
 "messagePane.sideActions" = "%1$@ Actions";
@@ -249,8 +242,6 @@
 "privacyPane.sourceCode" = "Source Code ↗";
 "proxyWomanApp.quit" = "Quit";
 "proxyWomanApp.quitRestoresProxy" = "The original system proxy is restored on quit";
-"proxyWomanApp.requestDetails" = "Session Details";
-"proxyWomanApp.sslList" = "SSL Proxying List";
 "quickFilter.document" = "Documents";
 "quickFilter.form" = "Forms";
 "quickFilter.media" = "Media";
@@ -260,8 +251,6 @@
 "quickFilterBar.moreFilters" = "More Filters";
 "quickFilterBar.moreFiltersCount" = "More Filters (%1$ld)";
 "quickFilterBar.moreFiltersHelp" = "Filter by method and status";
-"quickFilterBar.search" = "Search";
-"quickFilterBar.searchURL" = "Search URL";
 "quickFilterBar.status" = "Status";
 "rawMessage.binaryBody" = "<Binary body, %1$ld bytes>";
 "rawMessage.bodyIncomplete" = "\r\n<Body incomplete: transfer ended early>";
@@ -314,15 +303,12 @@
 "sidebarView.disableHostDecryption" = "Turn Off HTTPS Decryption for This Host";
 "sidebarView.domains" = "Hosts";
 "sidebarView.enableHostDecryption" = "Turn On HTTPS Decryption for This Host";
-"sidebarView.favorites" = "Favorites";
 "sidebarView.filterShortcut" = "Filter (⌥⌘F)";
 "sidebarView.pin" = "Pin";
 "sidebarView.pinned" = "Pinned";
 "sidebarView.unpin" = "Unpin";
 "statusBadge.failed" = "Failed";
 "statusBadge.inProgress" = "In Progress";
-"statusBar.autoSelect" = "Auto-Select";
-"statusBar.autoSelectHelp" = "Always select the latest session";
 "statusBar.enableProxyHelp" = "Click to point the system proxy at this Mac’s proxy";
 "statusBar.proxyNotTakenOver" = "System proxy not managed";
 "statusBar.proxyTakenOver" = "System proxy managed";
@@ -336,7 +322,6 @@
 "toolsPane.preserveHeadersHelp" = "cURL keeps Content-Length, Accept-Encoding, and Content-Encoding.";
 "bodyContent.jsonMode" = "JSON";
 "bodyContent.hexMode" = "Hex";
-
 "proxyTransport.cancelled" = "Request cancelled";
 "proxyTransport.closed" = "Connection closed";
 "proxyTransport.acquisitionTimedOut" = "Timed out waiting for an upstream connection";
@@ -356,14 +341,10 @@
 "proxyLocalFailure.ruleActionUnsupported" = "This version can’t run that rule action yet (%@)";
 "proxyLocalFailure.blocked" = "%1$@ was blocked by the block list. The request wasn’t sent to the origin server.";
 "proxyLocalFailure.conditionOffline" = "Offline mode was simulated by the network conditions; no connection was made.";
-
-/* HTTP/2 transport diagnostics */
 "proxyHTTP2.unsupportedALPN" = "Unsupported negotiated protocol: %@";
 "proxyHTTP2.invalidAuthority" = "The HTTP/2 request has an invalid target address";
 "proxyHTTP2.headerLimitExceeded" = "HTTP/2 headers exceed the size limit";
 "proxyHTTP2.draining" = "The HTTP/2 connection is closing and won’t accept new requests";
-
-/* Observed HTTP transport and capture presentation. */
 "httpTransport.summary" = "Client: %@ · Upstream: %@";
 "httpTransport.unknown" = "Unknown";
 "httpTransport.requestResponse" = "Request %@ / Response %@";
@@ -372,8 +353,6 @@
 "httpTransport.capturedTrailers" = "Captured trailers";
 "httpTransport.capabilityTitle" = "HTTP Protocol Support";
 "httpTransport.capabilityDescription" = "For decrypted HTTPS connections, the client and upstream each negotiate HTTP/2 or HTTP/1.1 via ALPN, and the result depends on what each peer supports; details show the negotiated result for each session. Plain HTTP and the outer CONNECT use HTTP/1; h2c isn’t supported.";
-
-/* WebSocket inspector */
 "webSocket.messages" = "Messages";
 "webSocket.handshake" = "Handshake";
 "webSocket.copyTextPreview" = "Copy Text Preview";
@@ -411,7 +390,6 @@
 "webSocket.interval" = "Observed from %1$@ to %2$@, including milliseconds and time zone.";
 "webSocket.ongoing" = "Still observing";
 "webSocket.unknown" = "Unknown";
-"webSocket.eventCount" = "%ld messages retained.";
 "webSocket.pageCount" = "Showing %1$@ messages on this page, up to %2$@.";
 "webSocket.byteCount" = "%1$@ bytes";
 "webSocket.counts" = "Observed wire data: %1$@; application data: %2$@; %3$@ messages omitted.";
@@ -480,15 +458,10 @@
 "webSocket.fragmentDetails" = "Fragment and Diagnostic Details";
 "webSocket.fragment" = "opcode %1$@, RSV %2$@, FIN %3$@, MASK %4$@, length %5$@, time %6$@.";
 "webSocket.closeCode" = "Close code: %1$@.";
-
 "proxyLocalFailure.localAssetUnavailable" = "The local resource is unavailable, so a response can’t be generated.";
-
 "proxyLocalFailure.breakpointCapacity" = "The breakpoint queue is full, so this request can’t be paused.";
-
 "proxyLocalFailure.breakpointTimeout" = "Timed out waiting at the request breakpoint.";
-
 "proxyLocalFailure.breakpointCancelled" = "The request was cancelled at the breakpoint.";
-
 "proxyLocalFailure.breakpointBodyTooLarge" = "The breakpoint body exceeds the collection limit.";
 "proxyLocalFailure.breakpointBodyUnavailable" = "The breakpoint body couldn’t be fully collected.";
 "proxyLocalFailure.rewriteBodyTooLarge" = "The body exceeds the %1$lld MB body replacement limit; aborted.";
@@ -498,18 +471,10 @@
 "proxyLocalFailure.peekBodyUnavailable" = "Couldn’t fully collect the request body to evaluate rule conditions; aborted.";
 "proxyLocalFailure.peekResponseBodyTimeout" = "Timed out collecting the response body to evaluate rule conditions; aborted.";
 "proxyLocalFailure.peekResponseBodyUnavailable" = "Couldn’t fully collect the response body to evaluate rule conditions; aborted.";
-"ruleOutcome.breakpointLengthCorrected" = "Framing was corrected to match the actual body length.";
-"ruleOutcome.breakpointTrailersDropped" = "The original trailers were removed after the body was replaced.";
-"ruleOutcome.breakpointBodyIgnored" = "This response can’t have a body, so the body edit was ignored.";
-
-/* Explicit captured-request replay eligibility. */
 "replay.blocked.bodyOnDisk" = "The request body was saved to disk and can’t be replayed.";
 "replay.blocked.bodyTooLarge" = "The request body exceeds 1 MiB and can’t be replayed.";
 "replay.blocked.bodyTruncated" = "The recorded request body was truncated and can’t be replayed.";
 "replay.blocked.bodyIncomplete" = "The request body wasn’t fully recorded or is no longer available, so it can’t be replayed.";
-
-/* Rules window and editor (T9a). */
-"rules.window.title" = "Rules";
 "rules.command.open" = "Rules…";
 "rules.toolbar.title" = "Rules";
 "rules.toolbar.help" = "Open the Rules window";
@@ -523,19 +488,11 @@
 "rules.kind.editHeaders" = "Edit Headers";
 "rules.kind.breakpoint" = "Breakpoint";
 "rules.list.unnamed" = "Untitled Rule";
-"rules.list.unsaved" = "Unsaved";
-"rules.list.count" = "%ld rules";
-"rules.list.enabledToggle" = "Enable this rule";
 "rules.list.enableRule" = "Enable %1$@";
 "rules.list.moveUp" = "Move Up";
 "rules.list.moveDown" = "Move Down";
-"rules.empty.title" = "No Rules Yet";
-"rules.empty.message" = "Rules can map requests to local files or other addresses, edit headers in order, or set breakpoints on requests and responses.";
 "rules.action.new" = "New Rule";
-"rules.action.duplicate" = "Duplicate Rule";
 "rules.action.delete" = "Delete Rule";
-"rules.action.save" = "Save";
-"rules.delete.title" = "Delete the rule “%@”?";
 "rules.delete.message" = "New requests will no longer use this rule. This can’t be undone.";
 "rules.delete.confirm" = "Delete";
 "rules.loading" = "Loading rules…";
@@ -572,20 +529,6 @@
 "rules.error.import.insufficientDiskSpace" = "Not enough disk space to import.";
 "rules.error.import.sourceChanged" = "The file changed during import. Try again.";
 "rules.error.breakpointsUnavailable" = "Breakpoint rules can’t be enabled yet: this version can’t resume or abort paused requests.";
-"rules.match.scheme" = "Scheme";
-"rules.match.any" = "Any";
-"rules.match.host" = "Host";
-"rules.match.hostPrompt" = "example.com or *.example.com";
-"rules.match.port" = "Port";
-"rules.match.method" = "Method";
-"rules.match.path" = "Path and Query";
-"rules.match.path.exact" = "Exact";
-"rules.match.path.prefix" = "Prefix";
-"rules.match.pathHelp" = "Paths are compared as raw bytes, are case-sensitive, and percent-encoding is not decoded. A prefix is not limited to whole path segments. The fragment (#) is not matched.";
-"rules.match.status" = "Status Code Range";
-"rules.match.statusFrom" = "Min";
-"rules.match.statusTo" = "Max";
-"rules.match.anyHelp" = "Leave blank to match anything; all conditions you fill in must match.";
 "rules.match.syntax" = "Match Type";
 "rules.match.syntax.literal" = "Exact/Prefix";
 "rules.match.syntax.wildcard" = "Wildcard";
@@ -593,19 +536,9 @@
 "rules.match.hint.wildcard" = "* matches any number of characters and ? matches one character, for example host *.example.com or path /api/*. Leave blank to match anything.";
 "rules.match.hint.regex" = "The regular expression must match the whole value. Paths are case-sensitive (hosts are not). Leave blank to match anything.";
 "rules.warning.methodCase" = "Methods are case-sensitive: “%@” won’t match requests that use the uppercase method.";
-"rules.direction" = "Direction";
-"rules.direction.request" = "Request";
-"rules.direction.response" = "Response";
-"rules.headers.operation" = "Operation";
-"rules.headers.set" = "Set";
-"rules.headers.append" = "Append";
-"rules.headers.remove" = "Remove";
 "rules.headers.name" = "Name";
 "rules.headers.value" = "Value";
-"rules.headers.add" = "Add Operation";
 "rules.headers.removeRow" = "Remove This Row";
-"rules.headers.empty" = "No header operations yet.";
-"rules.headers.help" = "Operations run in order. Set replaces all fields with the same name and keeps the first position; Append adds to the end; Remove deletes every field with that name. Names are case-insensitive. The order and duplicates of other fields are left unchanged.";
 "rules.mapRemote.scheme" = "Target Scheme";
 "rules.mapRemote.host" = "Target Host";
 "rules.mapRemote.port" = "Target Port";
@@ -657,33 +590,19 @@
 "rules.issue.headerValueInvalid" = "The header value can’t contain line breaks or control characters.";
 "rules.issue.headerProtected" = "This header is managed by the connection or routing and can’t be changed by a rule.";
 "rules.issue.headerInvalid" = "This header setting is invalid.";
-
-/* Breakpoint window (T9b) */
-"breakpoints.window.title" = "Breakpoints";
 "breakpoints.command.open" = "Open Breakpoints Window";
 "breakpoints.toolbar.title" = "Breakpoints";
 "breakpoints.toolbar.help" = "Open the Breakpoints window to view paused requests and responses.";
 "breakpoints.toolbar.pending" = "%ld breakpoints paused. Click to open the Breakpoints window.";
-"breakpoints.count" = "%ld paused";
-"breakpoints.admission.toggle" = "Enable Breakpoints";
-"breakpoints.admission.help" = "When off, new requests and responses are no longer paused; other changes made by rules still apply.";
-"breakpoints.admission.title" = "Turn Off Breakpoints";
-"breakpoints.admission.message" = "%ld breakpoints are still paused. Keep them waiting, or abort them all?";
-"breakpoints.admission.keep" = "Keep Waiting";
-"breakpoints.admission.cancelExisting" = "Abort All";
 "breakpoints.notice.ended" = "This breakpoint has ended.";
 "breakpoints.notice.endedDraftDiscarded" = "This breakpoint has ended, and unsent changes were discarded.";
 "breakpoints.notice.expired" = "This breakpoint timed out and the exchange was aborted. Your changes were not sent.";
 "breakpoints.notice.bodyUnavailable" = "The body of this breakpoint can’t be read; it can only be resumed unchanged or aborted.";
 "breakpoints.notice.actionRejected" = "The action wasn’t accepted. This breakpoint may have already ended.";
 "breakpoints.notice.dismiss" = "Got It";
-"breakpoints.list.empty" = "No paused requests or responses.";
 "breakpoints.list.request" = "Request";
 "breakpoints.list.response" = "Response";
-"breakpoints.list.unrecorded" = "Not recorded";
-"breakpoints.list.local" = "Map Local";
 "breakpoints.list.remaining" = "%ld s";
-"breakpoints.editor.placeholder" = "Select a paused item on the left to view and edit it.";
 "breakpoints.editor.method" = "Method";
 "breakpoints.editor.url" = "URL";
 "breakpoints.editor.status" = "Status Code";
@@ -700,7 +619,6 @@
 "breakpoints.editor.matchedRuleCount" = "Matched %ld rules";
 "breakpoints.editor.nameSeparator" = ", ";
 "breakpoints.action.continue" = "Continue";
-"breakpoints.action.cancel" = "Abort";
 "breakpoints.action.revert" = "Revert Changes";
 "breakpoints.action.collectBody" = "Load Body";
 "breakpoints.action.replaceFromFile" = "Replace Body from File…";
@@ -735,9 +653,6 @@
 "breakpoints.clear.title" = "Clear Traffic";
 "breakpoints.clear.message" = "%ld paused breakpoints will be aborted.";
 "breakpoints.clear.confirm" = "Clear and Abort";
-"rules.breakpoint.savedDisabled" = "Breakpoint rules saved by earlier versions are all disabled; turn on Enable above when you need them.";
-
-/* Compose sends (ProxyCore ComposeService) */
 "compose.failure.busy" = "The Compose send limit has been reached. Wait for pending requests to finish and try again.";
 "compose.failure.shutdown" = "The proxy is stopping, so this Compose request was ended.";
 "compose.failure.cancelled" = "This Compose request was cancelled.";
@@ -746,9 +661,6 @@
 "compose.failure.responseIncomplete" = "The Compose response was not fully received.";
 "compose.failure.timeout" = "The Compose request didn’t finish within %1$@ seconds and was cancelled as timed out.";
 "compose.notRunning" = "The proxy is not running";
-
-/* Compose window (T11) */
-"compose.window.title" = "Compose";
 "compose.flow.appName" = "Compose";
 "compose.command.newRequest" = "New Request";
 "compose.entry.edit" = "Edit in Compose";
@@ -824,14 +736,10 @@
 "compose.issue.missingContentType" = "There is a body but no Content-Type header; the origin server may not recognize the body format.";
 "compose.issue.bodyNotJSON" = "The Content-Type is JSON, but the body is not valid JSON.";
 "compose.issue.hostHeaderMismatch" = "The Host header doesn’t match the host in the URL; the request will be sent to the URL’s host.";
-
-/* Isolated test mode (-ProxyWomanIsolatedRoot) */
 "isolatedMode.active" = "Isolated test mode: ProxyWoman’s own data (rules, asset files, root certificate, capture cache) is written only under %1$@, app settings are kept in memory only, and the system proxy and certificate trust are neither read nor changed. State saved by system frameworks, such as window positions, is written to this copy’s own Bundle ID preferences and not to the regular ProxyWoman preferences.";
 "isolatedMode.systemProxyUnavailable" = "Isolated test mode doesn’t read or change the system proxy. Point the test client directly at this proxy’s loopback address and port.";
 "isolatedMode.trustUnavailable" = "Isolated test mode doesn’t query, install, or remove certificate trust. The root certificate is stored only in the isolated directory; trust it separately in the test client if needed.";
 "isolatedMode.rejected" = "Couldn’t start in isolated test mode (%1$@). Isolated testing only works with a copy that has a unique Bundle ID and is launched with the isolation argument spelled exactly right. The app has quit without reading or changing the system proxy, certificate trust, preferences, or regular data.";
-
-/* Traffic tools (Allow list, Block list, No Caching, Network Conditions) */
 "traffic.preset.offline" = "Offline";
 "traffic.preset.veryBad" = "Very Bad Network";
 "traffic.preset.slow" = "Slow Network";
@@ -913,13 +821,9 @@
 "traffic.provenance.noCaching" = "Caching disabled";
 "traffic.provenance.throttled" = "Throttled: %1$@";
 "traffic.provenance.customProfile" = "Custom profile";
-
-/* Repeat send (T10) */
 "repeat.flow.appName" = "Repeat #%1$ld";
 "repeat.safety.confirm" = "I understand this will send a request with side effects %1$ld times";
 "repeat.failure.invalidDraft" = "The draft has errors and can’t be repeated. Fix it in Compose first, then try again.";
-
-/* Repeat sheet (T11) */
 "repeat.entry.menu" = "Repeat…";
 "repeat.sheet.title" = "Repeat";
 "repeat.sheet.count" = "Count";
@@ -936,8 +840,6 @@
 "repeat.sheet.failureRunRow" = "%1$@ (%2$@)";
 "repeat.sheet.error.notNumber" = "Enter a whole number";
 "repeat.sheet.error.range" = "Enter a whole number from %1$ld to %2$ld";
-
-/* Map Local directory rules (P2 task 8) */
 "rules.kind.mapLocalDirectory" = "Map Local Directory";
 "rules.mapLocalDirectory.choose" = "Choose Directory…";
 "rules.mapLocalDirectory.directory" = "Current Directory";
@@ -973,16 +875,12 @@
 "compose.close.bothMessage" = "The draft has unsent changes, and a request is still being sent or a body is still being imported; closing will lose the changes and cancel it.";
 "compose.close.confirm" = "Close";
 "compose.close.stay" = "Go Back";
-
-/* A regular expression that timed out or was switched off by its circuit breaker. */
 "ruleOutcome.patternTimedOut" = "The regular expression of rule “%1$@” timed out while matching, so it did not match this time.";
 "ruleOutcome.patternDisabled" = "The regular expression of rule “%1$@” was disabled after repeated timeouts, so it did not match this time.";
 "ruleOutcome.unknownRule" = "Deleted rule";
 "pattern.disabled.badge" = "Regex Disabled";
 "pattern.disabled.help.rule" = "This rule’s regular expression timed out repeatedly while matching and was disabled, so the rule no longer matches any traffic. Change the match conditions, or turn the rule off and on again to restore it.";
 "pattern.disabled.help.entry" = "This entry’s regular expression timed out repeatedly while matching and was disabled, so the entry no longer matches any traffic. Edit the entry, or turn it off and on again to restore it.";
-
-/* P2b lane B: rules rewrite editor */
 "rules.kind.rewriteBody" = "Body Find and Replace";
 "rules.kind.rewriteStatus" = "Status Code Rewrite";
 "rules.rewriteBody.find" = "Find";
@@ -1007,8 +905,6 @@
 "ruleOutcome.bodySkippedBusy" = "Rule “%1$@” did not apply: too many bodies are being rewritten at once and the memory budget is full. This body was forwarded complete and unchanged.";
 "ruleOutcome.bodySkippedAborted" = "Rule “%1$@” did not apply: the connection was interrupted before the rewrite finished, and this body was not forwarded.";
 "ruleOutcome.statusSkippedLocal" = "Rule “%1$@” did not rewrite the status code: this response was generated locally by the proxy, and the rule does not have “Also rewrite locally generated responses” turned on.";
-
-/* P2b lane C: response mock */
 "rules.mock.menu" = "Save Response as Mock Rule…";
 "rules.mock.blocked.tunnel" = "This is an HTTPS tunnel (CONNECT) and has no response to save.";
 "rules.mock.blocked.noResponse" = "This request received no response and can’t be saved as a mock rule.";
@@ -1020,8 +916,6 @@
 "rules.mock.importing" = "Copying response body… %1$@ / %2$@";
 "rules.mock.importCancel" = "Cancel Copy";
 "rules.mock.draftName" = "Mock: %1$@";
-
-/* P7a MCP: settings page, status and call outcomes */
 "settings.page.mcp.title" = "MCP (AI Integration)";
 "settings.page.mcp.keywords" = "MCP AI artificial intelligence Claude Cursor integration client token redaction rules permissions socket call log";
 "mcpPane.enable" = "Enable MCP Server";
@@ -1104,14 +998,11 @@
 "traffic.block.order" = "Each request is checked against the enabled entries from top to bottom, and checking stops at the first match.";
 "traffic.conditions.hint" = "Limits the speed of traffic through the proxy according to the selected network profile, and adds latency or packet loss.";
 "traffic.conditions.order" = "Each request is first checked against the host rules from top to bottom, and checking stops at the first match; if none match, the global setting is used.";
-"rules.window.hint" = "Rewrite requests and responses by condition: map to a local file or another address, edit headers and bodies, rewrite status codes, or set breakpoints.";
-"rules.window.order" = "Each request is checked against the enabled rules from top to bottom, and each rule’s conditions see content already modified by the rules above it. Map Local (file or directory) is a final action: once it matches, rules below it no longer apply to that traffic, while rules above it still do. Map Remote and status code rewrites run in sequence.";
 "rules.actionSummary.mapLocal" = "Return local file “%1$@” with status %2$ld";
 "rules.actionSummary.assetUnknown" = "Unknown file";
 "rules.actionSummary.mapLocalDirectory" = "Map to directory “%1$@”";
 "rules.actionSummary.mapRemote" = "Forward to %1$@";
 "rules.actionSummary.rewriteStatus" = "Change status code to %1$ld";
-"breakpoints.window.hint" = "Requests and responses that hit a breakpoint rule pause here until you edit and resume them, or cancel.";
 "rules.error.migrationFailed.retry" = "Retry Migration";
 "ruleOutcome.finalStop" = "Action %2$ld of rule “%1$@” is a final action: later actions in this rule and lower-priority rules no longer apply to this traffic.";
 "ruleOutcome.skippedAfterFinal" = "Action %2$ld of rule “%1$@” was not run: an earlier final action stopped further processing.";
@@ -1247,13 +1138,6 @@
 "rules.condition.op.hostPattern" = "Host Pattern (Legacy)";
 "rules.condition.op.wildcard" = "Wildcard (Legacy)";
 "rules.condition.op.regexWhole" = "Whole-String Regex (Legacy)";
-"rules.condition.fieldGroup.common" = "Common";
-"rules.condition.fieldGroup.request" = "Request";
-"rules.condition.fieldGroup.response" = "Response";
-"rules.condition.fieldGroup.connection" = "Connection";
-"rules.condition.fieldGroup.afterCompletion" = "After Completion";
-"rules.condition.fieldGroup.other" = "Other";
-"rules.condition.afterCompletion.tag" = "After Completion";
 "rules.condition.state.completed" = "Completed";
 "rules.condition.state.failed" = "Failed";
 "rules.condition.state.tunnel" = "Tunnel";
@@ -1268,8 +1152,6 @@
 "rules.issue.unexpectedConditionName" = "This field doesn’t need a name.";
 "rules.issue.invalidConditionName" = "The name isn’t one of the available options.";
 "rules.issue.invalidConditionValue" = "The value format is invalid.";
-"rules.issue.invalidConditionOperator" = "This field can’t use this comparison.";
-"rules.issue.actionNotAllowedAtCompletion" = "This rule can only be evaluated after the whole session ends (because it uses Duration, Response Body Size, or Session State), and at that point it can only mark, comment, or hide.";
 "rules.liveCount.skippedLargeBodies" = "%1$ld skipped because of large bodies";
 "rules.liveCount.view" = "View";
 "quickFilterBar.ruleMatches" = "%1$ld Rule Matches";
@@ -1287,8 +1169,6 @@
 "ruleOutcome.bodyTooLarge" = "A condition of rule “%1$@” couldn’t be evaluated: the body exceeds the size limit and was not read.";
 "ruleOutcome.bodySkippedOnDisk" = "A condition of rule “%1$@” couldn’t be evaluated: the body was saved to disk and was not read.";
 "ruleOutcome.bodySkippedStreaming" = "A condition of rule “%1$@” couldn’t be evaluated: the body is streamed or has unknown length and was not read.";
-
-/* Rules 2.0 R4: new actions */
 "rules.actionSummary.modifyURL.set" = "Set URL to %1$@";
 "rules.actionSummary.modifyURL.findReplace" = "In URL, replace “%1$@” with “%2$@”";
 "rules.actionSummary.modifyURL.regex" = "Rewrite URL with regex (%1$@)";
@@ -1364,22 +1244,15 @@
 "rules.judgment.request" = "Request point (P1)";
 "rules.judgment.response" = "Response point (P2)";
 "rules.judgment.completion" = "Completion point (P3)";
-"rules.editor2.conditions" = "Conditions";
-"rules.editor2.actions" = "Actions";
-"rules.editor2.addCondition" = "Add Condition";
-"rules.editor2.addAction" = "Add Action";
 "rules.editor2.mode.all" = "All Match";
 "rules.editor2.mode.any" = "Any Match";
 "rules.editor2.mode.none" = "None Match";
-"rules.editor2.occurrence.any" = "Every Time";
-"rules.editor2.occurrence.times" = "Occurrences %1$ld to %2$ld";
 "rules.issue.invalidOperator" = "This field doesn’t support the selected comparison.";
 "rules.issue.tooManyConditions" = "Up to %1$ld condition rows are allowed.";
 "rules.issue.tooManyActions" = "Up to %1$ld actions are allowed.";
 "rules.issue.noActions" = "At least one action is required.";
 "rules.issue.actionNotAllowedAtResponsePoint" = "This rule can only be evaluated after the response arrives, by which time the request has already been sent, so request-side actions can’t take effect.";
 "rules.issue.actionNotAllowedAtCompletionPoint" = "This rule can only be evaluated after the session ends, and at that point it can only mark, comment, or hide.";
-
 "rules.actionType.modifyURL" = "Modify URL";
 "rules.actionType.modifyURL.hint" = "Modify the full URL of the request: set a new address directly, find and replace text in it, replace with a regular expression, or append to the end.";
 "rules.actionType.modifyQuery" = "Modify Query String";
@@ -1428,12 +1301,6 @@
 "rules.actionType.mark.hint" = "Set a background color and text color on matching sessions to make them stand out in the session list.";
 "rules.actionType.comment" = "Comment";
 "rules.actionType.comment.hint" = "Set, edit, or remove a session’s comment.";
-"rules.actionGroup.common" = "Common";
-"rules.actionGroup.request" = "Request";
-"rules.actionGroup.response" = "Response";
-"rules.actionGroup.returnResponse" = "Return Response";
-"rules.actionGroup.connection" = "Connection";
-"rules.actionGroup.record" = "Record";
 "rules.unavailable.requestSideAtResponsePoint" = "This rule can only be evaluated after the server’s response arrives, by which time the request has already been sent, so editing the request or returning a response directly is too late. Change the action to a response-side action, or split it into two rules.";
 "rules.unavailable.onlyAnnotationAtCompletion" = "This rule can only be evaluated after the whole session ends (because it uses Duration, Response Body Size, or Session State), and at that point it can only mark, comment, or hide.";
 "rules.unavailable.needsConnectPointConditions" = "“Don’t Decrypt” and “Return CONNECT Tunnel” can only be evaluated when the connection is established, so conditions are limited to: All Sessions, URL, Scheme, Host, Port, Client IP, Process.";
@@ -1463,19 +1330,11 @@
 "rules.editor2.pending.save" = "Save";
 "rules.editor2.pending.discard" = "Discard Changes";
 "rules.editor2.pending.cancel" = "Cancel";
-"rules.outline.column.enabled" = "Enabled";
-"rules.outline.column.name" = "Name";
-"rules.outline.column.condition" = "Condition";
-"rules.outline.column.action" = "Action";
-"rules.outline.column.hits" = "Hits";
 "rules.outline.groupCount" = "%1$ld of %2$ld enabled";
 "rules.outline.moreActions" = "%1$@ and %2$ld more";
-"rules.outline.newRule" = "New Rule";
-"rules.outline.newGroup" = "New Group";
 "rules.outline.newGroupName" = "New Group";
 "rules.outline.clearHits" = "Clear Hit Counts";
 "rules.outline.showUpgradeNotes" = "View Upgrade Notes";
-"rules.outline.open" = "Open Editor";
 "rules.outline.delete.rule" = "Delete rule “%1$@”?";
 "rules.outline.delete.group" = "Delete group “%1$@” and its %2$ld rules?";
 "rules.outline.delete.multiple" = "Delete the %1$ld selected items (including %2$ld rules within them)?";
@@ -1485,35 +1344,21 @@
 "rules.outline.accessibility.hits" = "%1$ld hits";
 "rules.editor2.title.new" = "New Rule";
 "rules.editor2.title.edit" = "Edit Rule";
-"rules.editor2.name" = "Name";
-"rules.editor2.enabled" = "Enabled";
-"rules.editor2.group" = "Group";
-"rules.editor2.note" = "Note";
-"rules.editor2.more" = "More";
-"rules.editor2.save" = "Save";
 "rules.editor2.fixIssues" = "Fix the items marked in red before saving.";
-"rules.editor2.saveFailed.title" = "Not Saved";
 "rules.editor2.external.message" = "This rule was modified elsewhere. Saving will overwrite those changes.";
 "rules.editor2.external.keepMine" = "Keep My Version";
 "rules.editor2.external.reload" = "Load Saved Version";
-"rules.editor2.judgment.line" = "Evaluated at: %1$@";
 "rules.editor2.legacyTag" = "Legacy";
 "rules.editor2.mode.label" = "Combine";
 "rules.editor2.occurrence.label" = "Occurrence";
-"rules.editor2.occurrence.lower" = "From Occurrence";
-"rules.editor2.occurrence.upper" = "To Occurrence";
 "rules.editor2.row.field" = "Field";
 "rules.editor2.row.name" = "Name";
 "rules.editor2.row.operator" = "Comparison";
 "rules.editor2.row.value" = "Value";
 "rules.editor2.row.suggestions" = "Suggested Values";
-"rules.editor2.row.caseSensitive" = "Case Sensitive";
-"rules.editor2.row.clear" = "Clear Value";
-"rules.editor2.row.delete" = "Delete Condition";
 "rules.editor2.hint.range" = "Write a range as “start..end”, for example 100..200.";
 "rules.editor2.hint.date" = "Write a date as year-month-day, for example 2026-01-31.";
 "rules.editor2.hint.dateRange" = "Write a date range as “start..end”, for example 2026-01-01..2026-01-31.";
-"rules.editor2.shortcut.hint" = "⌘S Save · Esc Cancel · ⌘⇧N Add Condition · ⌘⇧A Add Action";
 "rules.outline.ungrouped" = "Ungrouped";
 "rules.condition.certificate.subject" = "Subject";
 "rules.condition.certificate.issuer" = "Issuer";
@@ -1528,9 +1373,6 @@
 "rules.editor2.busy" = "Busy. Try again in a moment.";
 "rules.editor2.conflictInRulesWindow" = "The rules were modified elsewhere. Your changes are still kept; check the latest rules in the Rules window, then come back here to continue or discard your changes.";
 "rules.liveCount.counting" = "Counting matches";
-"rules.card.makeFinal" = "Make This Action Final";
-"rules.card.copy" = "Duplicate This Action";
-"rules.card.delete" = "Delete This Action";
 "rules.card.type" = "Action Type";
 "rules.card.number" = "Action %ld";
 "rules.card.menuItem.unavailable" = "%@ (unavailable right now)";
@@ -1547,7 +1389,6 @@
 "rules.preset.body" = "Response Body (Optional)";
 "flowAnnotation.mark.sourceExecute" = "Execute · %1$@";
 "ruleOutcome.notApplicableOffline" = "The actions of “%1$@” don’t apply to captured sessions and were skipped";
-"rules.execute.summary.title" = "Run Finished";
 "rules.execute.summary.cancelled" = "Cancelled (changes already written can be undone)";
 "rules.execute.summary.rule" = "%1$@: matched %2$ld sessions";
 "rules.execute.summary.modified" = "Modified %1$ld sessions";
@@ -1564,7 +1405,6 @@
 "flowDetail.execute.undo" = "Undo";
 "flowDetail.execute.showingOriginal" = "Showing: original record";
 "flowDetail.execute.showingModified" = "Showing: modified layer";
-"flowDetail.execute.results.title" = "Execute Results";
 "executeDiff.title" = "Compare";
 "executeDiff.request" = "Request";
 "executeDiff.response" = "Response";
@@ -1576,32 +1416,11 @@
 "executeDiff.header.changed" = "Changed header %1$@: %2$@ → %3$@";
 "executeDiff.body.changed" = "Body: %1$ld bytes → %2$ld bytes";
 "executeDiff.response.replaced" = "The entire response was replaced by the response returned by a rule";
-
-"rules.execute.run" = "Execute";
-"rules.execute.help" = "Run rules on captured sessions. Changes are written to the session’s modified layer, the original record is kept, and no requests are resent.";
-"rules.execute.window.title" = "Execute Rules";
-"rules.execute.rules.all" = "All enabled rules (%1$ld)";
-"rules.execute.rules.selected" = "Selected rules (%1$ld, enabled or not)";
-"rules.execute.scope.title" = "Session Scope";
-"rules.execute.scope.selected" = "Sessions selected in the list (%1$ld)";
-"rules.execute.scope.filtered" = "Current filtered results (%1$ld)";
-"rules.execute.scope.all" = "All sessions (%1$ld)";
-"rules.execute.start" = "Start";
-"rules.execute.cancel" = "Cancel";
 "rules.execute.close" = "Close";
-"rules.execute.running" = "Executing… %1$ld / %2$ld";
-"rules.execute.noRules" = "No rules to run";
-"rules.execute.noFlows" = "No sessions to run on";
-"rules.execute.undoRun" = "Undo This Run";
 "rules.execute.undoLast" = "Undo Last Run";
 "rules.execute.undone" = "Undid the changes made to %1$ld sessions";
-
-"rules.outline.column.run" = "Execute";
-"rules.outline.run.rule" = "Execute This Rule";
 "rules.outline.run.group" = "Execute This Group";
 "flowMenu.execute" = "Execute Rules on This Session…";
-
-/* R7: import preview */
 "rules.import.groupName" = "Imported · %1$@";
 "rules.import.summary.rules" = "%1$ld rules";
 "rules.import.summary.groups" = "%1$ld groups";
@@ -1611,12 +1430,8 @@
 "rules.import.warning.breakpointsDisabled" = "%1$ld rules that contain breakpoints will be disabled (the Breakpoints window isn’t available yet)";
 "rules.import.warning.ignoredFiles" = "Ignored %1$ld files that no rule uses";
 "rules.import.defaultAssetName" = "Untitled File";
-
-/* R7: import, export, templates, pack errors */
-"rules.import.menu" = "Import…";
 "rules.export.selected" = "Export Selected…";
 "rules.export.all" = "Export All…";
-"rules.template.menu" = "From Template…";
 "rules.template.group" = "Templates";
 "rules.import.title" = "Import Rule Pack";
 "rules.import.fileName" = "File: %1$@";
@@ -1756,12 +1571,10 @@
 "rules.tab.import" = "Import";
 "rules.tab.export" = "Export";
 "rules.tab.deleteSelected" = "Delete Selected";
-"rules.tab.fromTemplate" = "From Template";
 "rules.tab.empty" = "No rules yet. Click the button below to add one.";
 "rules.tab.switch" = "Enable Rules";
 "rules.row.run" = "Execute This Rule";
 "rules.row.more" = "More Actions";
-"rules.row.toggle" = "Enable This Rule";
 "rules.note.title" = "Rule Note";
 "rules.note.placeholder" = "Add a description (only visible to you)";
 "rules.note.save" = "Save";
@@ -1781,13 +1594,10 @@
 "execute.runNow.noFlows" = "No sessions to execute on.";
 "rules.builder.matchCount" = "%1$ld matches in the current list";
 "rules.builder.stop.lockedReason" = "This is a final action: actions after it and lower-priority rules won’t run.";
-"rules.builder.name" = "Rule Name";
-"rules.builder.nameRequired" = "Enter a rule name";
 "rules.builder.nameRequiredLabel" = "Rule Name *";
 "rules.builder.conditions" = "Conditions";
 "rules.builder.actions" = "Actions";
 "rules.builder.when" = "When";
-"rules.builder.then" = "are met";
 "rules.builder.addCondition" = "Add Condition";
 "rules.builder.addAction" = "Add Action";
 "rules.builder.stop" = "Make this a final action";
@@ -1828,7 +1638,6 @@
 "settings.https.undecryptedHint" = "HTTPS hosts that aren’t decrypted are listed under “Not Decrypted” in the main window’s source bar.";
 "appCommands.showTraffic" = "Traffic";
 "appCommands.showCompose" = "Compose";
-"appCommands.toggleInspector" = "Show / Hide Right Panel";
 "compose.sections.accessibility" = "Request and response sections";
 "rules.editor2.occurrence.choice.any" = "Any Number of Times";
 "rules.editor2.occurrence.choice.specific" = "Specific Number of Times";
@@ -1845,8 +1654,6 @@
 "rules.builder.matchedAt.completion" = "Matches when the session completes.";
 "rules.builder.matchedAt.help" = "A rule is evaluated at the latest stage its conditions need: when the connection is made if they only use connection info, at the request stage if they use request content, at the response stage if they use response content, and on completion if they use full round-trip information.";
 "rules.builder.nameField.accessibility" = "Rule name. Can be left blank; a blank name is saved as “Untitled Rule”";
-
-/* R8F2-T1 */
 "rules.condition.field.cookie" = "Cookie";
 "rules.condition.field.tlsVersion" = "TLS Version";
 "rules.condition.field.magicString" = "Magic String";
@@ -1858,18 +1665,15 @@
 "rules.condition.state.closed" = "Closed";
 "rules.condition.state.paused" = "Paused";
 "rules.condition.appProtocol.rpc" = "RPC";
-/* R8F2-T3 */
 "rules.preset.transparentPixel200" = "200 OK (Transparent Pixel)";
 "rules.preset.digestAuth401" = "401 Digest Authentication";
 "rules.preset.unreachable502" = "502 Server Unreachable";
-/* R8F2-T4 */
 "rules.actionType.magicString" = "Magic String";
 "rules.actionType.magicString.hint" = "Kept for compatibility with imported legacy rules. Avoid it in new rules.";
 "rules.magicString.placeholder" = "e.g. *delay:500, *drop, http://example.com/";
 "rules.magicString.help" = "Supports *drop, *reset, *delay:milliseconds, *bpu, *bpafter, *redir:URL, *header:name=value, *CORSPreflightAllow, *ReplyWithTunnel, *exit, http(s):// URLs, and predefined response names such as 200_SimpleHTML.dat.";
 "rules.issue.invalidMagicString" = "This magic string isn’t recognized. For local files, use the “Return File” action instead.";
 "rules.actionSummary.magicString" = "Magic string %1$@";
-/* R8F2-T5 */
 "rules.builder.matchedAt.either" = "Matches on the request or the response.";
 "rules.editor3.operator.is" = "Is";
 "rules.editor3.key.anyHeader" = "Any header";
@@ -1906,16 +1710,12 @@
 "rules.condition.certField.subjectCountry" = "Subject Country/Region";
 "rules.condition.certField.subjectOrganization" = "Subject Organization";
 "rules.conditionSummary.rowYesNo" = "%1$@: %2$@";
-
-/* R8F2-T6 */
 "rules.card.requestVisibleOnly" = "This rule matches at the response stage, so this request action isn’t sent to the remote server. The change is only visible in this app.";
-/* R8F2-T7 */
 "rules.editor3.legacyOption" = "%1$@ (legacy)";
 "rules.editor3.key.caseSensitive" = "Key is case sensitive";
 "rules.editor3.date.choose" = "Choose Date";
 "rules.editor3.fieldValue" = "%1$@, %2$@";
 "rules.editor3.deprecatedLabel" = "%1$@, deprecated";
-/* R8F2-T8 */
 "rules.markColor.yellowTransparent" = "Translucent Yellow";
 "rules.markColor.fuchsiaTransparent" = "Translucent Fuchsia";
 "rules.markColor.redTransparent" = "Translucent Red";
@@ -1978,7 +1778,6 @@
 "rules.warning.markTextColorNeedsBackground" = "Only a text color is set. Without a background color, this mark won’t appear.";
 "ruleOutcome.requestActionVisibleOnly" = "Action %2$ld of rule “%1$@” is a request action, but the rule matched at the response stage: it only modified the request recorded in this app and was not sent to the server.";
 "ruleOutcome.requestActionSkippedAtResponse" = "Action %2$ld of rule “%1$@” is a request action, but the rule matched at the response stage: it can’t act on the recorded request and was skipped.";
-/* R8F2-T9 */
 "rules.card.fieldLabel" = "%2$@ (Action %1$ld)";
 "rules.card.dragHandle" = "Drag to reorder (Action %1$ld)";
 "rules.card.dragPreview" = "Action %1$ld: %2$@";
@@ -1994,11 +1793,7 @@
 "rules.card.hint.expanded" = "Expanded";
 "rules.card.hint.collapsed" = "Collapsed";
 "rules.action.moreOptions" = "More Options";
-
-/* R8F2-F1 */
 "ruleOutcome.responseAlreadyLocal" = "Action %2$ld of rule “%1$@” can’t replace the response: the response was already generated by this tool (for example, by a request-stage “Return File”), so it was skipped.";
-
-/* R8F3-T1 */
 "rules.defaultTemplate.group.root" = "Default Templates";
 "rules.defaultTemplate.group.allowBlock" = "Allow & Block Lists";
 "rules.defaultTemplate.group.filters" = "Filters";
@@ -2036,27 +1831,19 @@
 "rules.defaultTemplate.rule.blockCookies" = "Block Cookies";
 "rules.defaultTemplate.rule.markLongLivingSessions" = "Mark Long-Lived Sessions";
 "rules.defaultTemplate.rule.markScriptsAndJSON" = "Mark Scripts and JSON";
-
-/* R8F3-T4 */
 "rules.fieldSection.request" = "Request";
 "rules.fieldSection.response" = "Response";
 "rules.fieldSection.other" = "Other";
-
-/* R8F3-T8 */
 "rules.editor2.close.saveMessage" = "Do you want to save the changes to “%@”?";
 "rules.editor2.close.invalidMessage" = "Close without saving?";
 "rules.editor2.close.detail" = "You have unsaved changes. They will be lost if you close.";
 "rules.editor2.close.dontSave" = "Don’t Save";
-
-/* L1-T2 */
 "generalPane.languageChoice.system" = "Follow System";
 "generalPane.languageRestart.title" = "Takes Effect After Restart";
 "generalPane.languageRestart.message" = "The interface language changes after %1$@ restarts. The system proxy setting stays as it is.";
 "generalPane.languageRestart.restartNow" = "Restart Now";
 "generalPane.languageRestart.later" = "Later";
 "appModel.restartFailed" = "Couldn’t restart: %1$@";
-
-/* L1-F1 */
 "proxyFailure.upstreamProxyUnreachable" = "Upstream proxy %1$@: %2$@";
 "proxyFailure.upstreamProxyRejected" = "The upstream proxy rejected CONNECT (%1$ld)";
 "proxyFailure.upstreamProxyInvalidResponse" = "The upstream proxy’s response is invalid";
@@ -2089,7 +1876,6 @@
 "appModel.trust.settingsDetail" = "Couldn’t set certificate trust (OSStatus %1$ld): %2$@. Authorization may have been cancelled.";
 "appModel.trust.invalidCertificate" = "The certificate data is invalid";
 "sourceBar.unknownApp" = "Unknown";
-/* L1-F2 */
 "rules.summary.rewriteBody.request" = "%1$@ → replace “%2$@” with “%3$@” (request body)";
 "rules.summary.rewriteBody.response" = "%1$@ → replace “%2$@” with “%3$@” (response body)";
 "rules.actionSummary.editHeaders.request" = "Edit request headers (%1$ld items)";
@@ -2101,11 +1887,8 @@
 "rules.actionSummary.rewriteBody.request" = "In the request body, replace “%1$@” with “%2$@”";
 "rules.actionSummary.rewriteBody.response" = "In the response body, replace “%1$@” with “%2$@”";
 "rules.actionSummary.modifyURL.append" = "Append to URL: %1$@";
-/* L1-F3 */
 "appModel.restartFailed.notBundle" = "the app isn’t running from an app bundle (location: %1$@)";
 "appModel.restartFailed.helper" = "the restart helper couldn’t be started (%1$@)";
-
-/* 0.1.1: phone capture, upstream proxy, root regeneration */
 "appModel.manualUpstream" = "%1$@:%2$@ (manual)";
 "appModel.manualUpstreamIncomplete" = "Manual upstream proxy is incomplete; connecting directly";
 "certificateBlock.regenerateFailed" = "Couldn’t delete the old root certificate: %1$@";
@@ -2142,8 +1925,6 @@
 "bypass.syntax" = "One per line: example.com, *.example.com, 192.168.0.0/16 or <local>.";
 "bypass.reapply" = "The system proxy is on: turn it off and on again for the change to take effect.";
 "appCommands.installOnPhoneAction" = "Install Certificate on iPhone / Android…";
-
-/* JWT preview */
 "messagePane.tab.jwt" = "JWT";
 "jwt.notVerified" = "Decoded for reading only; the signature is not verified.";
 "jwt.copyToken" = "Copy Token";
@@ -2153,21 +1934,15 @@
 "jwt.notBefore" = "Valid from: %1$@";
 "jwt.expiresAt" = "Expires: %1$@";
 "jwt.expired" = "Expired: %1$@";
-
-/* HAR import / sessions */
 "appCommands.importHAR" = "Open HAR / Session…";
 "harImport.done" = "Requests imported from %2$@: %1$ld.";
 "harImport.failed" = "Couldn’t open %1$@: %2$@";
-
-/* iOS Simulator */
 "appCommands.installOnSimulatorAction" = "Install Certificate on iOS Simulator";
 "simulator.noneBooted" = "No iOS Simulator is running. Start one in Xcode or the Simulator app, then try again.";
 "simulator.listSeparator" = ", ";
 "simulator.installed" = "Root certificate installed on: %1$@. Simulators use this Mac’s system proxy, so their HTTPS traffic is captured now.";
 "simulator.installedTurnOnProxy" = "Root certificate installed on: %1$@. Turn on the system proxy to capture the simulator’s HTTPS traffic.";
 "simulator.failed" = "Couldn’t install on the iOS Simulator: %1$@";
-
-/* Stream body replacement (SSE / JSON field reassembly) */
 "rules.bodyOperation.streamReplace" = "Stream Replace";
 "rules.bodyOperation.streamReplace.jsonPath" = "JSON Field Path";
 "rules.bodyOperation.streamReplace.jsonPathPlaceholder" = "JSON field path, e.g. response.candidates[].content.parts[].text";

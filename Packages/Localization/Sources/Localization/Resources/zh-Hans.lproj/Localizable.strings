@@ -1,4 +1,3 @@
-// Simplified Chinese is the production fallback. Keep semantic keys stable.
 "advancedPane.conditionBodyLimit" = "正文条件大小上限";
 "advancedPane.conditionBodyLimitHelp" = "控制规则的请求/响应正文条件最多扫描的正文大小。扫描按流式方式分块读取，保持常量内存占用；超过该上限的正文会跳过匹配。";
 "advancedPane.conditionBodyLimitOption" = "%1$ld MiB";
@@ -26,7 +25,6 @@
 "advancedProxySheet.disableProxy" = "关闭系统代理";
 "advancedProxySheet.done" = "完成";
 "advancedProxySheet.enableProxy" = "开启系统代理";
-"advancedProxySheet.httpMode" = "HTTP 模式";
 "advancedProxySheet.localIP" = "本机 IP";
 "advancedProxySheet.noIPv4" = "未找到可用 IPv4";
 "advancedProxySheet.notRunning" = "未运行";
@@ -152,7 +150,6 @@
 "common.apply" = "应用";
 "common.cancel" = "取消";
 "common.close" = "关闭";
-"common.confirm" = "确认";
 "common.copyValue" = "复制值";
 "common.empty" = "无内容";
 "common.raw" = "原文";
@@ -205,19 +202,16 @@
 "generalPane.tail" = "末尾";
 "generalPane.truncation" = "截断方式";
 "generalPane.truncationLabel" = "截断方式：";
-"generalPane.useHTTP2" = "使用 HTTP/2";
 "generalPane.vertical" = "垂直";
 "hexDump.truncated" = "…（已截断，共 %1$ld 字节）";
 "imagePreview.pixelDimensions" = "%1$ld × %2$ld 像素";
 "jSONTreeView.copyKey" = "复制键";
 "mainToolbar.clearHelp" = "清空所有请求";
-"mainToolbar.layoutHelp" = "详情区在列表下方或右侧";
 "mainToolbar.listening" = "%1$@ · 正在监听 %2$@";
 "mainToolbar.pauseHelp" = "暂停抓包（代理照常转发）";
 "mainToolbar.proxyStopped" = "代理未运行";
 "mainToolbar.recordingPaused" = "已暂停抓包";
 "mainToolbar.resumeRecording" = "继续抓包";
-"mainToolbar.sidebarHelp" = "显示或隐藏左栏";
 "mainToolbar.starting" = "正在启动…";
 "mainWindow.certificateRequired" = "HTTPS 请求暂时无法解密：需要先安装并信任 %1$@ 根证书。";
 "mainWindow.enableAnyway" = "仍然开启";
@@ -231,7 +225,6 @@
 "messagePane.copyAll" = "复制全部";
 "messagePane.key" = "键";
 "messagePane.none" = "无";
-"messagePane.openNewWindow" = "在新窗口打开";
 "messagePane.readFailed" = "无法读取内容：%1$@";
 "messagePane.receiving" = "正在接收…";
 "messagePane.sideActions" = "%1$@操作";
@@ -249,8 +242,6 @@
 "privacyPane.sourceCode" = "开源代码 ↗";
 "proxyWomanApp.quit" = "退出";
 "proxyWomanApp.quitRestoresProxy" = "退出后会恢复原来的系统代理";
-"proxyWomanApp.requestDetails" = "请求详情";
-"proxyWomanApp.sslList" = "SSL 代理列表";
 "quickFilter.document" = "文档";
 "quickFilter.form" = "表单";
 "quickFilter.media" = "媒体";
@@ -260,8 +251,6 @@
 "quickFilterBar.moreFilters" = "更多过滤";
 "quickFilterBar.moreFiltersCount" = "更多过滤（%1$ld）";
 "quickFilterBar.moreFiltersHelp" = "按方法、状态过滤";
-"quickFilterBar.search" = "搜索";
-"quickFilterBar.searchURL" = "搜索 URL";
 "quickFilterBar.status" = "状态";
 "rawMessage.binaryBody" = "<二进制正文 %1$ld 字节>";
 "rawMessage.bodyIncomplete" = "\r\n<正文不完整：传输提前结束>";
@@ -314,15 +303,12 @@
 "sidebarView.disableHostDecryption" = "对该域名关闭 HTTPS 解密";
 "sidebarView.domains" = "域名";
 "sidebarView.enableHostDecryption" = "对该域名开启 HTTPS 解密";
-"sidebarView.favorites" = "收藏";
 "sidebarView.filterShortcut" = "过滤 (⌥⌘F)";
 "sidebarView.pin" = "固定";
 "sidebarView.pinned" = "已固定";
 "sidebarView.unpin" = "取消固定";
 "statusBadge.failed" = "失败";
 "statusBadge.inProgress" = "进行中";
-"statusBar.autoSelect" = "自动选中";
-"statusBar.autoSelectHelp" = "始终选中最新的请求";
 "statusBar.enableProxyHelp" = "点击把系统代理指向本机代理";
 "statusBar.proxyNotTakenOver" = "系统代理未接管";
 "statusBar.proxyTakenOver" = "系统代理已接管";
@@ -336,7 +322,6 @@
 "toolsPane.preserveHeadersHelp" = "cURL 会保留 Content-Length、Accept-Encoding 和 Content-Encoding。";
 "bodyContent.jsonMode" = "JSON";
 "bodyContent.hexMode" = "Hex";
-
 "proxyTransport.cancelled" = "请求已取消";
 "proxyTransport.closed" = "连接已关闭";
 "proxyTransport.acquisitionTimedOut" = "等待上游连接超时";
@@ -356,14 +341,10 @@
 "proxyLocalFailure.ruleActionUnsupported" = "此版本尚不能执行该规则动作（%@）";
 "proxyLocalFailure.blocked" = "%1$@ 已被屏蔽列表拦截，请求没有发送到原站。";
 "proxyLocalFailure.conditionOffline" = "已按网络条件模拟断网，没有发起连接。";
-
-/* HTTP/2 transport diagnostics */
 "proxyHTTP2.unsupportedALPN" = "不支持协商的协议：%@";
 "proxyHTTP2.invalidAuthority" = "HTTP/2 请求的目标地址无效";
 "proxyHTTP2.headerLimitExceeded" = "HTTP/2 首部超过容量上限";
 "proxyHTTP2.draining" = "HTTP/2 连接正在关闭，不再接受新请求";
-
-/* Observed HTTP transport and capture presentation. */
 "httpTransport.summary" = "客户端：%@ · 上游：%@";
 "httpTransport.unknown" = "未知";
 "httpTransport.requestResponse" = "请求 %@ / 响应 %@";
@@ -372,8 +353,6 @@
 "httpTransport.capturedTrailers" = "已捕获的尾字段";
 "httpTransport.capabilityTitle" = "HTTP 协议支持";
 "httpTransport.capabilityDescription" = "HTTPS 解密连接的客户端与上游各自通过 ALPN 协商 HTTP/2 或 HTTP/1.1，实际结果取决于对端支持；详情显示每条请求的协商结果。明文 HTTP 与外层 CONNECT 使用 HTTP/1，不支持 h2c。";
-
-/* WebSocket inspector */
 "webSocket.messages" = "消息";
 "webSocket.handshake" = "握手";
 "webSocket.copyTextPreview" = "复制文本预览";
@@ -411,7 +390,6 @@
 "webSocket.interval" = "观察时间为 %1$@ 至 %2$@，包含毫秒和时区。";
 "webSocket.ongoing" = "仍在观察";
 "webSocket.unknown" = "未知";
-"webSocket.eventCount" = "已保留 %ld 条消息。";
 "webSocket.pageCount" = "本页显示 %1$@ 条消息，最多 %2$@ 条。";
 "webSocket.byteCount" = "%1$@ 字节";
 "webSocket.counts" = "已观察 wire 数据 %1$@，应用数据 %2$@，已省略 %3$@ 条消息。";
@@ -480,15 +458,10 @@
 "webSocket.fragmentDetails" = "片段与诊断详情";
 "webSocket.fragment" = "opcode %1$@，RSV %2$@，FIN %3$@，MASK %4$@，长度 %5$@，时间 %6$@。";
 "webSocket.closeCode" = "Close code：%1$@。";
-
 "proxyLocalFailure.localAssetUnavailable" = "本地资源不可用，无法生成响应。";
-
 "proxyLocalFailure.breakpointCapacity" = "断点工单已满，无法暂停此请求。";
-
 "proxyLocalFailure.breakpointTimeout" = "请求断点等待超时。";
-
 "proxyLocalFailure.breakpointCancelled" = "请求已在断点处取消。";
-
 "proxyLocalFailure.breakpointBodyTooLarge" = "断点正文超出了收集上限。";
 "proxyLocalFailure.breakpointBodyUnavailable" = "无法完整收集断点正文。";
 "proxyLocalFailure.rewriteBodyTooLarge" = "正文超过正文替换上限 %1$lld MB，已中止。";
@@ -498,18 +471,10 @@
 "proxyLocalFailure.peekBodyUnavailable" = "无法完整收集请求正文以判断规则条件，已中止。";
 "proxyLocalFailure.peekResponseBodyTimeout" = "收集响应正文以判断规则条件超时，已中止。";
 "proxyLocalFailure.peekResponseBodyUnavailable" = "无法完整收集响应正文以判断规则条件，已中止。";
-"ruleOutcome.breakpointLengthCorrected" = "已按实际正文长度修正分帧。";
-"ruleOutcome.breakpointTrailersDropped" = "替换正文后已移除原有尾部字段。";
-"ruleOutcome.breakpointBodyIgnored" = "该响应不允许正文，已忽略正文编辑。";
-
-/* Explicit captured-request replay eligibility. */
 "replay.blocked.bodyOnDisk" = "请求正文已落盘，无法重放。";
 "replay.blocked.bodyTooLarge" = "请求正文超过 1 MiB，无法重放。";
 "replay.blocked.bodyTruncated" = "请求正文的记录已被截断，无法重放。";
 "replay.blocked.bodyIncomplete" = "请求正文尚未完整记录或已不可用，无法重放。";
-
-/* Rules window and editor (T9a). */
-"rules.window.title" = "规则";
 "rules.command.open" = "规则…";
 "rules.toolbar.title" = "规则";
 "rules.toolbar.help" = "打开规则窗口";
@@ -523,19 +488,11 @@
 "rules.kind.editHeaders" = "修改 Header";
 "rules.kind.breakpoint" = "断点";
 "rules.list.unnamed" = "未命名规则";
-"rules.list.unsaved" = "未保存";
-"rules.list.count" = "%ld 条规则";
-"rules.list.enabledToggle" = "启用这条规则";
 "rules.list.enableRule" = "启用 %1$@";
 "rules.list.moveUp" = "上移";
 "rules.list.moveDown" = "下移";
-"rules.empty.title" = "还没有规则";
-"rules.empty.message" = "规则可以把请求映射到本地文件或其他地址、按顺序修改 Header，或在请求和响应上设置断点。";
 "rules.action.new" = "新建规则";
-"rules.action.duplicate" = "复制规则";
 "rules.action.delete" = "删除规则";
-"rules.action.save" = "保存";
-"rules.delete.title" = "删除规则“%@”？";
 "rules.delete.message" = "删除后，新的请求不再使用这条规则。此操作无法撤销。";
 "rules.delete.confirm" = "删除";
 "rules.loading" = "正在读取规则…";
@@ -572,20 +529,6 @@
 "rules.error.import.insufficientDiskSpace" = "磁盘空间不足，无法导入。";
 "rules.error.import.sourceChanged" = "文件在导入过程中被修改，请重试。";
 "rules.error.breakpointsUnavailable" = "断点规则暂时无法启用：当前版本还不能继续或终止暂停的请求。";
-"rules.match.scheme" = "协议";
-"rules.match.any" = "任意";
-"rules.match.host" = "主机";
-"rules.match.hostPrompt" = "example.com 或 *.example.com";
-"rules.match.port" = "端口";
-"rules.match.method" = "方法";
-"rules.match.path" = "路径与查询";
-"rules.match.path.exact" = "完全一致";
-"rules.match.path.prefix" = "前缀";
-"rules.match.pathHelp" = "路径按原始字节比较，区分大小写，不解码百分号；前缀不代表路径分段。片段（#）不参与匹配。";
-"rules.match.status" = "状态码范围";
-"rules.match.statusFrom" = "最小";
-"rules.match.statusTo" = "最大";
-"rules.match.anyHelp" = "留空表示任意；填写的条件需同时满足。";
 "rules.match.syntax" = "匹配方式";
 "rules.match.syntax.literal" = "精确/前缀";
 "rules.match.syntax.wildcard" = "通配符";
@@ -593,19 +536,9 @@
 "rules.match.hint.wildcard" = "* 匹配任意多个字符，? 匹配一个字符，例如主机 *.example.com、路径 /api/*；留空表示任意。";
 "rules.match.hint.regex" = "正则表达式必须匹配整段内容，路径区分大小写（主机不区分）；留空表示任意。";
 "rules.warning.methodCase" = "方法区分大小写：“%@”不会匹配大写形式的请求方法。";
-"rules.direction" = "方向";
-"rules.direction.request" = "请求";
-"rules.direction.response" = "响应";
-"rules.headers.operation" = "操作";
-"rules.headers.set" = "设置";
-"rules.headers.append" = "追加";
-"rules.headers.remove" = "删除";
 "rules.headers.name" = "名称";
 "rules.headers.value" = "值";
-"rules.headers.add" = "添加操作";
 "rules.headers.removeRow" = "移除这一行";
-"rules.headers.empty" = "还没有 Header 操作。";
-"rules.headers.help" = "按顺序执行：“设置”替换所有同名字段并保留第一个位置，“追加”加在末尾，“删除”移除全部同名字段；名称不区分大小写，其他字段的顺序和重复项保持不变。";
 "rules.mapRemote.scheme" = "目标协议";
 "rules.mapRemote.host" = "目标主机";
 "rules.mapRemote.port" = "目标端口";
@@ -657,33 +590,19 @@
 "rules.issue.headerValueInvalid" = "Header 值不能包含换行或控制字符。";
 "rules.issue.headerProtected" = "这个 Header 由连接或路由管理，不能在规则中修改。";
 "rules.issue.headerInvalid" = "这项 Header 设置无效。";
-
-/* Breakpoint window (T9b) */
-"breakpoints.window.title" = "断点";
 "breakpoints.command.open" = "打开断点窗口";
 "breakpoints.toolbar.title" = "断点";
 "breakpoints.toolbar.help" = "打开断点窗口，查看暂停的请求和响应。";
 "breakpoints.toolbar.pending" = "%ld 个断点已暂停，点按打开断点窗口。";
-"breakpoints.count" = "%ld 个暂停";
-"breakpoints.admission.toggle" = "启用断点";
-"breakpoints.admission.help" = "关闭后，新的请求和响应不再暂停；规则中的其他修改照常生效。";
-"breakpoints.admission.title" = "关闭断点";
-"breakpoints.admission.message" = "还有 %ld 个已暂停的断点。要让它们继续等待处理，还是全部终止？";
-"breakpoints.admission.keep" = "继续等待";
-"breakpoints.admission.cancelExisting" = "全部终止";
 "breakpoints.notice.ended" = "该断点已结束。";
 "breakpoints.notice.endedDraftDiscarded" = "该断点已结束，未发送的修改已丢弃。";
 "breakpoints.notice.expired" = "该断点已超时，交换已终止，修改没有发送。";
 "breakpoints.notice.bodyUnavailable" = "这个断点的正文不能读取，只能原样继续或终止。";
 "breakpoints.notice.actionRejected" = "操作没有被接受，该断点可能已经结束。";
 "breakpoints.notice.dismiss" = "知道了";
-"breakpoints.list.empty" = "没有暂停的请求或响应。";
 "breakpoints.list.request" = "请求";
 "breakpoints.list.response" = "响应";
-"breakpoints.list.unrecorded" = "未记录";
-"breakpoints.list.local" = "本地映射";
 "breakpoints.list.remaining" = "%ld 秒";
-"breakpoints.editor.placeholder" = "选择左侧的暂停项进行查看和编辑。";
 "breakpoints.editor.method" = "方法";
 "breakpoints.editor.url" = "URL";
 "breakpoints.editor.status" = "状态码";
@@ -700,7 +619,6 @@
 "breakpoints.editor.matchedRuleCount" = "命中 %ld 条规则";
 "breakpoints.editor.nameSeparator" = "、";
 "breakpoints.action.continue" = "继续";
-"breakpoints.action.cancel" = "终止";
 "breakpoints.action.revert" = "还原修改";
 "breakpoints.action.collectBody" = "读取正文";
 "breakpoints.action.replaceFromFile" = "从文件替换正文…";
@@ -735,9 +653,6 @@
 "breakpoints.clear.title" = "清空流量";
 "breakpoints.clear.message" = "%ld 个已暂停的断点将被终止。";
 "breakpoints.clear.confirm" = "清空并终止";
-"rules.breakpoint.savedDisabled" = "之前版本保存的断点规则都是停用状态；需要时请在上方打开“启用”。";
-
-/* Compose sends (ProxyCore ComposeService) */
 "compose.failure.busy" = "Compose 发送已达上限，请等待正在进行的请求完成后再试。";
 "compose.failure.shutdown" = "代理正在停止，此 Compose 请求已结束。";
 "compose.failure.cancelled" = "此 Compose 请求已取消。";
@@ -746,9 +661,6 @@
 "compose.failure.responseIncomplete" = "Compose 响应没有完整收到。";
 "compose.failure.timeout" = "Compose 请求在 %1$@ 秒内没有完成，已超时取消。";
 "compose.notRunning" = "代理未运行";
-
-/* Compose window (T11) */
-"compose.window.title" = "Compose";
 "compose.flow.appName" = "Compose";
 "compose.command.newRequest" = "新建请求";
 "compose.entry.edit" = "在 Compose 中编辑";
@@ -824,14 +736,10 @@
 "compose.issue.missingContentType" = "有正文但没有 Content-Type Header；原站可能无法识别正文格式。";
 "compose.issue.bodyNotJSON" = "Content-Type 是 JSON，但正文不是有效的 JSON。";
 "compose.issue.hostHeaderMismatch" = "Host Header 与 URL 中的主机不一致；请求会发往 URL 的主机。";
-
-/* Isolated test mode (-ProxyWomanIsolatedRoot) */
 "isolatedMode.active" = "隔离测试模式：ProxyWoman 自己的数据（规则、资源文件、根证书、抓包缓存）只写在 %1$@ 下，应用设置只保存在内存里，系统代理和证书信任不会被读取或修改。窗口位置等由系统框架保存的状态写入这个副本自己的 Bundle ID 偏好，不会写入正式版 ProxyWoman 的偏好。";
 "isolatedMode.systemProxyUnavailable" = "隔离测试模式不会读取或修改系统代理。请让测试客户端直接使用本代理的回环地址和端口。";
 "isolatedMode.trustUnavailable" = "隔离测试模式不会查询、安装或移除证书信任。根证书只保存在隔离目录里，需要时由测试客户端单独信任。";
 "isolatedMode.rejected" = "无法以隔离测试模式启动（%1$@）。隔离测试只能用改过唯一 Bundle ID 的副本，并带上拼写完全正确的隔离参数启动。应用已退出，没有读取或修改系统代理、证书信任、偏好设置或正式数据。";
-
-/* Traffic tools (Allow list, Block list, No Caching, Network Conditions) */
 "traffic.preset.offline" = "离线";
 "traffic.preset.veryBad" = "极差网络";
 "traffic.preset.slow" = "慢速网络";
@@ -913,13 +821,9 @@
 "traffic.provenance.noCaching" = "已禁用缓存";
 "traffic.provenance.throttled" = "已限速：%1$@";
 "traffic.provenance.customProfile" = "自定义档案";
-
-/* Repeat send (T10) */
 "repeat.flow.appName" = "重复发送 #%1$ld";
 "repeat.safety.confirm" = "我了解这会重复发送有副作用的请求 %1$ld 次";
 "repeat.failure.invalidDraft" = "草稿有错误，无法重复发送。请先在 Compose 中修正后再试。";
-
-/* Repeat sheet (T11) */
 "repeat.entry.menu" = "重复发送…";
 "repeat.sheet.title" = "重复发送";
 "repeat.sheet.count" = "次数";
@@ -936,8 +840,6 @@
 "repeat.sheet.failureRunRow" = "%1$@（%2$@）";
 "repeat.sheet.error.notNumber" = "请输入整数";
 "repeat.sheet.error.range" = "请输入 %1$ld 到 %2$ld 之间的整数";
-
-/* Map Local directory rules (P2 task 8) */
 "rules.kind.mapLocalDirectory" = "本地目录映射";
 "rules.mapLocalDirectory.choose" = "选择目录…";
 "rules.mapLocalDirectory.directory" = "当前目录";
@@ -973,16 +875,12 @@
 "compose.close.bothMessage" = "草稿有尚未发送的修改，且还有请求正在发送或正文正在导入；关闭会丢失修改并取消它。";
 "compose.close.confirm" = "关闭";
 "compose.close.stay" = "返回";
-
-/* A regular expression that timed out or was switched off by its circuit breaker. */
 "ruleOutcome.patternTimedOut" = "规则「%1$@」的正则表达式匹配超时，本次未匹配。";
 "ruleOutcome.patternDisabled" = "规则「%1$@」的正则表达式因连续多次超时已停用，本次未匹配。";
 "ruleOutcome.unknownRule" = "已删除的规则";
 "pattern.disabled.badge" = "正则已停用";
 "pattern.disabled.help.rule" = "这条规则的正则表达式连续多次匹配超时，已被停用，规则不再匹配任何流量。修改匹配条件，或先关闭再重新开启该规则即可恢复。";
 "pattern.disabled.help.entry" = "这个条目的正则表达式连续多次匹配超时，已被停用，条目不再匹配任何流量。修改条目，或先关闭再重新开启即可恢复。";
-
-/* P2b lane B: rules rewrite editor */
 "rules.kind.rewriteBody" = "正文查找替换";
 "rules.kind.rewriteStatus" = "状态码改写";
 "rules.rewriteBody.find" = "查找";
@@ -1007,8 +905,6 @@
 "ruleOutcome.bodySkippedBusy" = "规则「%1$@」未生效：同时改写的正文过多，内存预算已占满，本条正文已完整、原样转发。";
 "ruleOutcome.bodySkippedAborted" = "规则「%1$@」未生效：连接在改写完成前已中断，这条正文没有转发。";
 "ruleOutcome.statusSkippedLocal" = "规则「%1$@」未改写状态码：这个响应由代理本地生成，而规则没有开启“同时改写本地生成的响应”。";
-
-/* P2b lane C: response mock */
 "rules.mock.menu" = "保存响应为模拟规则…";
 "rules.mock.blocked.tunnel" = "这是 HTTPS 隧道（CONNECT），没有可保存的响应。";
 "rules.mock.blocked.noResponse" = "这条请求没有收到响应，无法保存为模拟规则。";
@@ -1020,8 +916,6 @@
 "rules.mock.importing" = "正在复制响应正文… %1$@ / %2$@";
 "rules.mock.importCancel" = "取消复制";
 "rules.mock.draftName" = "模拟：%1$@";
-
-/* P7a MCP: settings page, status and call outcomes */
 "settings.page.mcp.title" = "MCP（AI 接入）";
 "settings.page.mcp.keywords" = "MCP AI 人工智能 Claude Cursor 接入 客户端 令牌 脱敏 规则 权限 套接字 调用记录";
 "mcpPane.enable" = "启用 MCP 服务";
@@ -1104,14 +998,11 @@
 "traffic.block.order" = "每个请求会按从上到下的顺序对照已启用的条目，命中第一条就停止检查。";
 "traffic.conditions.hint" = "按所选网络档案限制经过代理的流量速度，并增加延迟或丢包。";
 "traffic.conditions.order" = "每个请求先按从上到下的顺序对照主机规则，命中第一条就停止检查；都没有命中时使用全局设置。";
-"rules.window.hint" = "按条件改写请求和响应：映射到本地文件或其他地址、修改 Header 和正文、改写状态码，或设置断点。";
-"rules.window.order" = "每个请求会按从上到下的顺序对照已启用的规则，每条规则的条件看到的是前面规则改过的内容。本地映射（文件或目录）是最终动作：命中后，排在它下面的规则不再对这条流量生效，排在它上面的规则仍然生效。远程映射和状态码改写会依次执行。";
 "rules.actionSummary.mapLocal" = "返回本地文件「%1$@」，状态码 %2$ld";
 "rules.actionSummary.assetUnknown" = "未知文件";
 "rules.actionSummary.mapLocalDirectory" = "映射到目录「%1$@」";
 "rules.actionSummary.mapRemote" = "转发到 %1$@";
 "rules.actionSummary.rewriteStatus" = "状态码改为 %1$ld";
-"breakpoints.window.hint" = "命中断点规则的请求和响应会暂停在这里，等你编辑后继续或取消。";
 "rules.error.migrationFailed.retry" = "重试迁移";
 "ruleOutcome.finalStop" = "规则「%1$@」的第 %2$ld 个动作是最终动作：本规则之后的动作和优先级更低的规则不再对这条流量生效。";
 "ruleOutcome.skippedAfterFinal" = "规则「%1$@」的第 %2$ld 个动作没有执行：前面的最终动作已终止后续处理。";
@@ -1247,13 +1138,6 @@
 "rules.condition.op.hostPattern" = "主机模式（旧式）";
 "rules.condition.op.wildcard" = "通配符（旧式）";
 "rules.condition.op.regexWhole" = "整串正则（旧式）";
-"rules.condition.fieldGroup.common" = "常用";
-"rules.condition.fieldGroup.request" = "请求";
-"rules.condition.fieldGroup.response" = "响应";
-"rules.condition.fieldGroup.connection" = "连接";
-"rules.condition.fieldGroup.afterCompletion" = "完成后";
-"rules.condition.fieldGroup.other" = "其他";
-"rules.condition.afterCompletion.tag" = "完成后";
 "rules.condition.state.completed" = "完成";
 "rules.condition.state.failed" = "失败";
 "rules.condition.state.tunnel" = "隧道";
@@ -1268,8 +1152,6 @@
 "rules.issue.unexpectedConditionName" = "这个字段不需要名称。";
 "rules.issue.invalidConditionName" = "名称不在可用范围内。";
 "rules.issue.invalidConditionValue" = "值的格式不对。";
-"rules.issue.invalidConditionOperator" = "这个字段不能用这种比较方式。";
-"rules.issue.actionNotAllowedAtCompletion" = "这条规则要等整条流量结束才能判定（因为用了「耗时 / 响应大小 / 会话状态」），那时只能做标记、注释或不显示。";
 "rules.liveCount.skippedLargeBodies" = "其中 %1$ld 条因正文较大被跳过";
 "rules.liveCount.view" = "查看";
 "quickFilterBar.ruleMatches" = "规则命中 %1$ld 条";
@@ -1287,8 +1169,6 @@
 "ruleOutcome.bodyTooLarge" = "规则「%1$@」有一个条件无法判断：正文超过大小上限，没有读取。";
 "ruleOutcome.bodySkippedOnDisk" = "规则「%1$@」有一个条件无法判断：正文已存到磁盘，没有读取。";
 "ruleOutcome.bodySkippedStreaming" = "规则「%1$@」有一个条件无法判断：正文是流式或长度未知，没有读取。";
-
-/* Rules 2.0 R4: new actions */
 "rules.actionSummary.modifyURL.set" = "把 URL 改为 %1$@";
 "rules.actionSummary.modifyURL.findReplace" = "在 URL 中把「%1$@」替换为「%2$@」";
 "rules.actionSummary.modifyURL.regex" = "用正则改写 URL（%1$@）";
@@ -1364,22 +1244,15 @@
 "rules.judgment.request" = "请求点（P1）";
 "rules.judgment.response" = "响应点（P2）";
 "rules.judgment.completion" = "完成点（P3）";
-"rules.editor2.conditions" = "条件";
-"rules.editor2.actions" = "动作";
-"rules.editor2.addCondition" = "添加条件";
-"rules.editor2.addAction" = "添加动作";
 "rules.editor2.mode.all" = "全部满足";
 "rules.editor2.mode.any" = "满足任一";
 "rules.editor2.mode.none" = "全都不满足";
-"rules.editor2.occurrence.any" = "每一次";
-"rules.editor2.occurrence.times" = "第 %1$ld 到 %2$ld 次";
 "rules.issue.invalidOperator" = "这个字段不支持所选的比较方式。";
 "rules.issue.tooManyConditions" = "条件最多 %1$ld 行。";
 "rules.issue.tooManyActions" = "动作最多 %1$ld 个。";
 "rules.issue.noActions" = "至少需要一个动作。";
 "rules.issue.actionNotAllowedAtResponsePoint" = "这条规则要等收到响应才能判定，此时请求已经发出，请求侧的动作来不及生效。";
 "rules.issue.actionNotAllowedAtCompletionPoint" = "这条规则要等会话结束才能判定，此时只能标记、注释和不显示。";
-
 "rules.actionType.modifyURL" = "修改 URL";
 "rules.actionType.modifyURL.hint" = "修改请求的完整 URL：直接设置新地址、查找并替换其中的文字、用正则表达式替换，或在末尾追加内容。";
 "rules.actionType.modifyQuery" = "修改查询字符串";
@@ -1428,12 +1301,6 @@
 "rules.actionType.mark.hint" = "给匹配的会话设置背景色和文字颜色，让它在会话列表里更显眼。";
 "rules.actionType.comment" = "注释";
 "rules.actionType.comment.hint" = "设置、修改或移除会话的注释。";
-"rules.actionGroup.common" = "常用";
-"rules.actionGroup.request" = "请求";
-"rules.actionGroup.response" = "响应";
-"rules.actionGroup.returnResponse" = "返回响应";
-"rules.actionGroup.connection" = "连接";
-"rules.actionGroup.record" = "记录";
 "rules.unavailable.requestSideAtResponsePoint" = "这条规则要等服务器响应到达才能判定，那时请求已经发出去了，改请求或直接返回响应都来不及。把动作改成响应侧动作，或拆成两条规则。";
 "rules.unavailable.onlyAnnotationAtCompletion" = "这条规则要等整条流量结束才能判定（因为用了「耗时 / 响应大小 / 会话状态」），那时只能做标记、注释或不显示。";
 "rules.unavailable.needsConnectPointConditions" = "「不解密」和「返回 CONNECT 隧道」只能在连接建立时判定，条件只能用：所有会话、URL、协议方案、主机、端口、客户端 IP、进程。";
@@ -1463,19 +1330,11 @@
 "rules.editor2.pending.save" = "保存";
 "rules.editor2.pending.discard" = "放弃改动";
 "rules.editor2.pending.cancel" = "取消";
-"rules.outline.column.enabled" = "启用";
-"rules.outline.column.name" = "名称";
-"rules.outline.column.condition" = "条件";
-"rules.outline.column.action" = "动作";
-"rules.outline.column.hits" = "命中次数";
 "rules.outline.groupCount" = "已启用 %1$ld / %2$ld";
 "rules.outline.moreActions" = "%1$@ 等 %2$ld 项";
-"rules.outline.newRule" = "新建规则";
-"rules.outline.newGroup" = "新建分组";
 "rules.outline.newGroupName" = "新分组";
 "rules.outline.clearHits" = "清除命中计数";
 "rules.outline.showUpgradeNotes" = "查看升级说明";
-"rules.outline.open" = "打开编辑器";
 "rules.outline.delete.rule" = "删除规则「%1$@」？";
 "rules.outline.delete.group" = "删除分组「%1$@」及其中的 %2$ld 条规则？";
 "rules.outline.delete.multiple" = "删除所选的 %1$ld 项（含其中的 %2$ld 条规则）？";
@@ -1485,35 +1344,21 @@
 "rules.outline.accessibility.hits" = "命中 %1$ld 次";
 "rules.editor2.title.new" = "新建规则";
 "rules.editor2.title.edit" = "编辑规则";
-"rules.editor2.name" = "名称";
-"rules.editor2.enabled" = "启用";
-"rules.editor2.group" = "所属分组";
-"rules.editor2.note" = "备注";
-"rules.editor2.more" = "更多";
-"rules.editor2.save" = "保存";
 "rules.editor2.fixIssues" = "请先修改标红的内容，再保存。";
-"rules.editor2.saveFailed.title" = "没有保存";
 "rules.editor2.external.message" = "这条规则已在别处被修改。保存会覆盖那边的改动。";
 "rules.editor2.external.keepMine" = "保留我的版本";
 "rules.editor2.external.reload" = "载入已保存的版本";
-"rules.editor2.judgment.line" = "判定时机：%1$@";
 "rules.editor2.legacyTag" = "旧式";
 "rules.editor2.mode.label" = "组合方式";
 "rules.editor2.occurrence.label" = "出现次数";
-"rules.editor2.occurrence.lower" = "从第几次";
-"rules.editor2.occurrence.upper" = "到第几次";
 "rules.editor2.row.field" = "字段";
 "rules.editor2.row.name" = "名称";
 "rules.editor2.row.operator" = "比较方式";
 "rules.editor2.row.value" = "值";
 "rules.editor2.row.suggestions" = "建议值";
-"rules.editor2.row.caseSensitive" = "区分大小写";
-"rules.editor2.row.clear" = "清除值";
-"rules.editor2.row.delete" = "删除条件";
 "rules.editor2.hint.range" = "范围写成「起..止」，例如 100..200。";
 "rules.editor2.hint.date" = "日期写成 年-月-日，例如 2026-01-31。";
 "rules.editor2.hint.dateRange" = "日期范围写成「起..止」，例如 2026-01-01..2026-01-31。";
-"rules.editor2.shortcut.hint" = "⌘S 保存 · Esc 取消 · ⌘⇧N 添加条件 · ⌘⇧A 添加动作";
 "rules.outline.ungrouped" = "未分组";
 "rules.condition.certificate.subject" = "主题";
 "rules.condition.certificate.issuer" = "颁发者";
@@ -1528,9 +1373,6 @@
 "rules.editor2.busy" = "正在处理中，请稍后再试。";
 "rules.editor2.conflictInRulesWindow" = "规则已在其他地方被修改。你的更改仍然保留；请在“规则”窗口中查看最新规则，再回到这里继续或放弃更改。";
 "rules.liveCount.counting" = "正在统计匹配数";
-"rules.card.makeFinal" = "使此动作为最终动作";
-"rules.card.copy" = "复制这个动作";
-"rules.card.delete" = "删除这个动作";
 "rules.card.type" = "动作类型";
 "rules.card.number" = "动作 %ld";
 "rules.card.menuItem.unavailable" = "%@（现在不能选）";
@@ -1547,7 +1389,6 @@
 "rules.preset.body" = "响应正文（可选）";
 "flowAnnotation.mark.sourceExecute" = "Execute · %1$@";
 "ruleOutcome.notApplicableOffline" = "「%1$@」的动作不适用于已抓到的会话，已跳过";
-"rules.execute.summary.title" = "执行完成";
 "rules.execute.summary.cancelled" = "已取消（已写入的改动可以撤销）";
 "rules.execute.summary.rule" = "%1$@：命中 %2$ld 条会话";
 "rules.execute.summary.modified" = "修改了 %1$ld 条会话";
@@ -1564,7 +1405,6 @@
 "flowDetail.execute.undo" = "撤销";
 "flowDetail.execute.showingOriginal" = "正在显示：原始记录";
 "flowDetail.execute.showingModified" = "正在显示：修改层";
-"flowDetail.execute.results.title" = "Execute 结果";
 "executeDiff.title" = "对比";
 "executeDiff.request" = "请求";
 "executeDiff.response" = "响应";
@@ -1576,32 +1416,11 @@
 "executeDiff.header.changed" = "修改 Header %1$@：%2$@ → %3$@";
 "executeDiff.body.changed" = "正文：%1$ld 字节 → %2$ld 字节";
 "executeDiff.response.replaced" = "响应整个换成了规则返回的响应";
-
-"rules.execute.run" = "执行";
-"rules.execute.help" = "对已抓到的会话运行规则；改动写在会话的修改层，原始记录保留，不会重发请求。";
-"rules.execute.window.title" = "执行规则";
-"rules.execute.rules.all" = "所有启用的规则（%1$ld 条）";
-"rules.execute.rules.selected" = "选中的规则（%1$ld 条，不论是否启用）";
-"rules.execute.scope.title" = "会话范围";
-"rules.execute.scope.selected" = "列表中选中的会话（%1$ld 条）";
-"rules.execute.scope.filtered" = "当前筛选结果（%1$ld 条）";
-"rules.execute.scope.all" = "全部会话（%1$ld 条）";
-"rules.execute.start" = "开始执行";
-"rules.execute.cancel" = "取消";
 "rules.execute.close" = "关闭";
-"rules.execute.running" = "正在执行… %1$ld / %2$ld";
-"rules.execute.noRules" = "没有可运行的规则";
-"rules.execute.noFlows" = "没有可运行的会话";
-"rules.execute.undoRun" = "撤销本次执行";
 "rules.execute.undoLast" = "撤销上次执行";
 "rules.execute.undone" = "已撤销 %1$ld 条会话的执行改动";
-
-"rules.outline.column.run" = "执行";
-"rules.outline.run.rule" = "执行这条规则";
 "rules.outline.run.group" = "执行这个分组";
 "flowMenu.execute" = "对此会话执行规则…";
-
-/* R7: import preview */
 "rules.import.groupName" = "导入 · %1$@";
 "rules.import.summary.rules" = "%1$ld 条规则";
 "rules.import.summary.groups" = "%1$ld 个分组";
@@ -1611,12 +1430,8 @@
 "rules.import.warning.breakpointsDisabled" = "有 %1$ld 条含断点的规则将被停用（断点窗口尚不可用）";
 "rules.import.warning.ignoredFiles" = "忽略了 %1$ld 个未被规则使用的文件";
 "rules.import.defaultAssetName" = "未命名文件";
-
-/* R7: import, export, templates, pack errors */
-"rules.import.menu" = "导入…";
 "rules.export.selected" = "导出选中…";
 "rules.export.all" = "导出全部…";
-"rules.template.menu" = "从模板…";
 "rules.template.group" = "模板";
 "rules.import.title" = "导入规则包";
 "rules.import.fileName" = "文件：%1$@";
@@ -1756,12 +1571,10 @@
 "rules.tab.import" = "导入";
 "rules.tab.export" = "导出";
 "rules.tab.deleteSelected" = "删除所选";
-"rules.tab.fromTemplate" = "从模板";
 "rules.tab.empty" = "还没有规则，点击下方按钮添加一条";
 "rules.tab.switch" = "启用规则";
 "rules.row.run" = "执行此规则";
 "rules.row.more" = "更多操作";
-"rules.row.toggle" = "启用此规则";
 "rules.note.title" = "规则备注";
 "rules.note.placeholder" = "写点说明（只自己看得到）";
 "rules.note.save" = "保存";
@@ -1781,13 +1594,10 @@
 "execute.runNow.noFlows" = "没有可执行的会话";
 "rules.builder.matchCount" = "当前列表有 %1$ld 条匹配";
 "rules.builder.stop.lockedReason" = "这是终止动作：在它之后的动作和优先级更低的规则都不会再执行。";
-"rules.builder.name" = "规则名称";
-"rules.builder.nameRequired" = "请填写规则名称";
 "rules.builder.nameRequiredLabel" = "规则名称 *";
 "rules.builder.conditions" = "条件";
 "rules.builder.actions" = "动作";
 "rules.builder.when" = "当";
-"rules.builder.then" = "时，";
 "rules.builder.addCondition" = "添加条件";
 "rules.builder.addAction" = "添加动作";
 "rules.builder.stop" = "停止处理后续规则";
@@ -1828,7 +1638,6 @@
 "settings.https.undecryptedHint" = "没有解密的 HTTPS 主机会列在主窗口来源栏的“未解密”里。";
 "appCommands.showTraffic" = "流量";
 "appCommands.showCompose" = "Compose";
-"appCommands.toggleInspector" = "显示 / 隐藏右侧面板";
 "compose.sections.accessibility" = "请求与响应分区";
 "rules.editor2.occurrence.choice.any" = "不限次数";
 "rules.editor2.occurrence.choice.specific" = "指定次数";
@@ -1845,8 +1654,6 @@
 "rules.builder.matchedAt.completion" = "会话将在完成时匹配。";
 "rules.builder.matchedAt.help" = "规则按条件里最晚才知道的内容决定在哪个阶段判断：只看连接信息时在建立连接时，用到请求内容时在请求阶段，用到响应内容时在响应阶段，用到完整往返信息时在完成时。";
 "rules.builder.nameField.accessibility" = "规则名称，可留空，留空时保存为“未命名规则”";
-
-/* R8F2-T1 */
 "rules.condition.field.cookie" = "Cookie";
 "rules.condition.field.tlsVersion" = "TLS 版本";
 "rules.condition.field.magicString" = "魔法字符串";
@@ -1858,18 +1665,15 @@
 "rules.condition.state.closed" = "已关闭";
 "rules.condition.state.paused" = "已暂停";
 "rules.condition.appProtocol.rpc" = "RPC";
-/* R8F2-T3 */
 "rules.preset.transparentPixel200" = "200 OK（像素）";
 "rules.preset.digestAuth401" = "401 摘要认证";
 "rules.preset.unreachable502" = "502 无法访问服务器";
-/* R8F2-T4 */
 "rules.actionType.magicString" = "魔法字符串";
 "rules.actionType.magicString.hint" = "用于兼容旧版自动响应器规则，新规则不应使用";
 "rules.magicString.placeholder" = "例如 *delay:500、*drop、http://example.com/";
 "rules.magicString.help" = "支持 *drop、*reset、*delay:毫秒、*bpu、*bpafter、*redir:网址、*header:名=值、*CORSPreflightAllow、*ReplyWithTunnel、*exit、http(s):// 网址和 200_SimpleHTML.dat 这类预定义响应名。";
 "rules.issue.invalidMagicString" = "无法识别这个魔法字符串。本地文件请改用“返回文件”动作。";
 "rules.actionSummary.magicString" = "魔法字符串 %1$@";
-/* R8F2-T5 */
 "rules.builder.matchedAt.either" = "会话可能在请求或响应阶段匹配。";
 "rules.editor3.operator.is" = "是";
 "rules.editor3.key.anyHeader" = "任意 Header";
@@ -1906,16 +1710,12 @@
 "rules.condition.certField.subjectCountry" = "使用者国家/地区";
 "rules.condition.certField.subjectOrganization" = "使用者组织";
 "rules.conditionSummary.rowYesNo" = "%1$@：%2$@";
-
-/* R8F2-T6 */
 "rules.card.requestVisibleOnly" = "这条规则在响应阶段匹配，这个请求动作不会发到远端，修改只在本应用中可见。";
-/* R8F2-T7 */
 "rules.editor3.legacyOption" = "%1$@（旧式）";
 "rules.editor3.key.caseSensitive" = "键区分大小写";
 "rules.editor3.date.choose" = "选择日期";
 "rules.editor3.fieldValue" = "%1$@，%2$@";
 "rules.editor3.deprecatedLabel" = "%1$@，已弃用";
-/* R8F2-T8 */
 "rules.markColor.yellowTransparent" = "半透明黄";
 "rules.markColor.fuchsiaTransparent" = "半透明紫红";
 "rules.markColor.redTransparent" = "半透明红";
@@ -1978,7 +1778,6 @@
 "rules.warning.markTextColorNeedsBackground" = "只设置了文字颜色：没有背景色时，这个标记不会显示。";
 "ruleOutcome.requestActionVisibleOnly" = "规则「%1$@」的第 %2$ld 个动作是请求动作，但规则在响应阶段匹配：它只修改了本应用里记录的请求，没有发到服务器。";
 "ruleOutcome.requestActionSkippedAtResponse" = "规则「%1$@」的第 %2$ld 个动作是请求动作，但规则在响应阶段匹配：它无法作用于已记录的请求，已跳过。";
-/* R8F2-T9 */
 "rules.card.fieldLabel" = "%2$@（动作 %1$ld）";
 "rules.card.dragHandle" = "拖动以调整顺序（动作 %1$ld）";
 "rules.card.dragPreview" = "动作 %1$ld：%2$@";
@@ -1994,11 +1793,7 @@
 "rules.card.hint.expanded" = "已展开";
 "rules.card.hint.collapsed" = "已折叠";
 "rules.action.moreOptions" = "更多选项";
-
-/* R8F2-F1 */
 "ruleOutcome.responseAlreadyLocal" = "规则「%1$@」的第 %2$ld 个动作无法替换响应：响应已经由本工具自己生成（例如请求阶段的“返回文件”），已跳过。";
-
-/* R8F3-T1 */
 "rules.defaultTemplate.group.root" = "默认模板";
 "rules.defaultTemplate.group.allowBlock" = "允许与拦截列表";
 "rules.defaultTemplate.group.filters" = "过滤";
@@ -2036,27 +1831,19 @@
 "rules.defaultTemplate.rule.blockCookies" = "拦截 Cookie";
 "rules.defaultTemplate.rule.markLongLivingSessions" = "标记长连接会话";
 "rules.defaultTemplate.rule.markScriptsAndJSON" = "标记脚本与 JSON";
-
-/* R8F3-T4 */
 "rules.fieldSection.request" = "请求";
 "rules.fieldSection.response" = "响应";
 "rules.fieldSection.other" = "其他";
-
-/* R8F3-T8 */
 "rules.editor2.close.saveMessage" = "要保存对“%@”的改动吗？";
 "rules.editor2.close.invalidMessage" = "不保存就关闭？";
 "rules.editor2.close.detail" = "你有未保存的改动，关闭后将丢失。";
 "rules.editor2.close.dontSave" = "不保存";
-
-/* L1-T2 */
 "generalPane.languageChoice.system" = "跟随系统";
 "generalPane.languageRestart.title" = "重启后生效";
 "generalPane.languageRestart.message" = "重新启动 %1$@ 后才会切换界面语言；系统代理的状态保持不变。";
 "generalPane.languageRestart.restartNow" = "立即重启";
 "generalPane.languageRestart.later" = "稍后";
 "appModel.restartFailed" = "无法重新启动：%1$@";
-
-/* L1-F1 */
 "proxyFailure.upstreamProxyUnreachable" = "上游代理 %1$@：%2$@";
 "proxyFailure.upstreamProxyRejected" = "上游代理拒绝了 CONNECT（%1$ld）";
 "proxyFailure.upstreamProxyInvalidResponse" = "上游代理的响应无效";
@@ -2089,7 +1876,6 @@
 "appModel.trust.settingsDetail" = "无法设置证书信任（OSStatus %1$ld）——可能是取消了授权：%2$@";
 "appModel.trust.invalidCertificate" = "证书数据无效";
 "sourceBar.unknownApp" = "未知";
-/* L1-F2 */
 "rules.summary.rewriteBody.request" = "%1$@ → 在请求中将「%2$@」替换为「%3$@」";
 "rules.summary.rewriteBody.response" = "%1$@ → 在响应中将「%2$@」替换为「%3$@」";
 "rules.actionSummary.editHeaders.request" = "修改请求 Header，共 %1$ld 项";
@@ -2101,11 +1887,8 @@
 "rules.actionSummary.rewriteBody.request" = "在请求中将「%1$@」替换为「%2$@」";
 "rules.actionSummary.rewriteBody.response" = "在响应中将「%1$@」替换为「%2$@」";
 "rules.actionSummary.modifyURL.append" = "在 URL 末尾追加 %1$@";
-/* L1-F3 */
 "appModel.restartFailed.notBundle" = "当前不是从应用程序包运行（位置：%1$@）";
 "appModel.restartFailed.helper" = "无法启动重启辅助进程（%1$@）";
-
-/* 0.1.1: phone capture, upstream proxy, root regeneration */
 "appModel.manualUpstream" = "%1$@:%2$@（手动设置）";
 "appModel.manualUpstreamIncomplete" = "手动上游代理未填写完整，当前直连";
 "certificateBlock.regenerateFailed" = "无法删除旧的根证书：%1$@";
@@ -2142,8 +1925,6 @@
 "bypass.syntax" = "每行一个，支持 example.com、*.example.com、192.168.0.0/16 和 <local>。";
 "bypass.reapply" = "系统代理当前已开启：关闭后重新开启系统代理，更改才会生效。";
 "appCommands.installOnPhoneAction" = "在 iPhone / 安卓手机上安装证书…";
-
-/* JWT preview */
 "messagePane.tab.jwt" = "JWT";
 "jwt.notVerified" = "仅解码查看，不校验签名。";
 "jwt.copyToken" = "复制令牌";
@@ -2153,21 +1934,15 @@
 "jwt.notBefore" = "生效时间：%1$@";
 "jwt.expiresAt" = "过期时间：%1$@";
 "jwt.expired" = "已过期：%1$@";
-
-/* HAR import / sessions */
 "appCommands.importHAR" = "打开 HAR / 会话…";
 "harImport.done" = "已从 %2$@ 导入 %1$ld 个请求。";
 "harImport.failed" = "无法打开 %1$@：%2$@";
-
-/* iOS Simulator */
 "appCommands.installOnSimulatorAction" = "安装到 iOS 模拟器";
 "simulator.noneBooted" = "没有正在运行的 iOS 模拟器。请先在 Xcode 或“模拟器”App 中启动一个，再试一次。";
 "simulator.listSeparator" = "、";
 "simulator.installed" = "根证书已安装到：%1$@。模拟器使用这台 Mac 的系统代理，现在就能抓到它的 HTTPS 请求。";
 "simulator.installedTurnOnProxy" = "根证书已安装到：%1$@。再打开系统代理，就能抓到模拟器的 HTTPS 请求。";
 "simulator.failed" = "无法安装到 iOS 模拟器：%1$@";
-
-/* Stream body replacement (SSE / JSON field reassembly) */
 "rules.bodyOperation.streamReplace" = "Stream 替换";
 "rules.bodyOperation.streamReplace.jsonPath" = "JSON 字段路径";
 "rules.bodyOperation.streamReplace.jsonPathPlaceholder" = "JSON 字段路径，如 response.candidates[].content.parts[].text";

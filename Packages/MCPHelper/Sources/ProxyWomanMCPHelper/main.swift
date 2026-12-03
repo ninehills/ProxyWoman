@@ -1,66 +1,36 @@
 import Foundation
 import MCPWire
 
-// proxywoman-mcp: stdio <-> ProxyWoman MCP socket relay. Protocol lines only on stdout; diagnostics on stderr.
-
-private let version = "proxywoman-mcp 1"
-private let usage = """
-    usage: proxywoman-mcp [--handshake <path>] [--version]
-
-    Relays MCP JSON-RPC between stdin/stdout and the running ProxyWoman app.
-    The handshake file is chosen from --handshake, then the PROXYWOMAN_MCP_HANDSHAKE
-    environment variable, then the standard location in Application Support.
-
-    """
-
-private func printError(_ text: String) {
-    FileHandle.standardError.write(Data(text.utf8))
+private let usage = "usage: proxywoman-mcp [--handshake <path>] [--version]\n"
+private func err(_ text: String) { FileHandle.standardError.write(Data(text.utf8)) }
+private func fail(_ msg: String, _ code: Int32) -> Never {
+    err(msg)
+    exit(code)
 }
-
-private func standardHandshakeURL() -> URL? {
-    guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-    else { return nil }
-    return MCPPaths.handshakeURL(in: MCPPaths.standardDirectory(applicationSupport: support, appName: "ProxyWoman"))
-}
-
-// A closed pipe must surface as a write error, not kill the process.
 signal(SIGPIPE, SIG_IGN)
 
-var explicitHandshake: String?
-var arguments = CommandLine.arguments.dropFirst()
-while let argument = arguments.popFirst() {
-    switch argument {
+var explicit: String?, args = CommandLine.arguments.dropFirst()
+while let arg = args.popFirst() {
+    switch arg {
     case "--version":
-        print(version)
+        print("proxywoman-mcp 1")
         exit(0)
     case "--handshake":
-        guard let value = arguments.popFirst(), !value.isEmpty else {
-            printError("proxywoman-mcp: --handshake needs a path\n\(usage)")
-            exit(64)
-        }
-        explicitHandshake = value
-    default:
-        printError("proxywoman-mcp: unknown argument \(argument)\n\(usage)")
-        exit(64)
+        guard let v = args.popFirst(), !v.isEmpty else { fail("proxywoman-mcp: --handshake needs a path\n\(usage)", 64) }
+        explicit = v
+    default: fail("proxywoman-mcp: unknown argument \(arg)\n\(usage)", 64)
     }
 }
 
-let environmentHandshake = ProcessInfo.processInfo.environment["PROXYWOMAN_MCP_HANDSHAKE"]
-let handshakePath: String
-if let explicitHandshake {
-    handshakePath = explicitHandshake
-} else if let environmentHandshake, !environmentHandshake.isEmpty {
-    handshakePath = environmentHandshake
-} else if let standard = standardHandshakeURL() {
-    handshakePath = standard.path
+let envPath = ProcessInfo.processInfo.environment["PROXYWOMAN_MCP_HANDSHAKE"]
+let handshakeURL: URL
+if let explicit {
+    handshakeURL = URL(fileURLWithPath: explicit)
+} else if let envPath, !envPath.isEmpty {
+    handshakeURL = URL(fileURLWithPath: envPath)
+} else if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+    handshakeURL = MCPPaths.handshakeURL(in: MCPPaths.standardDirectory(applicationSupport: support, appName: "ProxyWoman"))
 } else {
-    printError("proxywoman-mcp: cannot locate the Application Support directory\n")
-    exit(1)
+    fail("proxywoman-mcp: cannot locate the Application Support directory\n", 1)
 }
-
-let relay = StdioRelay(
-    handshakeURL: URL(fileURLWithPath: handshakePath),
-    input: STDIN_FILENO,
-    output: STDOUT_FILENO,
-    log: { printError("proxywoman-mcp: \($0)\n") })
-exit(relay.run())
+exit(StdioRelay(handshakeURL: handshakeURL, input: STDIN_FILENO, output: STDOUT_FILENO, log: { err("proxywoman-mcp: \($0)\n") }).run())
