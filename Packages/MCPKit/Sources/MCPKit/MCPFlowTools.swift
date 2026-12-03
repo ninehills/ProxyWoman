@@ -589,11 +589,11 @@ public struct ExportHARTool: MCPTool {
             }
             prepared.append(context.redactor.flow(copy))
         }
-        let data = try HARExporter.export(prepared, creatorName: "ProxyWoman", creatorVersion: app.version) { data, encoding in
+        let data = try HARExporter.export(prepared, creatorName: "ProxyWoman", creatorVersion: app.version, decodeBody: { data, encoding in
             guard !data.isEmpty else { return nil }
             let d = BodyDecoder.decode(data, contentEncoding: encoding, maxOutputBytes: Self.harBudgetBytes + 1)
             return d.error == nil && d.encoding != nil ? d.data : nil
-        }
+        })
         guard data.count <= Self.harBudgetBytes, let doc = String(data: data, encoding: .utf8),
             MCPShared.encodedSize(makeResult(doc, entries: prepared.count, truncated: false, bodiesIncluded: keepBodies)) <= MCPToolRunner.maxResultBytes - 1024
         else { return (nil, anyDropped) }
