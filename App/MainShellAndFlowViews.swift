@@ -447,8 +447,8 @@ struct FlowTableView: NSViewRepresentable {
                 return cell
             case .method, .status:
                 let cell = reused as? FlowBadgeCell ?? FlowBadgeCell(identifier: col.identifier)
-                let badge = col == .method ? StatusBadge(text: flow.method, tone: .neutral) : StatusBadge.of(flow)
-                cell.configure(text: badge.text, tone: badge.tone, font: metrics.badgeFont)
+                let badge = col == .method ? nil : StatusBadge.of(flow)
+                cell.configure(text: badge?.text ?? flow.method, tone: badge?.tone ?? .neutral, font: metrics.badgeFont)
                 return cell
             default:
                 let cell = reused as? FlowTextCell ?? FlowTextCell(identifier: col.identifier, hasImage: col == .app)
