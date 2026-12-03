@@ -573,13 +573,19 @@ public struct ActionDraft: Identifiable, Equatable, Sendable {
             }
             o.kind = kind
         case .modifyQuery:
-            o = buildKeyed(field: ActionField.queryRow, listField: .queryRow(id), empty: .invalidQueryEdit, blank: .invalidQueryEdit, limits: limits, single: { .modifyQuery(QueryEditAction(operations: [$0.queryEdit()])) }, whole: .modifyQuery(QueryEditAction(operations: keyedRows.map { $0.queryEdit() })))
+            o = buildKeyed(
+                field: ActionField.queryRow, listField: .queryRow(id), empty: .invalidQueryEdit, blank: .invalidQueryEdit, limits: limits,
+                single: { .modifyQuery(QueryEditAction(operations: [$0.queryEdit()])) }, whole: .modifyQuery(QueryEditAction(operations: keyedRows.map { $0.queryEdit() })))
         case .editRequestHeaders, .editResponseHeaders:
             let d: HTTPMessageDirection = type == .editRequestHeaders ? .request : .response
-            o = buildKeyed(field: ActionField.headerRow, listField: .headerRow(id), empty: .required, blank: .headerNameInvalid, limits: limits, single: { .editHeaders(direction: d, operations: [$0.headerEdit()]) }, whole: .editHeaders(direction: d, operations: keyedRows.map { $0.headerEdit() }))
+            o = buildKeyed(
+                field: ActionField.headerRow, listField: .headerRow(id), empty: .required, blank: .headerNameInvalid, limits: limits,
+                single: { .editHeaders(direction: d, operations: [$0.headerEdit()]) }, whole: .editHeaders(direction: d, operations: keyedRows.map { $0.headerEdit() }))
         case .editRequestCookies, .editResponseCookies:
             let d: HTTPMessageDirection = type == .editRequestCookies ? .request : .response
-            o = buildKeyed(field: ActionField.cookieRow, listField: .cookieRow(id), empty: .invalidCookieEdit, blank: .invalidCookieEdit, limits: limits, single: { .editCookies(direction: d, operations: [$0.cookieEdit()]) }, whole: .editCookies(direction: d, operations: keyedRows.map { $0.cookieEdit() }))
+            o = buildKeyed(
+                field: ActionField.cookieRow, listField: .cookieRow(id), empty: .invalidCookieEdit, blank: .invalidCookieEdit, limits: limits,
+                single: { .editCookies(direction: d, operations: [$0.cookieEdit()]) }, whole: .editCookies(direction: d, operations: keyedRows.map { $0.cookieEdit() }))
         case .rewriteRequestBody, .rewriteResponseBody: o = buildBody(type == .rewriteRequestBody ? .request : .response, limits)
         case .mapRemote: o = buildMapRemote(limits)
         case .requestBreakpoint, .responseBreakpoint: o.kind = .breakpoint(direction: type == .requestBreakpoint ? .request : .response, mode: breakpointMode)

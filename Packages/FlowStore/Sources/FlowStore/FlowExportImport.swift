@@ -25,7 +25,11 @@ func makeISOJSONEncoder(outputFormatting: JSONEncoder.OutputFormatting = []) -> 
 }
 
 public enum HARExporter {
-    public static func export(_ flows: [Flow], creatorName: String, creatorVersion: String, webSocketSummaryForFlow: (Flow) -> WebSocketHARSummary? = { _ in nil }, includeHidden: Bool = false, decodeBody: (_ data: Data, _ contentEncoding: String?) -> Data? = { _, _ in nil }) throws -> Data {
+    public static func export(
+        _ flows: [Flow], creatorName: String, creatorVersion: String,
+        webSocketSummaryForFlow: (Flow) -> WebSocketHARSummary? = { _ in nil },
+        includeHidden: Bool = false, decodeBody: (_ data: Data, _ contentEncoding: String?) -> Data? = { _, _ in nil }
+    ) throws -> Data {
         let entries = flows.filter { (includeHidden || !$0.isHidden) && $0.method != "CONNECT" && $0.state != .tunnel }.map { entry(for: $0, webSocket: webSocketSummaryForFlow($0), decodeBody: decodeBody) }
         return try makeISOJSONEncoder(outputFormatting: [.prettyPrinted, .sortedKeys]).encode(jsonObj(("log", jsonObj(("version", "1.2"), ("creator", jsonObj(("name", creatorName), ("version", creatorVersion))), ("entries", entries)))))
     }
@@ -47,19 +51,32 @@ public enum HARExporter {
         let respLoaded = loadBody(hasSnaps ? respSnap?.body : nil, fallback: hasSnaps ? nil : flow.responseBody)
         if hasSnaps, respLoaded.failed, let respSnap { unreadable.insert(respSnap.boundary) }
         let decoded = respHeaders.value(for: "content-encoding").flatMap { decodeBody(respLoaded.data, $0) }, body = decoded ?? respLoaded.data, text = String(data: body, encoding: .utf8)
+        let contentJSON = jsonObj(
+            ("size", body.count), ("mimeType", respHeaders.value(for: "content-type") ?? ""),
+            ("text", text ?? body.base64EncodedString()), ("compression", decoded.map { respLoaded.data.count - $0.count }),
+            ("encoding", text == nil ? "base64" : nil), ("comment", respLoaded.failed ? "body unreadable" : nil))
         let respJSON = jsonObj(
             ("status", hasSnaps ? (respSnap?.status ?? 0) : (flow.statusCode ?? 0)), ("statusText", hasSnaps ? (respSnap?.reason ?? "") : (flow.statusReason ?? "")),
             ("httpVersion", (hasSnaps ? respSnap?.wireVersion : flow.transport.downstreamResponse)?.rawValue ?? ""),
             ("cookies", MessageParsing.responseCookies(respHeaders).map { HeaderField(name: $0.name, value: $0.value) }), ("headers", respHeaders),
-            ("content", jsonObj(("size", body.count), ("mimeType", respHeaders.value(for: "content-type") ?? ""), ("text", text ?? body.base64EncodedString()), ("compression", decoded.map { respLoaded.data.count - $0.count }), ("encoding", text == nil ? "base64" : nil), ("comment", respLoaded.failed ? "body unreadable" : nil))),
-            ("redirectURL", respHeaders.value(for: "location") ?? ""), ("headersSize", -1), ("bodySize", hasSnaps ? Int(clamping: respSnap?.observedBytes ?? 0) : respLoaded.data.count))
+            ("content", contentJSON), ("redirectURL", respHeaders.value(for: "location") ?? ""), ("headersSize", -1),
+            ("bodySize", hasSnaps ? Int(clamping: respSnap?.observedBytes ?? 0) : respLoaded.data.count))
         let boundaries: [String: [String: JSONBox]]? = hasSnaps ? Dictionary(uniqueKeysWithValues: flow.messages.map { k, s in
-            (k.rawValue, jsonObj(("wireVersion", s.wireVersion), ("streamID", s.streamID), ("transferState", s.transferState), ("bodyState", s.bodyState), ("observedBytes", s.observedBytes), ("bodyBytes", s.body?.count), ("method", s.target?.method), ("url", s.target?.url), ("status", s.status), ("trailers", s.trailers.isEmpty ? nil : s.trailers), ("bodyReadFailed", unreadable.contains(k) ? true : nil)))
+            (k.rawValue, jsonObj(
+                ("wireVersion", s.wireVersion), ("streamID", s.streamID), ("transferState", s.transferState),
+                ("bodyState", s.bodyState), ("observedBytes", s.observedBytes), ("bodyBytes", s.body?.count),
+                ("method", s.target?.method), ("url", s.target?.url), ("status", s.status),
+                ("trailers", s.trailers.isEmpty ? nil : s.trailers), ("bodyReadFailed", unreadable.contains(k) ? true : nil)))
         }) : nil
+        let ext = jsonObj(
+            ("upstreamRequestVersion", flow.transport.upstreamRequest), ("upstreamResponseVersion", flow.transport.upstreamResponse),
+            ("downstreamStreamID", flow.transport.downstreamStreamID), ("upstreamStreamID", flow.transport.upstreamStreamID),
+            ("requestTrailers", flow.requestTrailers), ("responseTrailers", flow.responseTrailers),
+            ("provenance", provenanceJSON(flow.provenance, execute: flow)), ("boundaries", boundaries), ("mark", flow.displayMark.map(markJSON)))
         return jsonObj(
-            ("startedDateTime", utcISOStyle.format(flow.startedAt)), ("time", time), ("request", reqJSON), ("response", respJSON), ("cache", [String: JSONBox]()), ("timings", jsonObj(("send", 0.0), ("wait", time), ("receive", 0.0))),
-            ("_proxywoman", jsonObj(("upstreamRequestVersion", flow.transport.upstreamRequest), ("upstreamResponseVersion", flow.transport.upstreamResponse), ("downstreamStreamID", flow.transport.downstreamStreamID), ("upstreamStreamID", flow.transport.upstreamStreamID), ("requestTrailers", flow.requestTrailers), ("responseTrailers", flow.responseTrailers), ("provenance", provenanceJSON(flow.provenance, execute: flow)), ("boundaries", boundaries), ("mark", flow.displayMark.map(markJSON)))),
-            ("_proxywomanWebSocket", webSocket), ("comment", flow.comment))
+            ("startedDateTime", utcISOStyle.format(flow.startedAt)), ("time", time), ("request", reqJSON), ("response", respJSON),
+            ("cache", [String: JSONBox]()), ("timings", jsonObj(("send", 0.0), ("wait", time), ("receive", 0.0))),
+            ("_proxywoman", ext), ("_proxywomanWebSocket", webSocket), ("comment", flow.comment))
     }
     private static func markJSON(_ mark: FlowMark) -> [String: JSONBox] {
         let (src, runID, ruleID, ruleName): (String, String?, String?, String?) = switch mark.source {
@@ -80,7 +97,10 @@ public enum HARExporter {
             ("ruleRevision", m?.revision), ("ruleIDs", m?.ruleIDs.map(\.uuidString)), ("ruleMatchTotal", m?.total), ("ruleMatchOmitted", m?.omitted),
             ("ruleOutcomes", m?.outcomes.map { jsonObj(("ruleID", $0.ruleID.uuidString), ("code", $0.code.rawValue)) }),
             ("generatedResponse", value.generatedResponse.map { jsonObj(("assetID", $0.assetID?.uuidString), ("size", $0.size)) }), ("rulesDisabled", value.rulesDisabled ? true : nil),
-            ("trafficTools", value.tools.isEmpty ? nil : jsonObj(("blockedByEntry", value.tools.blockedByEntry?.uuidString), ("noCaching", value.tools.noCaching ? true : nil), ("networkCondition", value.tools.networkCondition), ("repeatRunID", value.tools.repeatRun?.runID.uuidString), ("repeatIndex", value.tools.repeatRun?.index), ("repeatTotal", value.tools.repeatRun?.total))))
+            ("trafficTools", value.tools.isEmpty ? nil : jsonObj(
+                ("blockedByEntry", value.tools.blockedByEntry?.uuidString), ("noCaching", value.tools.noCaching ? true : nil),
+                ("networkCondition", value.tools.networkCondition), ("repeatRunID", value.tools.repeatRun?.runID.uuidString),
+                ("repeatIndex", value.tools.repeatRun?.index), ("repeatTotal", value.tools.repeatRun?.total))))
     }
     private static func loadBody(_ slice: HTTPBodySlice?, fallback ref: BodyRef?) -> (data: Data, failed: Bool) {
         do { return (try slice.map { $0.count > 0 ? try $0.load() : Data() } ?? (try ref?.load() ?? Data()), false) }

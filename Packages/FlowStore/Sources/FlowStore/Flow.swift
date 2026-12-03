@@ -179,7 +179,12 @@ public struct HTTPTransportMetadata: Sendable, Equatable {
     public var downstreamRequest, downstreamResponse, upstreamRequest, upstreamResponse: HTTPWireVersion?
     public var downstreamStreamID, upstreamStreamID: Int?
     public var downstreamTLSVersion, upstreamTLSVersion: String?
-    public init(downstreamRequest: HTTPWireVersion? = nil, downstreamResponse: HTTPWireVersion? = nil, upstreamRequest: HTTPWireVersion? = nil, upstreamResponse: HTTPWireVersion? = nil, downstreamStreamID: Int? = nil, upstreamStreamID: Int? = nil, downstreamTLSVersion: String? = nil, upstreamTLSVersion: String? = nil) {
+    public init(
+        downstreamRequest: HTTPWireVersion? = nil, downstreamResponse: HTTPWireVersion? = nil,
+        upstreamRequest: HTTPWireVersion? = nil, upstreamResponse: HTTPWireVersion? = nil,
+        downstreamStreamID: Int? = nil, upstreamStreamID: Int? = nil,
+        downstreamTLSVersion: String? = nil, upstreamTLSVersion: String? = nil
+    ) {
         (self.downstreamRequest, self.downstreamResponse, self.upstreamRequest, self.upstreamResponse) = (downstreamRequest, downstreamResponse, upstreamRequest, upstreamResponse)
         (self.downstreamStreamID, self.upstreamStreamID, self.downstreamTLSVersion, self.upstreamTLSVersion) = (downstreamStreamID, upstreamStreamID, downstreamTLSVersion, upstreamTLSVersion)
     }
@@ -218,7 +223,11 @@ public struct HTTPMessageSnapshot: Sendable, Equatable {
     public var bodyState: HTTPBodyState
     public var observedBytes: UInt64
     public var transferState: HTTPTransferState
-    public init(boundary: HTTPMessageBoundary, head: HTTPMessageHead, trailers: [HeaderField] = [], wireVersion: HTTPWireVersion? = nil, streamID: Int? = nil, body: HTTPBodySlice? = nil, bodyState: HTTPBodyState = .pending, observedBytes: UInt64 = 0, transferState: HTTPTransferState = .observed) {
+    public init(
+        boundary: HTTPMessageBoundary, head: HTTPMessageHead, trailers: [HeaderField] = [],
+        wireVersion: HTTPWireVersion? = nil, streamID: Int? = nil, body: HTTPBodySlice? = nil,
+        bodyState: HTTPBodyState = .pending, observedBytes: UInt64 = 0, transferState: HTTPTransferState = .observed
+    ) {
         (self.boundary, self.head, self.trailers, self.wireVersion, self.streamID) = (boundary, head, trailers, wireVersion, streamID)
         (self.body, self.bodyState, self.observedBytes, self.transferState) = (body, bodyState, observedBytes, transferState)
     }
@@ -235,7 +244,13 @@ public struct CertificateSummary: Sendable, Equatable, Hashable {
     public var version: Int?
     public var subjectAlternativeNames: [String]
     public var isTrusted: Bool?
-    public init(subject: String, issuer: String, serialNumber: String, sha256Fingerprint: String, notBefore: Date, notAfter: Date, version: Int? = nil, sha1Fingerprint: String = "", issuerCommonName: String = "", issuerOrganization: String = "", issuerCountry: String = "", subjectCommonName: String = "", subjectOrganization: String = "", subjectCountry: String = "", subjectAlternativeNames: [String] = [], publicKey: String = "", signature: String = "", isTrusted: Bool? = nil) {
+    public init(
+        subject: String, issuer: String, serialNumber: String, sha256Fingerprint: String, notBefore: Date, notAfter: Date,
+        version: Int? = nil, sha1Fingerprint: String = "", issuerCommonName: String = "", issuerOrganization: String = "",
+        issuerCountry: String = "", subjectCommonName: String = "", subjectOrganization: String = "",
+        subjectCountry: String = "", subjectAlternativeNames: [String] = [], publicKey: String = "",
+        signature: String = "", isTrusted: Bool? = nil
+    ) {
         (self.subject, self.issuer, self.serialNumber, self.sha256Fingerprint, self.notBefore, self.notAfter) = (subject, issuer, serialNumber, sha256Fingerprint, notBefore, notAfter)
         (self.version, self.sha1Fingerprint, self.issuerCommonName, self.issuerOrganization, self.issuerCountry) = (version, sha1Fingerprint, issuerCommonName, issuerOrganization, issuerCountry)
         (self.subjectCommonName, self.subjectOrganization, self.subjectCountry, self.subjectAlternativeNames) = (subjectCommonName, subjectOrganization, subjectCountry, subjectAlternativeNames)

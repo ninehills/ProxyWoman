@@ -332,7 +332,8 @@ extension FlowStore {
             s.webSockets.invalidateExportRow(event, token: session.token, reason: .evicted)
             session.mark(event.payloads, phase: .retiring)
             session.events[event.metadata.id] = nil
-            (session.payloadBytes, s.webSockets.retainedEventCount, session.evictedThrough, session.summary.firstAvailableEventID) = (session.payloadBytes - event.payloadBytes, s.webSockets.retainedEventCount - 1, max(session.evictedThrough ?? 0, event.metadata.id), session.events.firstID)
+            (session.payloadBytes, s.webSockets.retainedEventCount, session.evictedThrough, session.summary.firstAvailableEventID) =
+                (session.payloadBytes - event.payloadBytes, s.webSockets.retainedEventCount - 1, max(session.evictedThrough ?? 0, event.metadata.id), session.events.firstID)
             session.summary.addDroppedEvents(1, direction: event.metadata.direction)
             s.webSockets.changed(session)
             cleanup.add(payloads: event.payloads.values)
@@ -413,7 +414,9 @@ extension FlowStore {
                 session.mark(event.payloads, phase: .completed)
             }
             if session.ended.count == 2 {
-                (session.summary.closedAt, session.summary.lifecycle, ws.lifecycleRevision) = (transport.at, session.summary.clientToServer.completedClose && session.summary.serverToClient.completedClose ? .transportClosed : .transportEndedWithoutClose, ws.lifecycleRevision &+ 1)
+                let bothClosed = session.summary.clientToServer.completedClose && session.summary.serverToClient.completedClose
+                (session.summary.closedAt, session.summary.lifecycle, ws.lifecycleRevision) =
+                    (transport.at, bothClosed ? .transportClosed : .transportEndedWithoutClose, ws.lifecycleRevision &+ 1)
                 retireObservation(of: session, invokeCancellation: true, into: &cleanup)
             }
             return true
@@ -437,18 +440,34 @@ extension FlowStore {
                 if descending { rows.reverse() }
             }
             let missing = descending ? (session.evictedThrough.map { e in (rows.first?.id ?? cursor).map { e < $0 } ?? true } ?? false) : (session.evictedThrough.map { cursor == nil || cursor! < $0 } ?? false)
-            return WebSocketPage(rows: rows, summary: session.summary, generation: s.webSockets.generation, revision: s.webSockets.revision, firstAvailableEventID: session.summary.firstAvailableEventID, nextCursor: descending ? rows.first?.id : rows.last?.id, missingBeforeCursor: missing)
+            return WebSocketPage(
+                rows: rows, summary: session.summary, generation: s.webSockets.generation, revision: s.webSockets.revision,
+                firstAvailableEventID: session.summary.firstAvailableEventID,
+                nextCursor: descending ? rows.first?.id : rows.last?.id, missingBeforeCursor: missing)
         }
     }
-    public func webSocketPayload(token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, maxBytes: Int) -> WebSocketPayloadSnapshot? { payloadSnapshot(token: token, eventID: eventID, kind: kind, offset: 0, maxBytes: maxBytes, expectedRevision: nil) }
-    public func webSocketPayloadChunk(token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, offset: Int, maxBytes: Int, expectedRevision: UInt64) -> WebSocketPayloadSnapshot? { payloadSnapshot(token: token, eventID: eventID, kind: kind, offset: offset, maxBytes: maxBytes, expectedRevision: expectedRevision) }
-    private func payloadSnapshot(token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, offset: Int, maxBytes: Int, expectedRevision: UInt64?) -> WebSocketPayloadSnapshot? {
+    public func webSocketPayload(token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, maxBytes: Int) -> WebSocketPayloadSnapshot? {
+        payloadSnapshot(token: token, eventID: eventID, kind: kind, offset: 0, maxBytes: maxBytes, expectedRevision: nil)
+    }
+    public func webSocketPayloadChunk(
+        token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
+        offset: Int, maxBytes: Int, expectedRevision: UInt64
+    ) -> WebSocketPayloadSnapshot? {
+        payloadSnapshot(token: token, eventID: eventID, kind: kind, offset: offset, maxBytes: maxBytes, expectedRevision: expectedRevision)
+    }
+    private func payloadSnapshot(
+        token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
+        offset: Int, maxBytes: Int, expectedRevision: UInt64?
+    ) -> WebSocketPayloadSnapshot? {
         let limit = max(0, min(maxBytes, min(262_144, webSocketLimits.readerPayloadBytes)))
         guard offset >= 0 else { return nil }
         return state.withLock { s in
             guard let event = s.webSockets.session(token)?.events[eventID], expectedRevision == nil || event.metadata.revision == expectedRevision,
                   let payload = event.payloads[kind], let copied = payload.cell.copyBytes(offset: offset, maxBytes: limit) else { return nil }
-            return WebSocketPayloadSnapshot(bytes: copied.bytes, token: token, eventID: eventID, revision: event.metadata.revision, totalRetainedBytes: copied.total, offset: offset, complete: payload.complete, truncated: payload.truncated, utf8: event.metadata.utf8)
+            return WebSocketPayloadSnapshot(
+                bytes: copied.bytes, token: token, eventID: eventID, revision: event.metadata.revision,
+                totalRetainedBytes: copied.total, offset: offset, complete: payload.complete,
+                truncated: payload.truncated, utf8: event.metadata.utf8)
         }
     }
     public func webSocketChanges() -> AsyncStream<WebSocketInvalidation> {

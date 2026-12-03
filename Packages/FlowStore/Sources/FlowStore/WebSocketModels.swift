@@ -115,7 +115,14 @@ public struct WebSocketHandshake: Sendable, Equatable, Codable {
     public var offeredProtocols, offeredExtensions, selectedExtensions: [String]
     public var assessment: WebSocketHandshakeStatus
     public var diagnostics: [WebSocketDiagnostic]
-    public init(requestMethod: String = "GET", version: String = "HTTP/1.1", requestHeaders: [HeaderField] = [], responseHeaders: [HeaderField] = [], responseStatus: Int = 101, offeredProtocols: [String] = [], selectedProtocol: String? = nil, offeredExtensions: [String] = [], selectedExtensions: [String] = [], assessment: WebSocketHandshakeStatus = .verified, diagnostics: [WebSocketDiagnostic] = [], requestURI: String? = nil) {
+    public init(
+        requestMethod: String = "GET", version: String = "HTTP/1.1",
+        requestHeaders: [HeaderField] = [], responseHeaders: [HeaderField] = [], responseStatus: Int = 101,
+        offeredProtocols: [String] = [], selectedProtocol: String? = nil,
+        offeredExtensions: [String] = [], selectedExtensions: [String] = [],
+        assessment: WebSocketHandshakeStatus = .verified, diagnostics: [WebSocketDiagnostic] = [],
+        requestURI: String? = nil
+    ) {
         (self.requestURI, self.requestMethod, self.version, self.responseStatus, self.requestHeaders, self.responseHeaders) = (requestURI, requestMethod, version, responseStatus, requestHeaders, responseHeaders)
         (self.offeredProtocols, self.selectedProtocol, self.offeredExtensions, self.selectedExtensions, self.assessment, self.diagnostics) = (offeredProtocols, selectedProtocol, offeredExtensions, selectedExtensions, assessment, diagnostics)
     }

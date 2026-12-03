@@ -30,9 +30,18 @@ public final class FlowStore: Sendable {
     let bodies = HTTPBodyRegistry(), state = OSAllocatedUnfairLock(initialState: State())
     public let webSocketLimits: WebSocketLimits
     public let webSocketBudget: WebSocketMemoryBudget
-    public init(bodyDirectory: URL, batchInterval: Duration = .milliseconds(100), maxFlows: Int = FlowStore.defaultMaxFlows, maxSpilledBytes: Int = FlowStore.defaultMaxSpilledBytes, maxCapturedBodyBytes: Int = BodyCapture.defaultMaxCapturedBytes, maxResidentBodyBytes: Int = FlowStore.defaultMaxResidentBodyBytes, maxActiveBodyBytes: Int = FlowStore.defaultMaxActiveBodyBytes, webSocketLimits: WebSocketLimits = .init()) {
-        (self.webSocketLimits, self.webSocketBudget, self.bodyDirectory, self.batchInterval) = (webSocketLimits, WebSocketMemoryBudget(limits: webSocketLimits), bodyDirectory, batchInterval)
-        (self.maxFlows, self.maxSpilledBytes, self.maxCapturedBodyBytes, self.maxResidentBodyBytes, self.activeBodyBudget) = (max(0, maxFlows), max(0, maxSpilledBytes), maxCapturedBodyBytes, max(0, maxResidentBodyBytes), BodyMemoryBudget(limit: maxActiveBodyBytes))
+    public init(
+        bodyDirectory: URL, batchInterval: Duration = .milliseconds(100),
+        maxFlows: Int = FlowStore.defaultMaxFlows, maxSpilledBytes: Int = FlowStore.defaultMaxSpilledBytes,
+        maxCapturedBodyBytes: Int = BodyCapture.defaultMaxCapturedBytes,
+        maxResidentBodyBytes: Int = FlowStore.defaultMaxResidentBodyBytes,
+        maxActiveBodyBytes: Int = FlowStore.defaultMaxActiveBodyBytes,
+        webSocketLimits: WebSocketLimits = .init()
+    ) {
+        (self.webSocketLimits, self.webSocketBudget, self.bodyDirectory, self.batchInterval) =
+            (webSocketLimits, WebSocketMemoryBudget(limits: webSocketLimits), bodyDirectory, batchInterval)
+        (self.maxFlows, self.maxSpilledBytes, self.maxCapturedBodyBytes, self.maxResidentBodyBytes, self.activeBodyBudget) =
+            (max(0, maxFlows), max(0, maxSpilledBytes), maxCapturedBodyBytes, max(0, maxResidentBodyBytes), BodyMemoryBudget(limit: maxActiveBodyBytes))
     }
     deinit {
         let (sessions, wsSub, sub) = state.withLock { s in

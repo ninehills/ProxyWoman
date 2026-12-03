@@ -110,7 +110,10 @@ extension FlowStore {
                 selectedRow = WebSocketExportRow(row, cutoff: cutoff)
             } else {
                 let eligible = session.events.values.reduce(UInt64(0)) { $0 + ($1.metadata.isCaptureTerminal ? 1 : 0) }, retained = UInt64(session.events.count)
-                cutoff = WebSocketExportCutoff(token: token, revision: s.webSockets.revision, eventID: session.highestEventID, retainedAtCutoff: retained, eligibleAtCutoff: eligible, omittedAtCutoff: retained - eligible, firstAvailableEventID: session.summary.firstAvailableEventID, priorEvictionObserved: session.evictedThrough != nil)
+                cutoff = WebSocketExportCutoff(
+                    token: token, revision: s.webSockets.revision, eventID: session.highestEventID,
+                    retainedAtCutoff: retained, eligibleAtCutoff: eligible, omittedAtCutoff: retained - eligible,
+                    firstAvailableEventID: session.summary.firstAvailableEventID, priorEvictionObserved: session.evictedThrough != nil)
                 guard !session.events.values.contains(where: { $0.exportEligible(cutoff) && $0.pendingExportRevocations != 0 }) else { throw WebSocketExportFailure(.payloadUnavailable) }
             }
             let core = WebSocketExportCore(cutoff: cutoff, session: session, charge: charge, selected: selected.map { ($0.eventID, $0.kind) })
@@ -182,7 +185,10 @@ extension FlowStore {
             let unknown = unknownCounts.keys.sorted { $0.rawValue < $1.rawValue }.map { WebSocketExportUnknown(cause: $0, unknownIDCount: unknownCounts[$0]!) }
             let status: WebSocketExportStatus = core.reason?.cancels == true ? .cancelled
                 : (io || missing > 0 || core.cutoff.omittedAtCutoff > 0 || core.cutoff.priorEvictionObserved || core.reason != nil ? .partial : .complete)
-            return WebSocketExportResult(status: status, cutoff: core.cutoff, exported: core.exported, omittedAtCutoff: core.cutoff.omittedAtCutoff, missing: missing, trailerWritten: trailer, lowerBound: false, rangesComplete: unknown.isEmpty, evidence: evidence, unknown: unknown)
+            return WebSocketExportResult(
+                status: status, cutoff: core.cutoff, exported: core.exported, omittedAtCutoff: core.cutoff.omittedAtCutoff,
+                missing: missing, trailerWritten: trailer, lowerBound: false, rangesComplete: unknown.isEmpty,
+                evidence: evidence, unknown: unknown)
         }
     }
 }
@@ -208,20 +214,44 @@ enum WebSocketExportStage: Sendable { case manifest, metadata, application, wire
 typealias WebSocketExportProbe = @Sendable (WebSocketExportStage) -> Void
 
 public enum WebSocketJSONLExporter {
-    public static func export(store: FlowStore, token: WebSocketSessionToken, to url: URL) async throws -> WebSocketExportResult { try await WebSocketJSONLWriter.runExport(store: store, token: token, url: url) { w, _ in try await w.run() } }
-    static func export(store: FlowStore, token: WebSocketSessionToken, sink: any WebSocketExportSink, probe: WebSocketExportProbe? = nil) async throws -> WebSocketExportResult { try await WebSocketJSONLWriter.runExport(store: store, token: token, sink: sink, probe: probe) { w, _ in try await w.run() } }
+    public static func export(store: FlowStore, token: WebSocketSessionToken, to url: URL) async throws -> WebSocketExportResult {
+        try await WebSocketJSONLWriter.runExport(store: store, token: token, url: url) { w, _ in try await w.run() }
+    }
+    static func export(
+        store: FlowStore, token: WebSocketSessionToken, sink: any WebSocketExportSink, probe: WebSocketExportProbe? = nil
+    ) async throws -> WebSocketExportResult {
+        try await WebSocketJSONLWriter.runExport(store: store, token: token, sink: sink, probe: probe) { w, _ in try await w.run() }
+    }
 }
 public enum WebSocketPayloadExporter {
-    public static func save(store: FlowStore, token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, expectedRevision: UInt64, to url: URL) async throws -> WebSocketPayloadSaveResult { try await WebSocketJSONLWriter.runExport(store: store, token: token, selected: (eventID, expectedRevision, kind), url: url) { try await $0.runRaw($1!) } }
-    static func save(store: FlowStore, token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind, expectedRevision: UInt64, sink: any WebSocketExportSink, probe: WebSocketExportProbe? = nil) async throws -> WebSocketPayloadSaveResult { try await WebSocketJSONLWriter.runExport(store: store, token: token, selected: (eventID, expectedRevision, kind), sink: sink, probe: probe) { try await $0.runRaw($1!) } }
+    public static func save(
+        store: FlowStore, token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
+        expectedRevision: UInt64, to url: URL
+    ) async throws -> WebSocketPayloadSaveResult {
+        try await WebSocketJSONLWriter.runExport(store: store, token: token, selected: (eventID, expectedRevision, kind), url: url) { try await $0.runRaw($1!) }
+    }
+    static func save(
+        store: FlowStore, token: WebSocketSessionToken, eventID: UInt64, kind: WebSocketPayloadKind,
+        expectedRevision: UInt64, sink: any WebSocketExportSink, probe: WebSocketExportProbe? = nil
+    ) async throws -> WebSocketPayloadSaveResult {
+        try await WebSocketJSONLWriter.runExport(store: store, token: token, selected: (eventID, expectedRevision, kind), sink: sink, probe: probe) { try await $0.runRaw($1!) }
+    }
 }
 
 private final class WebSocketJSONLWriter {
-    let store: FlowStore, core: WebSocketExportCore, sink: any WebSocketExportSink, probe: WebSocketExportProbe?, encoder = makeISOJSONEncoder(outputFormatting: [.withoutEscapingSlashes])
-    var buffer = Data(capacity: 32_768), offset: UInt64 = 0, lineStart: UInt64 = 0, row: WebSocketExportRow?, trailerWritten = false, revokedEndAttempted = false
+    let store: FlowStore, core: WebSocketExportCore, sink: any WebSocketExportSink, probe: WebSocketExportProbe?
+    let encoder = makeISOJSONEncoder(outputFormatting: [.withoutEscapingSlashes])
+    var buffer = Data(capacity: 32_768), offset: UInt64 = 0, lineStart: UInt64 = 0
+    var row: WebSocketExportRow?, trailerWritten = false, revokedEndAttempted = false
     var readerChunkLimit: Int { min(262_144, store.webSocketLimits.readerPayloadBytes) }
-    init(store: FlowStore, core: WebSocketExportCore, sink: any WebSocketExportSink, probe: WebSocketExportProbe?) { (self.store, self.core, self.sink, self.probe) = (store, core, sink, probe) }
-    static func runExport<R>(store: FlowStore, token: WebSocketSessionToken, selected: (UInt64, UInt64, WebSocketPayloadKind)? = nil, url: URL? = nil, sink provided: (any WebSocketExportSink)? = nil, probe: WebSocketExportProbe? = nil, body: (WebSocketJSONLWriter, WebSocketExportRow?) async throws -> R) async throws -> R {
+    init(store: FlowStore, core: WebSocketExportCore, sink: any WebSocketExportSink, probe: WebSocketExportProbe?) {
+        (self.store, self.core, self.sink, self.probe) = (store, core, sink, probe)
+    }
+    static func runExport<R>(
+        store: FlowStore, token: WebSocketSessionToken, selected: (UInt64, UInt64, WebSocketPayloadKind)? = nil,
+        url: URL? = nil, sink provided: (any WebSocketExportSink)? = nil, probe: WebSocketExportProbe? = nil,
+        body: (WebSocketJSONLWriter, WebSocketExportRow?) async throws -> R
+    ) async throws -> R {
         let (core, selectedRow): (WebSocketExportCore, WebSocketExportRow?)
         do { (core, selectedRow) = try store.beginWebSocketExport(token: token, selected: selected) } catch {
             try? provided?.close()
@@ -295,13 +325,29 @@ private final class WebSocketJSONLWriter {
         try stage(.manifest)
         let c = core.cutoff, s = core.summary, h = s.handshake, p = s.pausedIntervals
         func dir(_ d: WebSocketDirectionSummary) -> [String: JSONBox] {
-            jsonObj(("capture", d.capture), ("wireBytes", d.wireBytes), ("applicationBytes", d.applicationBytes), ("droppedEvents", d.droppedEvents), ("completedClose", d.completedClose), ("closeCode", JSONBox.nullable(d.closeCode)), ("diagnostics", d.diagnostic.map { [$0] } ?? []))
+            jsonObj(
+                ("capture", d.capture), ("wireBytes", d.wireBytes), ("applicationBytes", d.applicationBytes),
+                ("droppedEvents", d.droppedEvents), ("completedClose", d.completedClose),
+                ("closeCode", JSONBox.nullable(d.closeCode)), ("diagnostics", d.diagnostic.map { [$0] } ?? []))
         }
+        let paused = jsonObj(
+            ("totalCount", p.totalCount), ("firstStartedAt", JSONBox.nullable(p.firstStartedAt)),
+            ("lastEndedAt", JSONBox.nullable(p.lastEndedAt)), ("currentStartedAt", JSONBox.nullable(p.currentStartedAt)))
+        let session = jsonObj(
+            ("flowID", c.token.flowID), ("sessionID", c.token.sessionID.uuidString), ("generation", c.token.generation),
+            ("lifecycle", s.lifecycle), ("openedAt", JSONBox.nullable(s.openedAt)), ("closedAt", JSONBox.nullable(s.closedAt)),
+            ("lowerBound", s.lowerBound), ("clientToServer", dir(s.clientToServer)),
+            ("serverToClient", dir(s.serverToClient)), ("pausedIntervals", paused))
+        let cutoff = jsonObj(
+            ("revision", c.revision), ("eventID", c.eventID), ("firstAvailableEventID", JSONBox.nullable(c.firstAvailableEventID)),
+            ("retainedAtCutoff", c.retainedAtCutoff), ("eligibleAtCutoff", c.eligibleAtCutoff),
+            ("omittedAtCutoff", c.omittedAtCutoff), ("priorEvictionObserved", c.priorEvictionObserved))
         try writeOpenObject(jsonObj(
-            ("schemaVersion", 1), ("type", "manifest"),
-            ("session", jsonObj(("flowID", c.token.flowID), ("sessionID", c.token.sessionID.uuidString), ("generation", c.token.generation), ("lifecycle", s.lifecycle), ("openedAt", JSONBox.nullable(s.openedAt)), ("closedAt", JSONBox.nullable(s.closedAt)), ("lowerBound", s.lowerBound), ("clientToServer", dir(s.clientToServer)), ("serverToClient", dir(s.serverToClient)), ("pausedIntervals", jsonObj(("totalCount", p.totalCount), ("firstStartedAt", JSONBox.nullable(p.firstStartedAt)), ("lastEndedAt", JSONBox.nullable(p.lastEndedAt)), ("currentStartedAt", JSONBox.nullable(p.currentStartedAt)))))),
-            ("cutoff", jsonObj(("revision", c.revision), ("eventID", c.eventID), ("firstAvailableEventID", JSONBox.nullable(c.firstAvailableEventID)), ("retainedAtCutoff", c.retainedAtCutoff), ("eligibleAtCutoff", c.eligibleAtCutoff), ("omittedAtCutoff", c.omittedAtCutoff), ("priorEvictionObserved", c.priorEvictionObserved))),
-            ("omissionPolicy", "activeAtCutoffNeverAdded;missingIsEligibleMinusCommitted;noHistoricalSnapshot"), ("wireByteDomain", "observedDecryptedPostHTTPIncludingFrameAndMask"), ("applicationByteDomain", "decodedTextBinaryExcludingControl"), ("initialOmissions", core.initial), ("unknownOmittedIDCount", core.initialUnknown)), suffix: ",\"handshake\":")
+            ("schemaVersion", 1), ("type", "manifest"), ("session", session), ("cutoff", cutoff),
+            ("omissionPolicy", "activeAtCutoffNeverAdded;missingIsEligibleMinusCommitted;noHistoricalSnapshot"),
+            ("wireByteDomain", "observedDecryptedPostHTTPIncludingFrameAndMask"),
+            ("applicationByteDomain", "decodedTextBinaryExcludingControl"),
+            ("initialOmissions", core.initial), ("unknownOmittedIDCount", core.initialUnknown)), suffix: ",\"handshake\":")
         try writeOpenObject(h, nulls: [("requestURI", h.requestURI == nil), ("selectedProtocol", h.selectedProtocol == nil)], suffix: "},\"limits\":")
         try writeOpenObject(store.webSocketLimits, suffix: ",\"effectivePageRows\":\(min(200, store.webSocketLimits.pageRows)),\"effectiveReaderPayloadBytes\":\(readerChunkLimit),\"writeBytes\":32768}}")
         try newline()
@@ -371,7 +417,10 @@ private final class WebSocketJSONLWriter {
             if trailer && !revokedEndAttempted {
                 revokedEndAttempted = true
                 let r = store.webSocketExportProgress(core, trailer: false)
-                let bytes = Data("{\"schemaVersion\":1,\"type\":\"end\",\"status\":\"\(r.status.rawValue)\",\"reason\":\"\(reason.rawValue)\",\"exported\":\(r.exported),\"omittedAtCutoff\":\(r.omittedAtCutoff),\"missing\":\(r.missing),\"lowerBound\":\(r.lowerBound),\"rangesUnavailable\":true}\n".utf8)
+                let line = "{\"schemaVersion\":1,\"type\":\"end\",\"status\":\"\(r.status.rawValue)\",\"reason\":\"\(reason.rawValue)\","
+                    + "\"exported\":\(r.exported),\"omittedAtCutoff\":\(r.omittedAtCutoff),\"missing\":\(r.missing),"
+                    + "\"lowerBound\":\(r.lowerBound),\"rangesUnavailable\":true}\n"
+                let bytes = Data(line.utf8)
                 precondition(bytes.count <= 1024)
                 try core.gate.withLock { try sink.write(bytes) }
                 trailerWritten = true
@@ -404,7 +453,10 @@ private final class WebSocketJSONLWriter {
             }
             try stage(.end)
             let r = store.webSocketExportProgress(core, trailer: false)
-            try write(try encoder.encode(jsonObj(("schemaVersion", 1), ("type", "end"), ("status", r.status.rawValue), ("exported", r.exported), ("omittedAtCutoff", r.omittedAtCutoff), ("missing", r.missing), ("lowerBound", r.lowerBound), ("rangesComplete", r.rangesComplete), ("evidence", r.evidence), ("unknown", r.unknown))))
+            try write(try encoder.encode(jsonObj(
+                ("schemaVersion", 1), ("type", "end"), ("status", r.status.rawValue), ("exported", r.exported),
+                ("omittedAtCutoff", r.omittedAtCutoff), ("missing", r.missing), ("lowerBound", r.lowerBound),
+                ("rangesComplete", r.rangesComplete), ("evidence", r.evidence), ("unknown", r.unknown))))
             try newline()
             (trailerWritten, primary) = (true, closeSink())
         } catch { primary = abort(error, trailer: true, closed: false).underlying }
