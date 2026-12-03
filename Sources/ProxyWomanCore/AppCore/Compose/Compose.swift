@@ -2,1011 +2,630 @@ import Foundation
 import Localization
 import Observation
 
-public struct ComposeBodyFile: Sendable, Equatable, Hashable {
-    public var assetID: UUID
-    public var displayName: String
-    public var size: Int64
-    public var summary: String { L10n.format("compose.body.file.summary", displayName, Formatting.size(Int(clamping: size))) }
-    public init(assetID: UUID, displayName: String, size: Int64) { (self.assetID, self.displayName, self.size) = (assetID, displayName, size) }
+private func ctr(_ k: String) -> String { tr("compose.\(k)") }
+private func ctr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format("compose.\(k)", arguments: a) }
+private func hexNibble(_ b: UInt8) -> UInt8? { (48...57).contains(b) ? b - 48 : (65...70).contains(b) ? b - 55 : (97...102).contains(b) ? b - 87 : nil }
+private func pctEnc(_ s: String, _ kept: Set<UInt8>) -> String { s.utf8.map { kept.contains($0) ? String(UnicodeScalar($0)) : String(format: "%%%02X", $0) }.joined() }
+private func splitURL(_ s: String) -> (b: Substring, q: Substring?, f: Substring?) {
+  let h = s.firstIndex(of: "#"), pre = s[..<(h ?? s.endIndex)]
+  return pre.firstIndex(of: "?").map { (pre[..<$0], pre[pre.index(after: $0)...], h.map { s[$0...] }) } ?? (pre, nil, h.map { s[$0...] })
 }
+private func isSafeReplay(_ m: String) -> Bool { m == "GET" || m == "HEAD" || m == "OPTIONS" }
+private let tokEx: Set<UInt8> = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
+private let qKept = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$'()*+,;:@/?".utf8)
+private let wireKept = qKept.union([38, 61, 37])
+private func isTok(_ s: String) -> Bool { !s.isEmpty && s.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || tokEx.contains($0) } }
+private func isFVal(_ s: String) -> Bool { s.utf8.allSatisfy { $0 == 9 || ($0 >= 32 && $0 != 127) } }
 
-public protocol ComposeBodyFiles: Sendable {
-    func importFile(_ url: URL, displayName: String) async throws -> ComposeBodyFile
-    func importStream(expectedSize: Int64, displayName: String, read: @escaping @Sendable (_ offset: Int64, _ maxBytes: Int) async throws -> Data) async throws -> ComposeBodyFile
-    func discard(_ ids: Set<UUID>) async
+struct ComposeBodyFile: Hashable {
+  var assetID: UUID, displayName: String, size: Int64
+  var summary: String { ctr("body.file.summary", displayName, Formatting.size(Int(clamping: size))) }
 }
-
-public struct ComposeOutgoingRequest: Sendable, Equatable {
-    public var id: UUID
-    public var method, url: String
-    public var headers: [HeaderField]
-    public var body: Data
-    public var bodyAsset: ComposeBodyFile?
-    public var sourceFlowID: Int?
-    public var applyRules, http1Only: Bool
-    public var timeoutSeconds: Int
-    public var repeatTag: RepeatRunTag?
-    public init(
-        id: UUID, method: String, url: String, headers: [HeaderField], body: Data, sourceFlowID: Int?,
-        applyRules: Bool, timeoutSeconds: Int, http1Only: Bool, repeatTag: RepeatRunTag? = nil, bodyAsset: ComposeBodyFile? = nil
-    ) {
-        (self.id, self.method, self.url, self.headers, self.body) = (id, method, url, headers, body)
-        (self.sourceFlowID, self.applyRules, self.timeoutSeconds, self.http1Only, self.repeatTag, self.bodyAsset) = (sourceFlowID, applyRules, timeoutSeconds, http1Only, repeatTag, bodyAsset)
-    }
+protocol ComposeBodyFiles: Sendable {
+  func importFile(_ url: URL, displayName: String) async throws -> ComposeBodyFile
+  func importStream(expectedSize: Int64, displayName: String, read: @escaping @Sendable (_ offset: Int64, _ maxBytes: Int) async throws -> Data) async throws -> ComposeBodyFile
+  func discard(_ ids: Set<UUID>) async
 }
-
-public struct ComposeResponseSnapshot: Sendable, Equatable {
-    public var status: Int
-    public var reason: String
-    public var headers, trailers: [HeaderField]
-    public var body: Data
-    public var bodyBytes: UInt64
-    public var truncated: Bool
-    public init(status: Int, reason: String, headers: [HeaderField], body: Data, bodyBytes: UInt64, truncated: Bool, trailers: [HeaderField]) {
-        (self.status, self.reason, self.headers, self.body, self.bodyBytes, self.truncated, self.trailers) = (status, reason, headers, body, bodyBytes, truncated, trailers)
-    }
+struct ComposeOutgoingRequest: Equatable {
+  var id: UUID, method, url: String, headers: [HdrField], body: Data, sourceFlowID: Int?
+  var applyRules: Bool, timeoutSeconds: Int, http1Only: Bool, repeatTag: RepeatRunTag? = nil, bodyAsset: ComposeBodyFile? = nil
 }
-
-public struct ComposeOutcomeFailure: Sendable, Equatable {
-    public var code, message: String
-    public var isCancellation: Bool
-    public init(code: String, message: String, isCancellation: Bool = false) { (self.code, self.message, self.isCancellation) = (code, message, isCancellation) }
+struct ComposeResponseSnapshot: Equatable { var status: Int, reason: String, headers: [HdrField], body: Data, bodyBytes: UInt64, truncated: Bool, trailers: [HdrField] }
+struct ComposeOutcomeFailure: Equatable { var code, message: String, isCancellation = false }
+enum ComposeDeliveryState { case notSent, unknown, answered }
+struct ComposeOutcome: Equatable {
+  var flowID: Int?
+  var response: CmpSnap? = nil, failure: ComposeOutcomeFailure? = nil, partialResponse: CmpSnap? = nil
+  var delivery: ComposeDeliveryState
 }
-
-public enum ComposeDeliveryState: Sendable, Equatable { case notSent, unknown, answered }
-
-public struct ComposeOutcome: Sendable, Equatable {
-    public var flowID: Int?
-    public var response, partialResponse: ComposeResponseSnapshot?
-    public var failure: ComposeOutcomeFailure?
-    public var delivery: ComposeDeliveryState
-    public init(
-        flowID: Int?, response: ComposeResponseSnapshot? = nil, failure: ComposeOutcomeFailure? = nil,
-        partialResponse: ComposeResponseSnapshot? = nil, delivery: ComposeDeliveryState
-    ) {
-        (self.flowID, self.response, self.failure, self.partialResponse, self.delivery) = (flowID, response, failure, partialResponse, delivery)
-    }
+protocol ComposeClient: AnyObject, Sendable {
+  func send(_ request: CmpReq) async -> ComposeOutcome
+  func cancel(_ id: UUID)
 }
-
-public protocol ComposeClient: AnyObject, Sendable {
-    func send(_ request: ComposeOutgoingRequest) async -> ComposeOutcome
-    func cancel(_ id: UUID)
+enum ComposeCloseAssessment {
+  case none, confirmDiscard, confirmCancelSend, confirmBoth
+  init(isDirty: Bool, isInFlight: Bool) { self = isDirty ? (isInFlight ? .confirmBoth : .confirmDiscard) : (isInFlight ? .confirmCancelSend : .none) }
+  var needsConfirmation: Bool { self != .none }
+  var messageText: String? { self == .none ? nil : ctr("close." + (self == .confirmDiscard ? "discardMessage" : self == .confirmCancelSend ? "cancelSendMessage" : "bothMessage")) }
+  static var titleText: String { ctr("close.title") }
 }
-
-public enum ComposeCloseAssessment: Sendable, Equatable {
-    case none, confirmDiscard, confirmCancelSend, confirmBoth
-    public static let messageKeys = [
-        "compose.close.title", "compose.close.discardMessage", "compose.close.cancelSendMessage",
-        "compose.close.bothMessage", "compose.close.confirm", "compose.close.stay",
-    ]
-    public init(isDirty: Bool, isInFlight: Bool) {
-        self = switch (isDirty, isInFlight) {
-        case (false, false): .none
-        case (true, false): .confirmDiscard
-        case (false, true): .confirmCancelSend
-        case (true, true): .confirmBoth
-        }
-    }
-    public var needsConfirmation: Bool { self != .none }
-    public var messageKey: String? {
-        switch self {
-        case .none: nil
-        case .confirmDiscard: "compose.close.discardMessage"
-        case .confirmCancelSend: "compose.close.cancelSendMessage"
-        case .confirmBoth: "compose.close.bothMessage"
-        }
-    }
-    public var messageText: String? { messageKey.map { L10n.string($0) } }
-    public static var titleText: String { L10n.string("compose.close.title") }
-    public static var confirmText: String { L10n.string("compose.close.confirm") }
-    public static var stayText: String { L10n.string("compose.close.stay") }
+enum ComposeBodyOmission: Equatable {
+  case replay(ReplayBlockReason), unreadable, importFailed
+  var localizedDescription: String { switch self { case .replay(let r): tr(r.localizationKey) case .unreadable: ctr("body.unreadable") case .importFailed: ctr("body.importFailed") } }
 }
-
-public enum ComposeBodyOmission: Equatable, Sendable {
-    case replay(ReplayBlockReason), unreadable, importFailed
-    public var localizationKey: String {
-        switch self {
-        case .replay(let reason): reason.localizationKey
-        case .unreadable: "compose.body.unreadable"
-        case .importFailed: "compose.body.importFailed"
-        }
-    }
-    public var localizedDescription: String { L10n.string(localizationKey) }
+struct CapturedBodyImport: Equatable { var slice: HTTPBodySlice, displayName: String, size: Int64 }
+enum ComposeBodyMode: String, CaseIterable, Identifiable {
+  case none, text, hex, file
+  var id: Self { self }
+  var localizationKey: String { "compose.body.mode.\(rawValue)" }
 }
-
-public struct CapturedBodyImport: Sendable, Equatable {
-    public var slice: HTTPBodySlice
-    public var displayName: String
-    public var size: Int64
+enum ComposeDraftBody: Equatable {
+  case none, text(String), hex(String), omitted(ComposeBodyOmission), file(ComposeBodyFile), pending(CapturedBodyImport)
+  var mode: ComposeBodyMode? { switch self { case .none: ComposeBodyMode.none case .text: .text case .hex: .hex case .file: .file case .omitted, .pending: nil } }
+  var omissionReason: String? { if case .omitted(let r) = self { r.localizedDescription } else { nil } }
+  var file: ComposeBodyFile? { if case .file(let f) = self { f } else { nil } }
+  var bytes: Data? { switch self { case .none: Data() case .text(let s): Data(s.utf8) case .hex(let s): Self.parseHex(s) case .omitted, .file, .pending: nil } }
+  func converted(to m: ComposeBodyMode) -> CmpBody? {
+    if mode == m { return self }
+    if m == .file { return nil }
+    if m == .none { return CmpBody.none }
+    if mode == nil || mode == .file { return m == .text ? .text("") : .hex("") }
+    guard let b = bytes else { return nil }
+    if m == .hex { return .hex(Self.hexText(b)) }
+    let s = String(decoding: b, as: UTF8.self)
+    return Data(s.utf8) == b ? .text(s) : nil
+  }
+  static func parseHex(_ t: String) -> Data? {
+    var d = Data(), hi: UInt8?
+    for b in t.utf8 where ![32, 9, 10, 13].contains(b) {
+      guard let n = hexNibble(b) else { return nil }
+      if let f = hi { (hi, _) = (nil, d.append(f << 4 | n)) } else { hi = n }
+    }
+    return hi == nil ? d : nil
+  }
+  static func hexText(_ d: Data) -> String { d.map { String(format: "%02x", $0) }.joined(separator: " ") }
 }
-
-public enum ComposeBodyMode: String, CaseIterable, Identifiable, Sendable {
-    case none, text, hex, file
-    public var id: Self { self }
-    public var localizationKey: String { "compose.body.mode.\(rawValue)" }
+struct ComposeDraftPolicy: Equatable {
+  static let timeoutRange = 1...600
+  var applyRules = false, timeoutSeconds = 60, http1Only = false
 }
-
-public enum ComposeDraftBody: Equatable, Sendable {
-    case none, text(String), hex(String), omitted(ComposeBodyOmission), file(ComposeBodyFile), pending(CapturedBodyImport)
-    public var mode: ComposeBodyMode? {
-        switch self {
-        case .none: ComposeBodyMode.none
-        case .text: .text
-        case .hex: .hex
-        case .file: .file
-        case .omitted, .pending: nil
-        }
-    }
-    public var omissionReason: String? { if case .omitted(let reason) = self { reason.localizedDescription } else { nil } }
-    public var file: ComposeBodyFile? { if case .file(let f) = self { f } else { nil } }
-    var bytes: Data? {
-        switch self {
-        case .none: Data()
-        case .text(let s): Data(s.utf8)
-        case .hex(let s): Self.parseHex(s)
-        case .omitted, .file, .pending: nil
-        }
-    }
-    func converted(to mode: ComposeBodyMode) -> ComposeDraftBody? {
-        if self.mode == mode { return self }
-        if mode == .file { return nil }
-        switch self {
-        case .omitted, .pending, .file: return mode == .none ? ComposeDraftBody.none : (mode == .text ? .text("") : .hex(""))
-        default: break
-        }
-        switch mode {
-        case .file: return nil
-        case .none: return ComposeDraftBody.none
-        case .hex: return bytes.map { .hex(Self.hexText($0)) }
-        case .text:
-            guard let bytes else { return nil }
-            let s = String(decoding: bytes, as: UTF8.self)
-            return Data(s.utf8) == bytes ? .text(s) : nil
-        }
-    }
-    static func parseHex(_ text: String) -> Data? {
-        var data = Data()
-        var high: UInt8?
-        for b in text.utf8 {
-            if b == 32 || b == 9 || b == 10 || b == 13 { continue }
-            let n: UInt8
-            switch b {
-            case 48...57: n = b - 48
-            case 65...70: n = b - 55
-            case 97...102: n = b - 87
-            default: return nil
-            }
-            if let first = high {
-                data.append(first << 4 | n)
-                high = nil
-            } else { high = n }
-        }
-        return high == nil ? data : nil
-    }
-    static func hexText(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined(separator: " ") }
+struct ComposeDraftIssue: Hashable {
+  enum Code: String, CaseIterable, Error {
+    case unsupportedScheme, invalidURL, userinfoNotAllowed, invalidPercentEncoding, invalidMethod, connectNotAllowed
+    case invalidHeaderName, invalidHeaderValue, headersTooLarge, upgradeNotSupported
+    case invalidHex, bodyOmitted, bodyImporting, timeoutOutOfRange, missingContentType, bodyNotJSON, hostHeaderMismatch
+    var severity: Severity { self == .missingContentType || self == .bodyNotJSON || self == .hostHeaderMismatch ? .warning : .error }
+    var localizationKey: String { "compose.issue.\(rawValue)" }
+  }
+  enum Field: Hashable { case method, url, headers, body, policy, header(UUID) }
+  enum Severity { case error, warning }
+  let code: Code, field: Field
+  var severity: Severity { code.severity }
+  var localizedDescription: String { tr(code.localizationKey) }
 }
-
-public struct ComposeDraftPolicy: Equatable, Sendable {
-    public static let timeoutRange = 1...600
-    public var applyRules = false
-    public var timeoutSeconds = 60
-    public var http1Only = false
-    public init(applyRules: Bool = false, timeoutSeconds: Int = 60, http1Only: Bool = false) {
-        (self.applyRules, self.timeoutSeconds, self.http1Only) = (applyRules, timeoutSeconds, http1Only)
+struct EditableQuery: Equatable {
+  struct Row: Identifiable, Equatable {
+    let id: UUID
+    var name, rawName: String, value, rawValue: String?, oName: (String, String), oVal: (String, String)?
+    var raw: String { rawName + (rawValue.map { "=" + $0 } ?? "") }
+    init(id: UUID, raw: String) {
+      let (rn, rv) = raw.firstIndex(of: "=").map { (String(raw[..<$0]), Optional(String(raw[raw.index(after: $0)...]))) } ?? (raw, nil)
+      let (n, v) = (rn.removingPercentEncoding ?? rn, rv.map { $0.removingPercentEncoding ?? $0 })
+      (self.id, name, rawName, value, rawValue, oName, oVal) = (id, n, rn, v, rv, (n, rn), v.flatMap { x in rv.map { (x, $0) } })
     }
+    init(id: UUID, name: String, value: String?) {
+      let rn = pctEnc(name, qKept), (v, rv) = value == nil && !rn.isEmpty ? (nil, nil) : (value ?? "", pctEnc(value ?? "", qKept))
+      (self.id, self.name, rawName, self.value, rawValue, oName, oVal) = (id, name, rn, v, rv, (name, rn), v.flatMap { x in rv.map { (x, $0) } })
+    }
+    static func == (l: Row, r: Row) -> Bool { l.id == r.id && l.name == r.name && l.value == r.value && l.rawName == r.rawName && l.rawValue == r.rawValue }
+  }
+  var segs: [Row]
+  var rows: [Row] { segs.filter { !$0.raw.isEmpty } }
+  var rawValue: String { segs.map(\.raw).joined(separator: "&") }
+  init(raw: String, reusing prev: [Row] = []) {
+    var ids = prev.map(\.id).makeIterator()
+    segs = raw.isEmpty ? [] : raw.split(separator: "&", omittingEmptySubsequences: false).map { $0.isEmpty ? Row(id: UUID(), raw: "") : Row(id: ids.next() ?? UUID(), raw: String($0)) }
+  }
+  mutating func setName(_ id: UUID, _ n: String) { edit(id) { ($0.rawName, $0.name) = (Self.reencode(n, $0.name, $0.rawName, $0.oName), n) } }
+  mutating func setValue(_ id: UUID, _ val: String?) {
+    edit(id) { r in
+      r.rawValue = val.map { v in r.value.flatMap { s in r.rawValue.map { Self.reencode(v, s, $0, r.oVal) } } ?? (r.oVal?.0 == v ? r.oVal!.1 : pctEnc(v, qKept)) }
+      r.value = val
+    }
+  }
+  mutating func appendRow(name: String, value: String?) -> UUID {
+    let r = Row(id: UUID(), name: name, value: value)
+    if let i = segs.indices.last, segs[i].raw.isEmpty { segs[i] = r } else { segs.append(r) }
+    return r.id
+  }
+  mutating func removeRow(_ id: UUID) { segs.removeAll { $0.id == id && !$0.raw.isEmpty } }
+  mutating func edit(_ id: UUID, _ f: (inout Row) -> Void) {
+    guard let i = segs.firstIndex(where: { $0.id == id && !$0.raw.isEmpty }) else { return }
+    f(&segs[i])
+    if segs[i].raw.isEmpty { (segs[i].rawValue, segs[i].value) = ("", "") }
+  }
+  static func reencode(_ text: String, _ shown: String, _ raw: String, _ orig: (String, String)?) -> String {
+    if let orig, orig.0 == text { return orig.1 }
+    guard let u = units(of: raw), u.map(\.0) == Array(shown.unicodeScalars) else { return pctEnc(text, qKept) }
+    let t = Array(text.unicodeScalars)
+    var (pre, suf) = (0, 0)
+    while pre < u.count, pre < t.count, u[pre].0 == t[pre] { pre += 1 }
+    while suf < u.count - pre, suf < t.count - pre, u[u.count - 1 - suf].0 == t[t.count - 1 - suf] { suf += 1 }
+    return u[..<pre].map(\.1).joined() + pctEnc(String(String.UnicodeScalarView(t[pre..<(t.count - suf)])), qKept) + u[(u.count - suf)...].map(\.1).joined()
+  }
+  static func units(of raw: String) -> [(Unicode.Scalar, String)]? {
+    guard let dec = raw.removingPercentEncoding else { return raw.unicodeScalars.map { ($0, String($0)) } }
+    var bs: [(UInt8, String)] = [], i = 0, out: [(Unicode.Scalar, String)] = [], s = 0
+    let src = Array(raw.utf8)
+    while i < src.count {
+      if src[i] == 37, i + 2 < src.count, let hi = hexNibble(src[i + 1]), let lo = hexNibble(src[i + 2]) {
+        bs.append((hi << 4 | lo, String(decoding: src[i...(i + 2)], as: UTF8.self)))
+        i += 3
+      } else {
+        bs.append((src[i], ""))
+        i += 1
+      }
+    }
+    for sc in dec.unicodeScalars {
+      let u8 = Array(String(sc).utf8)
+      guard s + u8.count <= bs.count, u8 == bs[s..<(s + u8.count)].map(\.0) else { return nil }
+      let p = bs[s..<(s + u8.count)]
+      if p.allSatisfy({ $0.1.isEmpty }) { out.append((sc, String(sc))) }
+      else if p.allSatisfy({ !$0.1.isEmpty }) { out.append((sc, p.map(\.1).joined())) }
+      else { return nil }
+      s += u8.count
+    }
+    return s == bs.count ? out : nil
+  }
+  static func encode(_ s: String) -> String { pctEnc(s, qKept) }
 }
-
-public struct ComposeDraftIssue: Hashable, Sendable {
-    public enum Code: String, CaseIterable, Sendable, Error {
-        case unsupportedScheme, invalidURL, userinfoNotAllowed, invalidPercentEncoding
-        case invalidMethod, connectNotAllowed
-        case invalidHeaderName, invalidHeaderValue, headersTooLarge, upgradeNotSupported
-        case invalidHex, bodyOmitted, bodyImporting, timeoutOutOfRange
-        case missingContentType, bodyNotJSON, hostHeaderMismatch
-        public var severity: Severity { self == .missingContentType || self == .bodyNotJSON || self == .hostHeaderMismatch ? .warning : .error }
-        public var localizationKey: String { "compose.issue.\(rawValue)" }
+struct ComposeDraft: Equatable {
+  let id: UUID
+  var sourceFlowID: Int?, method: String
+  private(set) var url: String, query: EditableQuery
+  var headers: [HdrRow], body: CmpBody, policy: ComposeDraftPolicy
+  init(id: UUID = UUID(), sourceFlowID: Int? = nil, method: String = "GET", url: String = "", headers: [HdrRow] = [], body: CmpBody = .none, policy: ComposeDraftPolicy = .init()) {
+    (self.id, self.sourceFlowID, self.method, self.url, self.headers, self.body, self.policy) = (id, sourceFlowID, method, url, headers, body, policy)
+    query = EditableQuery(raw: String(splitURL(url).q ?? ""))
+  }
+  init(from flow: Flow, variant: ComposeRequestVariant = .original) {
+    let (t, h, b): (MsgTarget, [HdrField], HTTPBound)
+    if variant == .effective, let up = flow.messages[.upstreamRequest], let ut = up.target { (t, h, b) = (ut, Self.strippingTransport(up.headers, target: ut), .upstreamRequest) }
+    else {
+      let o = Self.originalRequest(of: flow)
+      (t, h, b) = (o.0, o.1, .downstreamRequest)
     }
-    public enum Field: Hashable, Sendable { case method, url, headers, body, policy, header(UUID) }
-    public enum Severity: Sendable { case error, warning }
-    public let code: Code
-    public let field: Field
-    public var severity: Severity { code.severity }
-    public var localizedDescription: String { L10n.string(code.localizationKey) }
+    self.init(sourceFlowID: flow.id, method: t.method, url: BreakpointURL.display(t), headers: h.rows, body: Self.capturedBody(of: flow, boundary: b))
+  }
+  static func originalRequest(of f: Flow) -> (MsgTarget, [HdrField]) {
+    let o = f.messages[.downstreamRequest]
+    return (o?.target ?? .init(scheme: f.scheme, host: f.host, port: f.port, method: f.method, pathAndQuery: f.path), o?.headers ?? f.requestHeaders)
+  }
+  static let transport: Set<String> = ["content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection"]
+  static func strippingTransport(_ hs: [HdrField], target t: MsgTarget) -> [HdrField] {
+    hs.filter { f in
+      let n = f.name.low
+      return !transport.contains(n) && (n != "host" || !HTTPAuthority.accepts(hostHeader: f.value, scheme: t.scheme, host: t.host, port: t.port))
+    }
+  }
+  func hasSameContent(as o: Self) -> Bool {
+    method == o.method && url == o.url && body == o.body && policy == o.policy && headers.map { [$0.name, $0.value] } == o.headers.map { [$0.name, $0.value] }
+  }
+  mutating func setURL(_ text: String) { (url, query) = (text, EditableQuery(raw: String(splitURL(text).q ?? ""), reusing: query.rows)) }
+  mutating func setQueryName(_ id: UUID, _ n: String) { editQ { $0.setName(id, n) } }
+  mutating func setQueryValue(_ id: UUID, _ v: String?) { editQ { $0.setValue(id, v) } }
+  @discardableResult mutating func appendQueryRow(name: String, value: String?) -> UUID { editQ { $0.appendRow(name: name, value: value) } }
+  mutating func removeQueryRow(_ id: UUID) { (query.removeRow(id), rebuildURL(keepQ: !query.rawValue.isEmpty)).1 }
+  mutating func editQ<T>(_ f: (inout EditableQuery) -> T) -> T {
+    let o = f(&query)
+    rebuildURL(keepQ: true)
+    return o
+  }
+  mutating func rebuildURL(keepQ: Bool) {
+    let (p, r) = (splitURL(url), query.rawValue)
+    url = String(p.b) + (keepQ || !r.isEmpty ? "?" + r : "") + String(p.f ?? "")
+  }
+  func canSwitchBody(to m: ComposeBodyMode) -> Bool { body.converted(to: m) != nil }
+  @discardableResult mutating func switchBody(to m: ComposeBodyMode) -> Bool {
+    guard let c = body.converted(to: m) else { return false }
+    body = c
+    return true
+  }
+  typealias Wire = (sc: String, h: String, pq: String, port: Int, url: String)
+  static func parseWire(_ s: String) -> Result<Wire, CmpIss.Code> {
+    guard let sep = s.range(of: "://"), ["http", "https"].contains(s[..<sep.lowerBound].lowercased()) else { return .failure(.unsupportedScheme) }
+    let sc = String(s[..<sep.lowerBound]), rest = s[sep.upperBound...], end = rest.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? rest.endIndex, auth = rest[..<end]
+    if auth.contains("@") { return .failure(.userinfoNotAllowed) }
+    guard let (h, port) = HTTPAuthority.parse(auth, defaultPort: HTTPAuthority.defaultPort(scheme: sc), strictPort: true) else { return .failure(.invalidURL) }
+    let p = splitURL(String(rest[end...])), target = (p.b.isEmpty ? "/" : String(p.b)) + (p.q.map { "?" + $0 } ?? ""), b = Array(target.utf8)
+    var i = 0
+    while i < b.count {
+      if b[i] == 37 {
+        guard i + 2 < b.count, hexNibble(b[i + 1]) != nil, hexNibble(b[i + 2]) != nil else { return .failure(.invalidPercentEncoding) }
+        i += 3
+      } else { i += 1 }
+    }
+    let pq = pctEnc(target, wireKept)
+    return .success((sc, h, pq, port, sc + "://" + auth + pq))
+  }
+  func validate() -> [CmpIss] {
+    var es: [CmpIss] = [], ws: [CmpIss] = []
+    func err(_ c: CmpIss.Code, _ f: CmpIss.Field) { es.append(.init(code: c, field: f)) }
+    func warn(_ c: CmpIss.Code, _ f: CmpIss.Field) { ws.append(.init(code: c, field: f)) }
+    if !isTok(method) { err(.invalidMethod, .method) } else if method.uppercased() == "CONNECT" { err(.connectNotAllowed, .method) }
+    let target = Self.parseWire(url)
+    if case .failure(let c) = target { err(c, .url) }
+    for r in headers {
+      if !isTok(r.name) { err(.invalidHeaderName, .header(r.id)) } else if !isFVal(r.value) { err(.invalidHeaderValue, .header(r.id)) }
+    }
+    let fs = headers.fields
+    if HTTPMutationValidator.isUpgradeCandidate(fs) { err(.upgradeNotSupported, .headers) }
+    else if es.isEmpty, case .success(let w) = target {
+      let unf = fs.filter { !["content-length", "transfer-encoding"].contains($0.name.low) }
+      do { try HTTPMutationValidator.validate(head: .request(.init(scheme: w.sc, host: w.h, port: w.port, method: method, pathAndQuery: w.pq), headers: unf), body: .init(length: nil, complete: true, changed: false)) }
+      catch let e as HTTPMutationError { es.append(Self.issue(for: e)) }
+      catch { err(.invalidURL, .url) }
+    }
+    switch body { case .omitted: err(.bodyOmitted, .body) case .pending: err(.bodyImporting, .body) case .hex where body.bytes == nil: err(.invalidHex, .body) default: break }
+    if !ComposeDraftPolicy.timeoutRange.contains(policy.timeoutSeconds) { err(.timeoutOutOfRange, .policy) }
+    let ct = fs.value(for: "Content-Type")?.low
+    if let b = body.bytes, !b.isEmpty {
+      if ct == nil { warn(.missingContentType, .body) }
+      else if ct!.contains("json"), case .text = body, (try? JSONSerialization.jsonObject(with: b, options: .fragmentsAllowed)) == nil { warn(.bodyNotJSON, .body) }
+    } else if let f = body.file, f.size > 0, ct == nil { warn(.missingContentType, .body) }
+    if case .success(let w) = target, let h = fs.value(for: "Host"), !HTTPAuthority.accepts(hostHeader: h, scheme: w.sc, host: w.h, port: w.port) { warn(.hostHeaderMismatch, .headers) }
+    return es + ws
+  }
+  func outgoingRequest(id: UUID) -> CmpReq? {
+    guard !validate().contains(where: { $0.severity == .error }), case .success(let w) = Self.parseWire(url) else { return nil }
+    let a = body.file
+    guard let b = a == nil ? body.bytes : Data() else { return nil }
+    return .init(id: id, method: method, url: w.url, headers: headers.fields, body: b, sourceFlowID: sourceFlowID, applyRules: policy.applyRules, timeoutSeconds: policy.timeoutSeconds, http1Only: policy.http1Only, bodyAsset: a)
+  }
+  static func issue(for e: HTTPMutationError) -> CmpIss {
+    let p: (CmpIss.Code, CmpIss.Field) = switch e.code {
+    case .invalidMethod: (.invalidMethod, .method) case .connectNotAllowed: (.connectNotAllowed, .method)
+    case .invalidScheme: (.unsupportedScheme, .url) case .userinfoNotAllowed: (.userinfoNotAllowed, .url) case .headerBlockTooLarge, .tooManyHeaderFields: (.headersTooLarge, .headers)
+    case .invalidHeaderName, .protectedHeader: (.invalidHeaderName, .headers) case .invalidHeaderValue: (.invalidHeaderValue, .headers) default: (.invalidURL, .url)
+    }
+    return .init(code: p.0, field: p.1)
+  }
+  static func capturedBody(of f: Flow, boundary b: HTTPBound) -> CmpBody {
+    let maxB = RLim().assetFileBytes
+    let res = f.messages[b].map { ReplayEligibility.checkBoundary($0, limit: maxB) } ?? (b == .downstreamRequest ? ReplayEligibility.checkLegacy(f, limit: maxB) : .failure(.bodyIncomplete))
+    switch res {
+    case .failure(let r): return .omitted(.replay(r))
+    case .success(let s?) where ReplayEligibility.isOnDisk(s.ref) || s.count > ReplayEligibility.inlineLimit: return .pending(.init(slice: s, displayName: "request-body.bin", size: Int64(s.count)))
+    case .success: break
+    }
+    guard let d = try? (f.messages[b] != nil ? f.messages[b]?.body?.load() : f.requestBody?.load()) ?? Data() else { return .omitted(.unreadable) }
+    if d.isEmpty { return .none }
+    let t = String(decoding: d, as: UTF8.self)
+    return Data(t.utf8) == d ? .text(t) : .hex(CmpBody.hexText(d))
+  }
 }
-
-public struct EditableQuery: Equatable, Sendable {
-    public struct Row: Identifiable, Equatable, Sendable {
-        public let id: UUID
-        public fileprivate(set) var name: String
-        public fileprivate(set) var value: String?
-        fileprivate var rawName: String
-        fileprivate var rawValue: String?
-        fileprivate var originalName: (text: String, raw: String)
-        fileprivate var originalValue: (text: String, raw: String)?
-        fileprivate var raw: String { rawName + (rawValue.map { "=" + $0 } ?? "") }
-        fileprivate init(id: UUID, raw: String) {
-            self.id = id
-            if let eq = raw.firstIndex(of: "=") {
-                (rawName, rawValue) = (String(raw[..<eq]), String(raw[raw.index(after: eq)...]))
-            } else { (rawName, rawValue) = (raw, nil) }
-            name = rawName.removingPercentEncoding ?? rawName
-            value = rawValue.map { $0.removingPercentEncoding ?? $0 }
-            originalName = (name, rawName)
-            originalValue = value.flatMap { v in rawValue.map { (v, $0) } }
-        }
-        public static func == (lhs: Row, rhs: Row) -> Bool {
-            lhs.id == rhs.id && lhs.name == rhs.name && lhs.value == rhs.value && lhs.rawName == rhs.rawName && lhs.rawValue == rhs.rawValue
-        }
+enum ComposeEntryBlock: Equatable {
+  case tunnel, upgrade, body(ReplayBlockReason), noEffectiveRequest
+  var localizationKey: String {
+    switch self {
+    case .tunnel: "compose.entry.blocked.tunnel" case .upgrade: "compose.entry.blocked.upgrade"
+    case .body(let r): r.localizationKey case .noEffectiveRequest: "compose.entry.blocked.noEffective"
     }
-    private var segments: [Row]
-    public var rows: [Row] { segments.filter { !$0.raw.isEmpty } }
-    public var rawValue: String { segments.map(\.raw).joined(separator: "&") }
-    public init(raw: String) { self.init(raw: raw, reusing: []) }
-    init(raw: String, reusing previous: [Row]) {
-        guard !raw.isEmpty else {
-            segments = []
-            return
-        }
-        var ids = previous.map(\.id).makeIterator()
-        segments = raw.split(separator: "&", omittingEmptySubsequences: false).map { seg in
-            seg.isEmpty ? Row(id: UUID(), raw: "") : Row(id: ids.next() ?? UUID(), raw: String(seg))
-        }
-    }
-    mutating func setName(_ id: UUID, _ name: String) {
-        guard let i = rowIndex(id) else { return }
-        let row = segments[i]
-        segments[i].rawName = Self.reencode(name, shown: row.name, raw: row.rawName, original: row.originalName)
-        segments[i].name = name
-        keepNonEmpty(i)
-    }
-    mutating func setValue(_ id: UUID, _ value: String?) {
-        guard let i = rowIndex(id) else { return }
-        let row = segments[i]
-        segments[i].rawValue = value.map { v in
-            guard let shown = row.value, let raw = row.rawValue else {
-                return row.originalValue?.text == v ? row.originalValue!.raw : Self.encode(v)
-            }
-            return Self.reencode(v, shown: shown, raw: raw, original: row.originalValue)
-        }
-        segments[i].value = value
-        keepNonEmpty(i)
-    }
-    mutating func appendRow(name: String, value: String?) -> UUID {
-        var row = Row(id: UUID(), raw: "=")
-        (row.rawName, row.name) = (Self.encode(name), name)
-        (row.rawValue, row.value) = value == nil && !row.rawName.isEmpty ? (nil, nil) : (Self.encode(value ?? ""), value ?? "")
-        row.originalName = (row.name, row.rawName)
-        row.originalValue = row.value.flatMap { v in row.rawValue.map { (v, $0) } }
-        if let last = segments.indices.last, segments[last].raw.isEmpty { segments[last] = row } else { segments.append(row) }
-        return row.id
-    }
-    mutating func removeRow(_ id: UUID) { segments.removeAll { $0.id == id && !$0.raw.isEmpty } }
-    private func rowIndex(_ id: UUID) -> Int? { segments.firstIndex { $0.id == id && !$0.raw.isEmpty } }
-    private mutating func keepNonEmpty(_ index: Int) {
-        if segments[index].raw.isEmpty { (segments[index].rawValue, segments[index].value) = ("", "") }
-    }
-    private static let kept: Set<UInt8> = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$'()*+,;:@/?".utf8)
-    static func reencode(_ text: String, shown: String, raw: String, original: (text: String, raw: String)?) -> String {
-        if let original, original.text == text { return original.raw }
-        guard let units = units(of: raw), units.map(\.shown) == Array(shown.unicodeScalars) else { return encode(text) }
-        let typed = Array(text.unicodeScalars)
-        var (prefix, suffix) = (0, 0)
-        while prefix < units.count, prefix < typed.count, units[prefix].shown == typed[prefix] { prefix += 1 }
-        while suffix < units.count - prefix, suffix < typed.count - prefix, units[units.count - 1 - suffix].shown == typed[typed.count - 1 - suffix] { suffix += 1 }
-        var middle = String.UnicodeScalarView()
-        middle.append(contentsOf: typed[prefix..<(typed.count - suffix)])
-        return units[..<prefix].map(\.raw).joined() + encode(String(middle)) + units[(units.count - suffix)...].map(\.raw).joined()
-    }
-    static func units(of raw: String) -> [(shown: Unicode.Scalar, raw: String)]? {
-        guard let decoded = raw.removingPercentEncoding else { return raw.unicodeScalars.map { ($0, String($0)) } }
-        var bytes: [(byte: UInt8, raw: String)] = []
-        let src = Array(raw.utf8)
-        var i = 0
-        while i < src.count {
-            if src[i] == 37, i + 2 < src.count, let b = UInt8(String(decoding: src[(i + 1)...(i + 2)], as: UTF8.self), radix: 16) {
-                bytes.append((b, String(decoding: src[i...(i + 2)], as: UTF8.self)))
-                i += 3
-            } else {
-                bytes.append((src[i], ""))
-                i += 1
-            }
-        }
-        var units: [(shown: Unicode.Scalar, raw: String)] = []
-        var start = 0
-        for scalar in decoded.unicodeScalars {
-            let utf8 = Array(String(scalar).utf8)
-            guard start + utf8.count <= bytes.count else { return nil }
-            let piece = bytes[start..<(start + utf8.count)]
-            guard utf8 == piece.map(\.byte) else { return nil }
-            if piece.allSatisfy({ $0.raw.isEmpty }) { units.append((scalar, String(scalar))) }
-            else if piece.allSatisfy({ !$0.raw.isEmpty }) { units.append((scalar, piece.map(\.raw).joined())) }
-            else { return nil }
-            start += utf8.count
-        }
-        return start == bytes.count ? units : nil
-    }
-    static func encode(_ text: String) -> String {
-        text.utf8.map { kept.contains($0) ? String(UnicodeScalar($0)) : String(format: "%%%02X", $0) }.joined()
-    }
+  }
+  var localizedDescription: String { tr(localizationKey) }
 }
-
-public struct ComposeDraft: Equatable, Sendable {
-    public let id: UUID
-    public var sourceFlowID: Int?
-    public var method: String
-    public private(set) var url: String
-    public private(set) var query: EditableQuery
-    public var headers: [HeaderFieldRow]
-    public var body: ComposeDraftBody
-    public var policy: ComposeDraftPolicy
-    public init(
-        id: UUID = UUID(), sourceFlowID: Int? = nil, method: String = "GET", url: String = "",
-        headers: [HeaderFieldRow] = [], body: ComposeDraftBody = .none, policy: ComposeDraftPolicy = ComposeDraftPolicy()
-    ) {
-        (self.id, self.sourceFlowID, self.method, self.url, self.headers, self.body, self.policy) = (id, sourceFlowID, method, url, headers, body, policy)
-        query = EditableQuery(raw: String(URLText(url).query ?? ""))
+enum ComposeRequestVariant: String, CaseIterable { case original, effective }
+enum ComposeEntry {
+  static func edit(_ f: Flow, variant: ComposeRequestVariant = .original) -> ComposeEntryBlock? {
+    if f.method == "CONNECT" || f.state == .tunnel { return .tunnel }
+    if HTTPMutationValidator.isUpgradeCandidate(f.messages[.downstreamRequest]?.headers ?? f.requestHeaders) { return .upgrade }
+    return variant == .effective && !effectiveAvailable(f) ? .noEffectiveRequest : nil
+  }
+  static func comparable(_ hs: [HdrField], _ t: MsgTarget) -> [[String]] {
+    var out: [[String]] = [], ci: Int?
+    for f in ComposeDraft.strippingTransport(hs, target: t) {
+      let n = f.name.low
+      if n == "te" || n == "upgrade" { continue }
+      if n == "cookie", let i = ci { out[i][1] += "; " + f.value } else {
+        if n == "cookie" { ci = out.count }
+        out.append([n, f.value])
+      }
     }
-    public init(from flow: Flow, variant: ComposeRequestVariant = .original) {
-        let (target, headers, boundary): (HTTPMessageTarget, [HeaderField], HTTPMessageBoundary) =
-            if variant == .effective, let up = flow.messages[.upstreamRequest], let t = up.target {
-                (t, Self.strippingTransportFields(up.headers, target: t), .upstreamRequest)
-            } else {
-                (Self.originalRequest(of: flow).0, Self.originalRequest(of: flow).1, .downstreamRequest)
-            }
-        self.init(
-            sourceFlowID: flow.id, method: target.method, url: BreakpointURL.display(target),
-            headers: headers.rows, body: Self.capturedBody(of: flow, boundary: boundary))
-    }
-    static func originalRequest(of flow: Flow) -> (HTTPMessageTarget, [HeaderField]) {
-        let orig = flow.messages[.downstreamRequest]
-        let target = orig?.target ?? HTTPMessageTarget(scheme: flow.scheme, host: flow.host, port: flow.port, method: flow.method, pathAndQuery: flow.path)
-        return (target, orig?.headers ?? flow.requestHeaders)
-    }
-    private static let transportFields: Set<String> = ["content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection"]
-    static func strippingTransportFields(_ headers: [HeaderField], target: HTTPMessageTarget) -> [HeaderField] {
-        headers.filter { field in
-            let name = field.name.lowercased()
-            return !transportFields.contains(name) && (name != "host" || !HTTPAuthority.accepts(hostHeader: field.value, scheme: target.scheme, host: target.host, port: target.port))
-        }
-    }
-    func hasSameContent(as other: ComposeDraft) -> Bool {
-        method == other.method && url == other.url && body == other.body && policy == other.policy
-            && headers.map { [$0.name, $0.value] } == other.headers.map { [$0.name, $0.value] }
-    }
-    public mutating func setURL(_ text: String) {
-        url = text
-        query = EditableQuery(raw: String(URLText(text).query ?? ""), reusing: query.rows)
-    }
-    public mutating func setQueryName(_ id: UUID, _ name: String) {
-        query.setName(id, name)
-        rebuildURL(keepsQuestionMark: true)
-    }
-    public mutating func setQueryValue(_ id: UUID, _ value: String?) {
-        query.setValue(id, value)
-        rebuildURL(keepsQuestionMark: true)
-    }
-    @discardableResult public mutating func appendQueryRow(name: String, value: String?) -> UUID {
-        let id = query.appendRow(name: name, value: value)
-        rebuildURL(keepsQuestionMark: true)
-        return id
-    }
-    public mutating func removeQueryRow(_ id: UUID) {
-        query.removeRow(id)
-        rebuildURL(keepsQuestionMark: !query.rawValue.isEmpty)
-    }
-    private mutating func rebuildURL(keepsQuestionMark: Bool) {
-        let (parts, raw) = (URLText(url), query.rawValue)
-        url = String(parts.base) + (keepsQuestionMark || !raw.isEmpty ? "?" + raw : "") + String(parts.fragment ?? "")
-    }
-    public func canSwitchBody(to mode: ComposeBodyMode) -> Bool { body.converted(to: mode) != nil }
-    @discardableResult public mutating func switchBody(to mode: ComposeBodyMode) -> Bool {
-        guard let converted = body.converted(to: mode) else { return false }
-        body = converted
-        return true
-    }
-    public func validate() -> [ComposeDraftIssue] {
-        var (errors, warnings): ([ComposeDraftIssue], [ComposeDraftIssue]) = ([], [])
-        if !HTTPTokens.isToken(method) { errors.append(.init(code: .invalidMethod, field: .method)) }
-        else if method.uppercased() == "CONNECT" { errors.append(.init(code: .connectNotAllowed, field: .method)) }
-        let target = WireTarget.parse(url)
-        if case .failure(let code) = target { errors.append(.init(code: code, field: .url)) }
-        var headerError = false
-        for row in headers {
-            if !HTTPTokens.isToken(row.name) {
-                errors.append(.init(code: .invalidHeaderName, field: .header(row.id)))
-                headerError = true
-            } else if !HTTPTokens.isFieldValue(row.value) {
-                errors.append(.init(code: .invalidHeaderValue, field: .header(row.id)))
-                headerError = true
-            }
-        }
-        let fields = headers.fields
-        if HTTPMutationValidator.isUpgradeCandidate(fields) {
-            errors.append(.init(code: .upgradeNotSupported, field: .headers))
-        } else if !headerError, errors.isEmpty, case .success(let wire) = target {
-            let unframed = fields.filter { !["content-length", "transfer-encoding"].contains($0.name.lowercased()) }
-            do {
-                try HTTPMutationValidator.validate(
-                    head: .request(HTTPMessageTarget(scheme: wire.scheme, host: wire.host, port: wire.port, method: method, pathAndQuery: wire.pathAndQuery), headers: unframed),
-                    body: HTTPBodyDescriptor(length: nil, complete: true, changed: false))
-            } catch let error as HTTPMutationError { errors.append(Self.issue(for: error)) }
-            catch { errors.append(.init(code: .invalidURL, field: .url)) }
-        }
-        switch body {
-        case .omitted: errors.append(.init(code: .bodyOmitted, field: .body))
-        case .pending: errors.append(.init(code: .bodyImporting, field: .body))
-        case .hex where body.bytes == nil: errors.append(.init(code: .invalidHex, field: .body))
-        default: break
-        }
-        if !ComposeDraftPolicy.timeoutRange.contains(policy.timeoutSeconds) { errors.append(.init(code: .timeoutOutOfRange, field: .policy)) }
-        let contentType = fields.value(for: "Content-Type")?.lowercased()
-        if let bytes = body.bytes, !bytes.isEmpty {
-            if contentType == nil { warnings.append(.init(code: .missingContentType, field: .body)) }
-            else if contentType!.contains("json"), case .text = body, (try? JSONSerialization.jsonObject(with: bytes, options: .fragmentsAllowed)) == nil {
-                warnings.append(.init(code: .bodyNotJSON, field: .body))
-            }
-        } else if let file = body.file, file.size > 0, contentType == nil {
-            warnings.append(.init(code: .missingContentType, field: .body))
-        }
-        if case .success(let wire) = target, let host = fields.value(for: "Host"), !wire.accepts(hostHeader: host) {
-            warnings.append(.init(code: .hostHeaderMismatch, field: .headers))
-        }
-        return errors + warnings
-    }
-    public func outgoingRequest(id: UUID) -> ComposeOutgoingRequest? {
-        guard !validate().contains(where: { $0.severity == .error }), case .success(let wire) = WireTarget.parse(url) else { return nil }
-        let bodyAsset = body.file
-        guard let bytes = bodyAsset == nil ? body.bytes : Data() else { return nil }
-        return ComposeOutgoingRequest(
-            id: id, method: method, url: wire.url, headers: headers.fields, body: bytes,
-            sourceFlowID: sourceFlowID, applyRules: policy.applyRules, timeoutSeconds: policy.timeoutSeconds,
-            http1Only: policy.http1Only, bodyAsset: bodyAsset)
-    }
-    private static func issue(for error: HTTPMutationError) -> ComposeDraftIssue {
-        switch error.code {
-        case .invalidMethod: .init(code: .invalidMethod, field: .method)
-        case .connectNotAllowed: .init(code: .connectNotAllowed, field: .method)
-        case .invalidScheme: .init(code: .unsupportedScheme, field: .url)
-        case .userinfoNotAllowed: .init(code: .userinfoNotAllowed, field: .url)
-        case .headerBlockTooLarge, .tooManyHeaderFields: .init(code: .headersTooLarge, field: .headers)
-        case .invalidHeaderName, .protectedHeader: .init(code: .invalidHeaderName, field: .headers)
-        case .invalidHeaderValue: .init(code: .invalidHeaderValue, field: .headers)
-        default: .init(code: .invalidURL, field: .url)
-        }
-    }
-    static let capturedBodyName = "request-body.bin"
-    private static func capturedBody(of flow: Flow, boundary: HTTPMessageBoundary) -> ComposeDraftBody {
-        switch ComposeImportEligibility.evaluate(flow: flow, boundary: boundary) {
-        case .blocked(let reason): return .omitted(.replay(reason))
-        case .importable(let slice): return .pending(CapturedBodyImport(slice: slice, displayName: capturedBodyName, size: Int64(slice.count)))
-        case .inline: break
-        }
-        let data: Data
-        do { data = try (flow.messages[boundary] != nil ? flow.messages[boundary]?.body?.load() : flow.requestBody?.load()) ?? Data() }
-        catch { return .omitted(.unreadable) }
-        if data.isEmpty { return .none }
-        let text = String(decoding: data, as: UTF8.self)
-        return Data(text.utf8) == data ? .text(text) : .hex(ComposeDraftBody.hexText(data))
-    }
+    return out
+  }
+  static func effectiveAvailable(_ f: Flow) -> Bool {
+    guard let up = f.messages[.upstreamRequest], let ut = up.target else { return false }
+    let (t, h) = ComposeDraft.originalRequest(of: f)
+    return ut != t || comparable(h, t) != comparable(up.headers, ut) || up.observedBytes != (f.messages[.downstreamRequest]?.observedBytes ?? UInt64(max(0, f.bytesSent)))
+  }
+  static func replay(_ f: Flow) -> ComposeEntryBlock? { edit(f) ?? { if case .failure(let r) = ReplayEligibility.evaluate(flow: f) { .body(r) } else { nil } }() }
 }
-
-public enum ComposeEntryBlock: Equatable, Sendable {
-    case tunnel, upgrade, body(ReplayBlockReason), noEffectiveRequest
-    public static let staticCases: [ComposeEntryBlock] = [.tunnel, .upgrade, .noEffectiveRequest]
-    public var localizationKey: String {
-        switch self {
-        case .tunnel: "compose.entry.blocked.tunnel"
-        case .upgrade: "compose.entry.blocked.upgrade"
-        case .body(let reason): reason.localizationKey
-        case .noEffectiveRequest: "compose.entry.blocked.noEffective"
-        }
-    }
-    public var localizedDescription: String { L10n.string(localizationKey) }
+struct ComposeResultPresentation: Equatable, Identifiable {
+  var id: UUID, flowID: Int?, response: CmpSnap?, isPartial: Bool, failureCode, failureMessage: String?, delivery: ComposeDeliveryState, elapsed: Duration?
+  init(id: UUID, outcome o: ComposeOutcome, elapsed: Duration?) {
+    (self.id, flowID, response, isPartial) = (id, o.flowID, o.response ?? o.partialResponse, o.response == nil && o.partialResponse != nil)
+    (failureCode, failureMessage, delivery, self.elapsed) = (o.failure?.code, o.failure?.message, o.delivery, elapsed)
+  }
+  var partialNotice: String? { isPartial ? ctr("response.partial") : nil }
+  var deliveryNotice: String? { failureMessage != nil && delivery == .unknown && response == nil ? ctr("response.deliveryUnknown") : nil }
 }
-
-public enum ComposeRequestVariant: String, Sendable, Equatable, CaseIterable { case original, effective }
-
-public enum ComposeEntry {
-    public static func edit(_ flow: Flow, variant: ComposeRequestVariant = .original) -> ComposeEntryBlock? {
-        if flow.method == "CONNECT" || flow.state == .tunnel { return .tunnel }
-        let headers = flow.messages[.downstreamRequest]?.headers ?? flow.requestHeaders
-        if HTTPMutationValidator.isUpgradeCandidate(headers) { return .upgrade }
-        return variant == .effective && !effectiveAvailable(flow) ? .noEffectiveRequest : nil
+@MainActor @Observable final class ComposeViewModel: Identifiable {
+  enum Phase { case idle, sending, done, failed }
+  struct IO {
+    let client: any ComposeClient, files: (any ComposeBodyFiles)?, access: ScopedFileAccess, acq: BodyLeaseAcquirer?
+    var task: Task<Void, Never>? = nil, owned: Set<UUID> = [], closed = false, sendID: UUID? = nil, base: ComposeDraft
+  }
+  let id = UUID()
+  var draft: ComposeDraft
+  private(set) var phase: Phase = .idle
+  private(set) var result: ComposeResultPresentation?
+  private(set) var notice: String?
+  private(set) var fileError: String?
+  private(set) var isImportingFile = false
+  private(set) var importProgress: (done: Int64, total: Int64)?
+  var editedURL = false
+  var triedSend = false
+  @ObservationIgnored var io: IO
+  init(draft: ComposeDraft, client: any ComposeClient, files: (any ComposeBodyFiles)? = nil, access: ScopedFileAccess = .securityScoped, acquireBody: BodyLeaseAcquirer? = nil) {
+    (self.draft, io) = (draft, .init(client: client, files: files, access: access, acq: acquireBody, base: draft))
+  }
+  var importProgressText: String? { importProgress.map { ctr("body.importing", Formatting.size(Int(clamping: $0.done)), Formatting.size(Int(clamping: $0.total))) } }
+  var issues: [CmpIss] { draft.validate() }
+  var shownIssues: [CmpIss] { (!editedURL && !triedSend && draft.url.isEmpty) ? issues.filter { $0.field != .url } : issues }
+  var isSending: Bool { phase == .sending }
+  var canSend: Bool { phase != .sending && !issues.contains { $0.severity == .error } }
+  var isSendEnabled: Bool { phase != .sending && (canSend || !shownIssues.contains { $0.severity == .error }) }
+  var closeAssessment: ComposeCloseAssessment { .init(isDirty: !draft.hasSameContent(as: io.base), isInFlight: phase == .sending || io.task != nil || isImportingFile) }
+  func setURL(_ t: String) { (editedURL, draft.setURL(t)).1 }
+  func send() async {
+    guard phase != .sending, !io.closed else { return }
+    triedSend = true
+    guard let req = draft.outgoingRequest(id: UUID()) else { return }
+    (io.base, notice, io.sendID, phase) = (draft, nil, req.id, .sending)
+    let t0 = ContinuousClock.now, out = await io.client.send(req)
+    guard io.sendID == req.id else { return }
+    (io.sendID, result, phase) = (nil, .init(id: req.id, outcome: out, elapsed: t0.duration(to: .now)), out.failure == nil ? .done : .failed)
+  }
+  func replayOnOpen() async {
+    guard isSafeReplay(draft.method) else { return (notice = ctr("replay.held", draft.method)) }
+    guard canSend else { return (notice = ctr("replay.notSent")) }
+    await send()
+  }
+  func cancel() { io.sendID.map(io.client.cancel) }
+  func cancelImport() { io.task?.cancel() }
+  func attachFile(_ u: URL) async {
+    guard !io.closed, !isImportingFile else { return }
+    fileError = nil
+    guard let fs = io.files else { return (fileError = ctr("body.file.noFiles")) }
+    isImportingFile = true
+    let imp = try? await io.access.withAccess(to: u) { try await fs.importFile(u, displayName: u.lastPathComponent) }
+    isImportingFile = false
+    guard let imp else { return (fileError = ctr("body.file.importFailed")) }
+    guard !io.closed else { return await fs.discard([imp.assetID]) }
+    let stale = io.owned
+    (io.owned, draft.body) = ([imp.assetID], .file(imp))
+    io.task?.cancel()
+    if !stale.isEmpty { await fs.discard(stale) }
+  }
+  func removeFile() async {
+    guard draft.body.file != nil else { return }
+    (draft.body, fileError) = (.none, nil)
+    await discardOwned()
+  }
+  func close() async {
+    io.closed = true
+    io.task?.cancel()
+    await io.task?.value
+    await discardOwned()
+  }
+  func importCapturedBody() async {
+    guard !io.closed, io.task == nil, case .pending(let cap) = draft.body else { return }
+    let t = Task { await self.runImport(cap) }
+    io.task = t
+    await t.value
+    io.task = nil
+  }
+  func runImport(_ cap: CapturedBodyImport) async {
+    importProgress = (0, cap.size)
+    defer { importProgress = nil }
+    var imp: ComposeBodyFile?
+    if let fs = io.files, let acq = io.acq, let l = try? acq(cap.slice.ref) {
+      let (base, chunk, total) = (cap.slice.offset, HTTPBodyReadLease.maxReadBytes, cap.size)
+      imp = try? await fs.importStream(expectedSize: total, displayName: cap.displayName) { off, maxB in
+        await MainActor.run { self.importProgress = (off, total) }
+        return try await l.read(offset: base + Int(off), maxBytes: min(maxB, chunk))
+      }
+      l.cancel()
     }
-    private static func comparableFields(_ headers: [HeaderField], target: HTTPMessageTarget) -> [[String]] {
-        var result: [[String]] = []
-        var cookieIdx: Int?
-        for field in ComposeDraft.strippingTransportFields(headers, target: target) {
-            let name = field.name.lowercased()
-            if name == "te" || name == "upgrade" { continue }
-            if name == "cookie", let idx = cookieIdx { result[idx][1] += "; " + field.value }
-            else {
-                if name == "cookie" { cookieIdx = result.count }
-                result.append([name, field.value])
-            }
-        }
-        return result
+    func arrive(_ b: CmpBody) {
+      draft.body = b
+      if io.base.body == .pending(cap) { io.base.body = b }
     }
-    public static func effectiveAvailable(_ flow: Flow) -> Bool {
-        guard let upstream = flow.messages[.upstreamRequest], let upTarget = upstream.target else { return false }
-        let (target, headers) = ComposeDraft.originalRequest(of: flow)
-        return upTarget != target
-            || comparableFields(headers, target: target) != comparableFields(upstream.headers, target: upTarget)
-            || upstream.observedBytes != (flow.messages[.downstreamRequest]?.observedBytes ?? UInt64(max(0, flow.bytesSent)))
+    guard let imp, let fs = io.files else { return draft.body == .pending(cap) ? arrive(.omitted(.importFailed)) : () }
+    guard !io.closed, draft.body == .pending(cap), !Task.isCancelled else {
+      await fs.discard([imp.assetID])
+      if !io.closed, draft.body == .pending(cap) { arrive(.omitted(.importFailed)) }
+      return
     }
-    public static func replay(_ flow: Flow) -> ComposeEntryBlock? {
-        if let block = edit(flow) { return block }
-        if case .failure(let reason) = ReplayEligibility.evaluate(flow: flow) { return .body(reason) }
-        return nil
-    }
+    io.owned.insert(imp.assetID)
+    arrive(.file(imp))
+  }
+  func discardOwned() async {
+    let owned = io.owned
+    io.owned = []
+    if !owned.isEmpty, let fs = io.files { await fs.discard(owned) }
+  }
 }
-
-struct URLText {
-    let base: Substring
-    let query, fragment: Substring?
-    init(_ text: String) {
-        let hash = text.firstIndex(of: "#")
-        fragment = hash.map { text[$0...] }
-        let before = text[..<(hash ?? text.endIndex)]
-        if let mark = before.firstIndex(of: "?") { (base, query) = (before[..<mark], before[before.index(after: mark)...]) }
-        else { (base, query) = (before, nil) }
+@MainActor @Observable final class ComposeWorkspaceModel {
+  enum CloseChoice { case saveDraft, discard, cancel }
+  struct Parked: Identifiable { let id: UUID, model: ComposeViewModel, parkedAt: Date }
+  struct Env {
+    var closing: Set<UUID> = []
+    let make: @MainActor (ComposeDraft) -> ComposeViewModel, now: () -> Date
+  }
+  static let maxParked = 20
+  private(set) var tabs: [ComposeViewModel] = []
+  var selectedID: UUID?
+  private(set) var parked: [Parked] = []
+  private(set) var pendingClose: UUID?
+  @ObservationIgnored var env: Env
+  init(make: @escaping @MainActor (ComposeDraft) -> ComposeViewModel, now: @escaping () -> Date = Date.init) { env = .init(make: make, now: now) }
+  var selected: ComposeViewModel? { selectedID.flatMap(tabs.byID) }
+  @discardableResult func open(_ d: ComposeDraft) -> ComposeViewModel {
+    let m = env.make(d)
+    tabs.append(m)
+    selectedID = m.id
+    return m
+  }
+  @discardableResult func newBlankTab() -> ComposeViewModel { open(ComposeDraft()) }
+  func cancelPendingClose() { pendingClose = nil }
+  func requestClose(_ id: UUID) async {
+    guard pendingClose == nil, !env.closing.contains(id), let m = tabs.byID(id) else { return }
+    guard m.closeAssessment == .none else { return (pendingClose = id) }
+    env.closing.insert(id)
+    await m.close()
+    removeTab(id)
+    env.closing.remove(id)
+  }
+  func resolveClose(_ c: CloseChoice) async {
+    guard let id = pendingClose else { return }
+    pendingClose = nil
+    guard c != .cancel, let m = tabs.byID(id) else { return }
+    m.cancel()
+    if c == .saveDraft {
+      removeTab(id)
+      parked.insert(.init(id: m.id, model: m, parkedAt: env.now()), at: 0)
+      if parked.count > Self.maxParked { await parked.removeLast().model.close() }
+    } else {
+      await m.close()
+      removeTab(id)
     }
+  }
+  func reopen(_ id: UUID) {
+    guard let i = parked.idx(id) else { return }
+    let e = parked.remove(at: i)
+    tabs.append(e.model)
+    selectedID = e.model.id
+  }
+  func discardParked(_ id: UUID) async { if let i = parked.idx(id) { await parked.remove(at: i).model.close() } }
+  static func title(of m: ComposeViewModel) -> String {
+    guard let h = URLComponents(string: m.draft.url)?.host, !h.isEmpty else { return ctr("page.untitled") }
+    return ctr("tab.title", m.draft.method, h)
+  }
+  func removeTab(_ id: UUID) {
+    guard let i = tabs.idx(id) else { return }
+    tabs.remove(at: i)
+    if selectedID == id { selectedID = i < tabs.count ? tabs[i].id : tabs.last?.id }
+  }
 }
-
-struct WireTarget {
-    let scheme, host: String
-    let port: Int
-    let authority: Substring
-    let pathAndQuery: String
-    var url: String { scheme + "://" + authority + pathAndQuery }
-    func accepts(hostHeader: String) -> Bool { HTTPAuthority.accepts(hostHeader: hostHeader, scheme: scheme, host: host, port: port) }
-    static func parse(_ text: String) -> Result<WireTarget, ComposeDraftIssue.Code> {
-        guard let sep = text.range(of: "://") else { return .failure(.unsupportedScheme) }
-        let scheme = text[..<sep.lowerBound]
-        guard ["http", "https"].contains(scheme.lowercased()) else { return .failure(.unsupportedScheme) }
-        let rest = text[sep.upperBound...]
-        let end = rest.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? rest.endIndex
-        let authority = rest[..<end]
-        if authority.contains("@") { return .failure(.userinfoNotAllowed) }
-        guard let (host, port) = HTTPAuthority.parse(authority, defaultPort: HTTPAuthority.defaultPort(scheme: String(scheme)), strictPort: true) else {
-            return .failure(.invalidURL)
-        }
-        let parts = URLText(String(rest[end...]))
-        let target = (parts.base.isEmpty ? "/" : String(parts.base)) + (parts.query.map { "?" + $0 } ?? "")
-        guard hasValidEscapes(target) else { return .failure(.invalidPercentEncoding) }
-        return .success(WireTarget(scheme: String(scheme), host: host, port: port, authority: authority, pathAndQuery: encodeForWire(target)))
-    }
-    private static func hasValidEscapes(_ text: String) -> Bool {
-        let bytes = Array(text.utf8)
-        let isHex: (UInt8) -> Bool = { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
-        var i = 0
-        while i < bytes.count {
-            if bytes[i] == 37 {
-                guard i + 2 < bytes.count, isHex(bytes[i + 1]), isHex(bytes[i + 2]) else { return false }
-                i += 3
-            } else { i += 1 }
-        }
-        return true
-    }
-    private static let wireBytes: Set<UInt8> = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?%".utf8)
-    private static func encodeForWire(_ text: String) -> String {
-        text.utf8.map { wireBytes.contains($0) ? String(UnicodeScalar($0)) : String(format: "%%%02X", $0) }.joined()
-    }
+struct RepeatOptions: Equatable {
+  static let countRange = 1...1000, concurrencyRange = 1...10, intervalMillisecondsRange = 0...60_000
+  var count = 10, concurrency = 1, intervalMilliseconds = 0, applyRules = false
+  var isValid: Bool { Self.countRange.contains(count) && Self.concurrencyRange.contains(concurrency) && Self.intervalMillisecondsRange.contains(intervalMilliseconds) }
+  func clamped() -> RepOpts { .init(count: min(max(count, 1), 1000), concurrency: min(max(concurrency, 1), 10), intervalMilliseconds: min(max(intervalMilliseconds, 0), 60_000), applyRules: applyRules) }
 }
-
-enum HTTPTokens {
-    private static let tokenExtras: Set<UInt8> = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
-    static func isToken(_ text: String) -> Bool {
-        !text.isEmpty && text.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || tokenExtras.contains($0) }
-    }
-    static func isFieldValue(_ text: String) -> Bool { text.utf8.allSatisfy { $0 == 9 || ($0 >= 32 && $0 != 127) } }
+enum RepeatField: CaseIterable {
+  case count, concurrency, interval
+  var range: ClosedRange<Int> { self == .count ? RepOpts.countRange : self == .concurrency ? RepOpts.concurrencyRange : RepOpts.intervalMillisecondsRange }
+  var keyPath: WritableKeyPath<RepOpts, Int> { self == .count ? \.count : self == .concurrency ? \.concurrency : \.intervalMilliseconds }
 }
-
-public struct ComposeResultPresentation: Equatable, Sendable, Identifiable {
-    public static let messageKeys = ["compose.response.partial", "compose.response.deliveryUnknown", "compose.response.summary", "compose.response.truncated"]
-    public static var partialText: String { L10n.string("compose.response.partial") }
-    public static var deliveryUnknownText: String { L10n.string("compose.response.deliveryUnknown") }
-    public var id: UUID
-    public var flowID: Int?
-    public var response: ComposeResponseSnapshot?
-    public var isPartial: Bool
-    public var failureCode, failureMessage: String?
-    public var delivery: ComposeDeliveryState
-    public var elapsed: Duration?
-    public init(id: UUID, outcome: ComposeOutcome, elapsed: Duration?) {
-        (self.id, flowID, response, isPartial) = (id, outcome.flowID, outcome.response ?? outcome.partialResponse, outcome.response == nil && outcome.partialResponse != nil)
-        (failureCode, failureMessage, delivery, self.elapsed) = (outcome.failure?.code, outcome.failure?.message, outcome.delivery, elapsed)
-    }
-    public var partialNotice: String? { isPartial ? Self.partialText : nil }
-    public var deliveryNotice: String? { failureMessage != nil && delivery == .unknown && response == nil ? Self.deliveryUnknownText : nil }
+enum RepeatFieldIssue: Equatable { case notANumber, outOfRange(ClosedRange<Int>) }
+struct RepeatProgress: Equatable {
+  var total = 0, started = 0, succeeded = 0, failed = 0, cancelled = 0
+  var finished: Int { succeeded + failed + cancelled }
 }
-
-public enum ComposeReplay {
-    public static let messageKeys = ["compose.replay.held", "compose.replay.notSent"]
-    public static func sendsImmediately(method: String) -> Bool { method == "GET" || method == "HEAD" || method == "OPTIONS" }
-    public static func heldNotice(method: String) -> String { L10n.format("compose.replay.held", method) }
-    public static var notSentNotice: String { L10n.string("compose.replay.notSent") }
-}
-
-@MainActor @Observable public final class ComposeViewModel: Identifiable {
-    public enum Phase: Equatable, Sendable { case idle, sending, done, failed }
-    public let id = UUID()
-    public var draft: ComposeDraft
-    public private(set) var phase: Phase = .idle
-    public private(set) var result: ComposeResultPresentation?
-    public private(set) var notice: String?
-    public private(set) var fileError: String?
-    public private(set) var isImportingFile = false
-    public private(set) var importProgress: (done: Int64, total: Int64)?
-    @ObservationIgnored private let client: any ComposeClient
-    @ObservationIgnored private let files: (any ComposeBodyFiles)?
-    @ObservationIgnored private let access: ScopedFileAccess
-    @ObservationIgnored private let acquireBody: (@Sendable (BodyRef) throws -> HTTPBodyReadLease)?
-    @ObservationIgnored private var importTask: Task<Void, Never>?
-    @ObservationIgnored private var ownedAssets: Set<UUID> = []
-    @ObservationIgnored private var isClosed = false
-    @ObservationIgnored private var activeSendID: UUID?
-    @ObservationIgnored private var baseline: ComposeDraft
-    private var hasEditedURL = false
-    private var hasTriedToSend = false
-    public init(
-        draft: ComposeDraft, client: any ComposeClient, files: (any ComposeBodyFiles)? = nil,
-        access: ScopedFileAccess = .securityScoped, acquireBody: (@Sendable (BodyRef) throws -> HTTPBodyReadLease)? = nil
-    ) {
-        (self.draft, self.baseline, self.client, self.files, self.access, self.acquireBody) = (draft, draft, client, files, access, acquireBody)
+struct RepeatFailure: Equatable { var index: Int, code, message: String }
+@MainActor @Observable final class RepeatRunModel {
+  enum Phase { case ready, running, finished, cancelled }
+  struct Run {
+    let client: any ComposeClient, sleep: @Sendable (Duration) async throws -> Void
+    var next = 1, inFlight: Set<UUID> = [], cancelled = false, task: Task<Void, Never>? = nil
+  }
+  static let failureLimit = 20, invalidDraftCode = "repeat.invalidDraft"
+  let runID: UUID
+  var confirmedUnsafe = false
+  private(set) var phase = Phase.ready
+  private(set) var progress = RepeatProgress()
+  private(set) var failures: [RepeatFailure] = []
+  private(set) var flowIDs: [Int] = []
+  var stored: RepOpts
+  var texts: [RepeatField: String] = [:]
+  @ObservationIgnored let draft: ComposeDraft
+  @ObservationIgnored var run: Run
+  init(draft: ComposeDraft, client: any ComposeClient, options: RepOpts = .init(), runID: UUID = UUID(), sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+    (self.draft, stored, self.runID, run) = (draft, options, runID, .init(client: client, sleep: sleep))
+    syncTexts()
+  }
+  var options: RepOpts {
+    get { stored }
+    set {
+      guard phase == .ready else { return }
+      if newValue.count != stored.count { confirmedUnsafe = false }
+      let ch = RepeatField.allCases.contains { newValue[keyPath: $0.keyPath] != stored[keyPath: $0.keyPath] }
+      stored = newValue
+      if ch { syncTexts() }
     }
-    public var importProgressText: String? {
-        importProgress.map { L10n.format("compose.body.importing", Formatting.size(Int(clamping: $0.done)), Formatting.size(Int(clamping: $0.total))) }
+  }
+  func text(of f: RepeatField) -> String { texts[f] ?? "" }
+  func setText(_ t: String, of f: RepeatField) {
+    guard phase == .ready else { return }
+    texts[f] = t
+    guard let v = Self.parse(t) else { return }
+    if f == .count, v != stored.count { confirmedUnsafe = false }
+    stored[keyPath: f.keyPath] = v
+  }
+  func issue(of f: RepeatField) -> RepeatFieldIssue? {
+    guard let v = Self.parse(text(of: f)) else { return .notANumber }
+    return f.range.contains(v) ? nil : .outOfRange(f.range)
+  }
+  func message(of f: RepeatField) -> String? {
+    switch issue(of: f) { case nil: nil case .notANumber?: tr("repeat.sheet.error.notNumber") case .outOfRange(let r)?: tr("repeat.sheet.error.range", r.lowerBound, r.upperBound) }
+  }
+  var requiresConfirmation: Bool { !isSafeReplay(draft.method) }
+  var canStart: Bool { phase == .ready && RepeatField.allCases.allSatisfy { issue(of: $0) == nil } && stored.isValid && (!requiresConfirmation || confirmedUnsafe) }
+  static func parse(_ s: String) -> Int? {
+    let t = s.trimmed
+    return !t.isEmpty && t.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "-" || $0 == "+" }) ? Int(t) : nil
+  }
+  func syncTexts() { texts = Dictionary(uniqueKeysWithValues: RepeatField.allCases.map { ($0, "\(stored[keyPath: $0.keyPath])") }) }
+  func start() async {
+    guard canStart else { return }
+    let opts = stored
+    (phase, progress) = (.running, .init(total: opts.count))
+    guard let tpl = draft.outgoingRequest(id: UUID()) else {
+      return ((failures, phase) = ([.init(index: 0, code: Self.invalidDraftCode, message: tr("repeat.failure.invalidDraft"))], .finished))
     }
-    public var issues: [ComposeDraftIssue] { draft.validate() }
-    public var shownIssues: [ComposeDraftIssue] { (!hasEditedURL && !hasTriedToSend && draft.url.isEmpty) ? issues.filter { $0.field != .url } : issues }
-    public var isSending: Bool { phase == .sending }
-    public var canSend: Bool { phase != .sending && !issues.contains { $0.severity == .error } }
-    public var isSendEnabled: Bool { phase != .sending && (canSend || !shownIssues.contains { $0.severity == .error }) }
-    public var closeAssessment: ComposeCloseAssessment {
-        ComposeCloseAssessment(isDirty: !draft.hasSameContent(as: baseline), isInFlight: phase == .sending || importTask != nil || isImportingFile)
-    }
-    public func setURL(_ text: String) {
-        hasEditedURL = true
-        draft.setURL(text)
-    }
-    public func send() async {
-        guard phase != .sending, !isClosed else { return }
-        hasTriedToSend = true
-        guard let request = draft.outgoingRequest(id: UUID()) else { return }
-        (baseline, notice, activeSendID, phase) = (draft, nil, request.id, .sending)
-        let started = ContinuousClock.now
-        let outcome = await client.send(request)
-        guard activeSendID == request.id else { return }
-        (activeSendID, result, phase) = (nil, ComposeResultPresentation(id: request.id, outcome: outcome, elapsed: started.duration(to: .now)), outcome.failure == nil ? .done : .failed)
-    }
-    public func replayOnOpen() async {
-        guard ComposeReplay.sendsImmediately(method: draft.method) else {
-            notice = ComposeReplay.heldNotice(method: draft.method)
-            return
+    let t = Task { @MainActor in await withTaskGroup(of: Void.self) { g in for _ in 0..<min(opts.concurrency, opts.count) { g.addTask { await self.runLane(opts, tpl) } } } }
+    run.task = t
+    await withTaskCancellationHandler { await t.value } onCancel: { Task { @MainActor in self.cancel() } }
+    run.task = nil
+    phase = run.cancelled && (progress.started < progress.total || progress.cancelled > 0) ? .cancelled : .finished
+  }
+  func cancel() {
+    guard phase == .running, !run.cancelled else { return }
+    run.cancelled = true
+    run.inFlight.forEach(run.client.cancel)
+    run.task?.cancel()
+  }
+  func runLane(_ o: RepOpts, _ tpl: CmpReq) async {
+    while !run.cancelled, run.next <= o.count {
+      let idx = run.next
+      run.next += 1
+      var req = tpl
+      (req.id, req.applyRules, req.repeatTag) = (UUID(), o.applyRules, .init(runID: runID, index: idx, total: o.count))
+      progress.started += 1
+      run.inFlight.insert(req.id)
+      let out = await run.client.send(req)
+      run.inFlight.remove(req.id)
+      if let fid = out.flowID { flowIDs.append(fid) }
+      if let f = out.failure {
+        if f.isCancellation { progress.cancelled += 1 } else {
+          progress.failed += 1
+          if failures.count < Self.failureLimit { failures.append(.init(index: idx, code: f.code, message: f.message)) }
         }
-        guard canSend else {
-            notice = ComposeReplay.notSentNotice
-            return
-        }
-        await send()
+      } else { progress.succeeded += 1 }
+      guard o.intervalMilliseconds > 0, !run.cancelled, run.next <= o.count else { continue }
+      if (try? await run.sleep(.milliseconds(o.intervalMilliseconds))) == nil { return }
     }
-    public func cancel() { if let id = activeSendID { client.cancel(id) } }
-    public func closeConfirmed() async {
-        cancel()
-        await close()
-    }
-    public func cancelImport() { importTask?.cancel() }
-    public func attachFile(_ url: URL) async {
-        guard !isClosed, !isImportingFile else { return }
-        fileError = nil
-        guard let files else {
-            fileError = L10n.string("compose.body.file.noFiles")
-            return
-        }
-        isImportingFile = true
-        let name = url.lastPathComponent
-        let imported = try? await access.withAccess(to: url) { try await files.importFile(url, displayName: name) }
-        isImportingFile = false
-        guard let imported else {
-            fileError = L10n.string("compose.body.file.importFailed")
-            return
-        }
-        guard !isClosed else {
-            await files.discard([imported.assetID])
-            return
-        }
-        let stale = ownedAssets
-        ownedAssets = [imported.assetID]
-        importTask?.cancel()
-        draft.body = .file(imported)
-        if !stale.isEmpty { await files.discard(stale) }
-    }
-    public func removeFile() async {
-        guard draft.body.file != nil else { return }
-        (draft.body, fileError) = (.none, nil)
-        await discardOwned()
-    }
-    public func close() async {
-        isClosed = true
-        let running = importTask
-        running?.cancel()
-        await running?.value
-        await discardOwned()
-    }
-    public func importCapturedBody() async {
-        guard !isClosed, importTask == nil, case .pending(let captured) = draft.body else { return }
-        let task = Task { await self.runImport(captured) }
-        importTask = task
-        await task.value
-        importTask = nil
-    }
-    private func runImport(_ captured: CapturedBodyImport) async {
-        importProgress = (0, captured.size)
-        defer { importProgress = nil }
-        var imported: ComposeBodyFile?
-        if let files, let acquireBody, let lease = try? acquireBody(captured.slice.ref) {
-            let (base, chunk, total) = (captured.slice.offset, HTTPBodyReadLease.maxReadBytes, captured.size)
-            imported = try? await files.importStream(expectedSize: total, displayName: captured.displayName) { offset, maxBytes in
-                await self.setImportProgress(done: offset, total: total)
-                return try await lease.read(offset: base + Int(offset), maxBytes: min(maxBytes, chunk))
-            }
-            lease.cancel()
-        }
-        guard let imported, let files else {
-            if draft.body == .pending(captured) { arrive(.omitted(.importFailed), replacing: captured) }
-            return
-        }
-        guard !isClosed, draft.body == .pending(captured), !Task.isCancelled else {
-            await files.discard([imported.assetID])
-            if !isClosed, draft.body == .pending(captured) { arrive(.omitted(.importFailed), replacing: captured) }
-            return
-        }
-        ownedAssets.insert(imported.assetID)
-        arrive(.file(imported), replacing: captured)
-    }
-    private func arrive(_ body: ComposeDraftBody, replacing captured: CapturedBodyImport) {
-        draft.body = body
-        if baseline.body == .pending(captured) { baseline.body = body }
-    }
-    private func setImportProgress(done: Int64, total: Int64) { importProgress = (done, total) }
-    private func discardOwned() async {
-        let owned = ownedAssets
-        ownedAssets = []
-        if !owned.isEmpty, let files { await files.discard(owned) }
-    }
-}
-
-@MainActor @Observable public final class ComposeWorkspaceModel {
-    public enum CloseChoice: Sendable { case saveDraft, discard, cancel }
-    public struct Parked: Identifiable {
-        public let id: UUID
-        public let model: ComposeViewModel
-        public let parkedAt: Date
-    }
-    public static let maxParked = 20
-    public static let messageKeys = ["compose.page.untitled", "compose.tab.title"]
-    public private(set) var tabs: [ComposeViewModel] = []
-    public var selectedID: UUID?
-    public private(set) var parked: [Parked] = []
-    public private(set) var pendingClose: UUID?
-    @ObservationIgnored private var closing: Set<UUID> = []
-    @ObservationIgnored private let make: @MainActor (ComposeDraft) -> ComposeViewModel
-    @ObservationIgnored private let now: () -> Date
-    public init(make: @escaping @MainActor (ComposeDraft) -> ComposeViewModel, now: @escaping () -> Date = Date.init) {
-        (self.make, self.now) = (make, now)
-    }
-    public var selected: ComposeViewModel? { tabs.first { $0.id == selectedID } }
-    @discardableResult public func open(_ draft: ComposeDraft) -> ComposeViewModel {
-        let model = make(draft)
-        tabs.append(model)
-        selectedID = model.id
-        return model
-    }
-    @discardableResult public func newBlankTab() -> ComposeViewModel { open(ComposeDraft()) }
-    public func cancelPendingClose() { pendingClose = nil }
-    public func requestClose(_ id: UUID) async {
-        guard pendingClose == nil, !closing.contains(id), let model = tabs.first(where: { $0.id == id }) else { return }
-        if model.closeAssessment == .none {
-            closing.insert(id)
-            await model.close()
-            removeTab(id)
-            closing.remove(id)
-        } else { pendingClose = id }
-    }
-    public func resolveClose(_ choice: CloseChoice) async {
-        guard let id = pendingClose else { return }
-        pendingClose = nil
-        guard choice != .cancel, let model = tabs.first(where: { $0.id == id }) else { return }
-        if choice == .saveDraft {
-            model.cancel()
-            removeTab(id)
-            parked.insert(Parked(id: model.id, model: model, parkedAt: now()), at: 0)
-            if parked.count > Self.maxParked { await parked.removeLast().model.close() }
-        } else {
-            await model.closeConfirmed()
-            removeTab(id)
-        }
-    }
-    public func reopen(_ parkedID: UUID) {
-        guard let index = parked.firstIndex(where: { $0.id == parkedID }) else { return }
-        let entry = parked.remove(at: index)
-        tabs.append(entry.model)
-        selectedID = entry.model.id
-    }
-    public func discardParked(_ parkedID: UUID) async {
-        if let index = parked.firstIndex(where: { $0.id == parkedID }) { await parked.remove(at: index).model.close() }
-    }
-    public static func title(of model: ComposeViewModel, localizer: Localizer = L10n.localizer) -> String {
-        guard let host = URLComponents(string: model.draft.url)?.host, !host.isEmpty else { return localizer.string("compose.page.untitled") }
-        return localizer.format("compose.tab.title", arguments: [model.draft.method, host])
-    }
-    private func removeTab(_ id: UUID) {
-        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs.remove(at: index)
-        if selectedID == id { selectedID = index < tabs.count ? tabs[index].id : tabs.last?.id }
-    }
-}
-
-public struct RepeatOptions: Equatable, Sendable {
-    public static let countRange = 1...1000, concurrencyRange = 1...10, intervalMillisecondsRange = 0...60_000
-    public var count = 10, concurrency = 1, intervalMilliseconds = 0
-    public var applyRules = false
-    public init() {}
-    public var isValid: Bool {
-        Self.countRange.contains(count) && Self.concurrencyRange.contains(concurrency) && Self.intervalMillisecondsRange.contains(intervalMilliseconds)
-    }
-    public func clamped() -> RepeatOptions {
-        var o = self
-        o.count = min(max(count, Self.countRange.lowerBound), Self.countRange.upperBound)
-        o.concurrency = min(max(concurrency, Self.concurrencyRange.lowerBound), Self.concurrencyRange.upperBound)
-        o.intervalMilliseconds = min(max(intervalMilliseconds, Self.intervalMillisecondsRange.lowerBound), Self.intervalMillisecondsRange.upperBound)
-        return o
-    }
-}
-
-public enum RepeatField: Sendable, CaseIterable {
-    case count, concurrency, interval
-    public var range: ClosedRange<Int> {
-        switch self {
-        case .count: RepeatOptions.countRange
-        case .concurrency: RepeatOptions.concurrencyRange
-        case .interval: RepeatOptions.intervalMillisecondsRange
-        }
-    }
-}
-public enum RepeatFieldIssue: Equatable, Sendable { case notANumber, outOfRange(ClosedRange<Int>) }
-
-public struct RepeatProgress: Equatable, Sendable {
-    public var total = 0, started = 0, succeeded = 0, failed = 0, cancelled = 0
-    public var finished: Int { succeeded + failed + cancelled }
-}
-
-public struct RepeatFailure: Equatable, Sendable {
-    public var index: Int
-    public var code, message: String
-}
-
-public enum RepeatSafety {
-    public static func requiresConfirmation(method: String) -> Bool { !ComposeReplay.sendsImmediately(method: method) }
-}
-
-@MainActor @Observable public final class RepeatRunModel {
-    public enum Phase: Equatable, Sendable { case ready, running, finished, cancelled }
-    public static let failureLimit = 20
-    public static let invalidDraftCode = "repeat.invalidDraft"
-    public let runID: UUID
-    public var confirmedUnsafe = false
-    public private(set) var phase = Phase.ready
-    public private(set) var progress = RepeatProgress()
-    public private(set) var failures: [RepeatFailure] = []
-    public private(set) var flowIDs: [Int] = []
-    private var storedOptions: RepeatOptions
-    private var fieldTexts: [RepeatField: String] = [:]
-    @ObservationIgnored public let draft: ComposeDraft
-    @ObservationIgnored private let client: any ComposeClient
-    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
-    @ObservationIgnored private var nextIndex = 1
-    @ObservationIgnored private var inFlight: Set<UUID> = []
-    @ObservationIgnored private var cancelRequested = false
-    @ObservationIgnored private var runTask: Task<Void, Never>?
-    public init(
-        draft: ComposeDraft, client: any ComposeClient, options: RepeatOptions = RepeatOptions(), runID: UUID = UUID(),
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
-    ) {
-        (self.draft, self.client, self.storedOptions, self.runID, self.sleep) = (draft, client, options, runID, sleep)
-        syncTexts()
-    }
-    public var options: RepeatOptions {
-        get { storedOptions }
-        set {
-            guard phase == .ready else { return }
-            if newValue.count != storedOptions.count { confirmedUnsafe = false }
-            let changed = (newValue.count, newValue.concurrency, newValue.intervalMilliseconds) != (storedOptions.count, storedOptions.concurrency, storedOptions.intervalMilliseconds)
-            storedOptions = newValue
-            if changed { syncTexts() }
-        }
-    }
-    public func text(of field: RepeatField) -> String { fieldTexts[field] ?? "" }
-    public func setText(_ text: String, of field: RepeatField) {
-        guard phase == .ready else { return }
-        fieldTexts[field] = text
-        guard let value = Self.parse(text) else { return }
-        switch field {
-        case .count:
-            if value != storedOptions.count { confirmedUnsafe = false }
-            storedOptions.count = value
-        case .concurrency: storedOptions.concurrency = value
-        case .interval: storedOptions.intervalMilliseconds = value
-        }
-    }
-    public func issue(of field: RepeatField) -> RepeatFieldIssue? {
-        guard let value = Self.parse(text(of: field)) else { return .notANumber }
-        return field.range.contains(value) ? nil : .outOfRange(field.range)
-    }
-    public func message(of field: RepeatField) -> String? {
-        switch issue(of: field) {
-        case nil: nil
-        case .notANumber?: L10n.string("repeat.sheet.error.notNumber")
-        case .outOfRange(let range)?: L10n.format("repeat.sheet.error.range", range.lowerBound, range.upperBound)
-        }
-    }
-    public var requiresConfirmation: Bool { RepeatSafety.requiresConfirmation(method: draft.method) }
-    public var canStart: Bool {
-        phase == .ready && RepeatField.allCases.allSatisfy { issue(of: $0) == nil } && storedOptions.isValid && (!requiresConfirmation || confirmedUnsafe)
-    }
-    private static func parse(_ text: String) -> Int? {
-        let trimmed = text.trimmed
-        return !trimmed.isEmpty && trimmed.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "-" || $0 == "+" }) ? Int(trimmed) : nil
-    }
-    private func syncTexts() {
-        fieldTexts = [.count: "\(storedOptions.count)", .concurrency: "\(storedOptions.concurrency)", .interval: "\(storedOptions.intervalMilliseconds)"]
-    }
-    public func start() async {
-        guard canStart else { return }
-        let options = storedOptions
-        (phase, progress) = (.running, RepeatProgress(total: options.count))
-        guard let template = draft.outgoingRequest(id: UUID()) else {
-            failures = [RepeatFailure(index: 0, code: Self.invalidDraftCode, message: L10n.string("repeat.failure.invalidDraft"))]
-            phase = .finished
-            return
-        }
-        let task = Task { @MainActor in
-            await withTaskGroup(of: Void.self) { group in
-                for _ in 0..<min(options.concurrency, options.count) { group.addTask { await self.runLane(options, template: template) } }
-            }
-        }
-        runTask = task
-        await withTaskCancellationHandler { await task.value } onCancel: { Task { @MainActor in self.cancel() } }
-        runTask = nil
-        phase = cancelRequested && (progress.started < progress.total || progress.cancelled > 0) ? .cancelled : .finished
-    }
-    public func cancel() {
-        guard phase == .running, !cancelRequested else { return }
-        cancelRequested = true
-        inFlight.forEach(client.cancel)
-        runTask?.cancel()
-    }
-    private func runLane(_ options: RepeatOptions, template: ComposeOutgoingRequest) async {
-        while !cancelRequested, nextIndex <= options.count {
-            let index = nextIndex
-            nextIndex += 1
-            var req = template
-            (req.id, req.applyRules, req.repeatTag) = (UUID(), options.applyRules, RepeatRunTag(runID: runID, index: index, total: options.count))
-            progress.started += 1
-            inFlight.insert(req.id)
-            let outcome = await client.send(req)
-            inFlight.remove(req.id)
-            if let flowID = outcome.flowID { flowIDs.append(flowID) }
-            if let failure = outcome.failure {
-                if failure.isCancellation { progress.cancelled += 1 }
-                else {
-                    progress.failed += 1
-                    if failures.count < Self.failureLimit { failures.append(RepeatFailure(index: index, code: failure.code, message: failure.message)) }
-                }
-            } else { progress.succeeded += 1 }
-            guard options.intervalMilliseconds > 0, !cancelRequested, nextIndex <= options.count else { continue }
-            if (try? await sleep(.milliseconds(options.intervalMilliseconds))) == nil { return }
-        }
-    }
+  }
 }

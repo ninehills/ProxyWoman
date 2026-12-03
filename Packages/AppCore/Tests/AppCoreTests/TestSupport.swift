@@ -1,208 +1,102 @@
 @testable import ProxyWomanCore
 import Foundation
 import Localization
+import os
 import Testing
 
 struct ProductionChineseTrait: SuiteTrait, TestTrait, TestScoping {
-    var isRecursive: Bool { true }
-    func provideScope(for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void) async throws {
-        L10n.pinLanguageForTesting("zh-Hans")
-        try await function()
-    }
+  var isRecursive: Bool { true }
+  func provideScope(for test: Test, testCase: Test.Case?, performing f: @Sendable () async throws -> Void) async throws {
+    L10n.pinLanguageForTesting("zh-Hans")
+    try await f()
+  }
 }
+extension Trait where Self == ProductionChineseTrait { static var productionChinese: Self { Self() } }
 
-extension Trait where Self == ProductionChineseTrait {
-    static var productionChinese: Self { Self() }
-}
+func fail(_ m: String) { Issue.record(Comment(rawValue: m)) }
+func utf(_ s: String) -> Data { Data(s.utf8) }
+func hdr(_ n: String, _ v: String) -> HdrField { .init(name: n, value: v) }
+func ts(_ s: Double) -> Date { Date(timeIntervalSince1970: s) }
+func fURL(_ p: String) -> URL { URL(fileURLWithPath: p) }
+func tmpURL(_ p: String) -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("pw-\(p)-\(UUID().uuidString)") }
+let okAccess = ScopedFileAccess(start: { _ in true }, stop: { _ in })
 
 func makeFlow(
-    id: Int = 1, scheme: String = "https", method: String = "GET", host: String = "api.example.com",
-    port: Int = 443, path: String = "/v1/items?a=1", headers: [HeaderField] = [],
-    body: Data? = nil, status: Int? = 200, responseHeaders: [HeaderField] = [],
-    responseBody: Data? = nil, state: FlowState = .completed
+  id: Int = 1, method: String = "GET", host: String = "a.test", path: String = "/v1?a=1",
+  headers: [HdrField] = [], body: Data? = nil, status: Int? = 200,
+  resHeaders: [HdrField] = [], resBody: Data? = nil, state: FlowState = .completed
 ) -> Flow {
-    var flow = Flow(id: id, startedAt: Date(timeIntervalSince1970: 1_700_000_000), scheme: scheme, method: method, host: host, port: port, path: path, requestHeaders: headers)
-    flow.state = state
-    flow.statusCode = status
-    flow.statusReason = status == nil ? nil : "OK"
-    flow.requestBody = body.map(BodyRef.memory)
-    flow.responseHeaders = responseHeaders
-    flow.responseBody = responseBody.map(BodyRef.memory)
-    flow.bytesSent = body?.count ?? 0
-    flow.bytesReceived = responseBody?.count ?? 0
-    let target = HTTPMessageTarget(scheme: scheme, host: host, port: port, method: method, pathAndQuery: path)
-    flow.messages[.downstreamRequest] = HTTPMessageSnapshot(
-        boundary: .downstreamRequest, head: .request(target, headers: headers),
-        body: body.map { HTTPBodySlice(ref: .memory($0), offset: 0, count: $0.count) },
-        bodyState: .complete, observedBytes: UInt64(body?.count ?? 0), transferState: .finished)
-    if let status {
-        let respBody = responseBody.map { HTTPBodySlice(ref: .memory($0), offset: 0, count: $0.count) }
-        let respHead = HTTPMessageHead.response(status: status, reason: "OK", headers: responseHeaders)
-        flow.messages[.upstreamResponse] = HTTPMessageSnapshot(
-            boundary: .upstreamResponse, head: respHead, body: respBody,
-            bodyState: .complete, observedBytes: UInt64(responseBody?.count ?? 0), transferState: .finished)
-        flow.messages[.downstreamResponse] = HTTPMessageSnapshot(
-            boundary: .downstreamResponse, head: respHead, body: respBody,
-            bodyState: .complete, observedBytes: UInt64(responseBody?.count ?? 0), transferState: .finished)
-    }
-    return flow
+  var f = Flow(id: id, startedAt: ts(1_700_000_000), scheme: "https", method: method, host: host, port: 443, path: path, requestHeaders: headers)
+  (f.state, f.statusCode, f.statusReason) = (state, status, status == nil ? nil : "OK")
+  (f.requestBody, f.responseHeaders, f.responseBody) = (body.map(BodyRef.memory), resHeaders, resBody.map(BodyRef.memory))
+  (f.bytesSent, f.bytesReceived) = (body?.count ?? 0, resBody?.count ?? 0)
+  let t = MsgTarget(scheme: "https", host: host, port: 443, method: method, pathAndQuery: path)
+  let sl: (Data?) -> HTTPBodySlice? = { $0.map { .init(ref: .memory($0), offset: 0, count: $0.count) } }
+  f.messages[.downstreamRequest] = .init(boundary: .downstreamRequest, head: .request(t, headers: headers), body: sl(body), bodyState: .complete, observedBytes: UInt64(f.bytesSent), transferState: .finished)
+  if let status {
+    f.messages[.upstreamResponse] = .init(boundary: .upstreamResponse, head: .response(status: status, reason: "OK", headers: resHeaders), body: sl(resBody), bodyState: .complete, observedBytes: UInt64(f.bytesReceived), transferState: .finished)
+  }
+  return f
 }
-
-func makeRule(
-    id: UUID = UUID(), name: String = "Rule", enabled: Bool = true, order: Int = 0,
-    groupID: UUID? = nil, host: String? = "a.test", path: PathMatch = .any,
-    action: ActionKind = .mark(MarkAction(background: "#FFEC1A4D")), isFinal: Bool = false, note: String? = nil
-) -> Rule {
-    var matcher = RuleMatcher()
-    matcher.hostPattern = host
-    matcher.path = path
-    var rule = Rule(id: id, name: name, enabled: enabled, order: order, matcher: matcher, annotation: .hide)
-    rule.groupID = groupID
-    rule.actions = [RuleAction(action, isFinal: isFinal)]
-    rule.note = note
-    return rule
+func makeRule(_ name: String = "R", on: Bool = true, order: Int = 0, group: UUID? = nil, action: ActKind = .mark(.init(background: "#FFEC1A4D"))) -> Rule {
+  var r = Rule(id: UUID(), name: name, enabled: on, order: order, matcher: .init(hostPattern: "a.test"), annotation: .hide)
+  (r.groupID, r.actions) = (group, [RAct(action)])
+  return r
 }
+func makeGroup(_ name: String, parent: UUID? = nil, order: Int = 0) -> RuleGroup { .init(name: name, enabled: true, parentID: parent, order: order) }
 
-func makeAsset(id: UUID = UUID(), name: String = "mock.json", size: Int64 = 12) -> ManagedAsset {
-    ManagedAsset(id: id, size: size, displayName: name, importedAt: Date(timeIntervalSince1970: 1000))
-}
-
-actor MockRuleStore {
-    var snapshot: RuleSnapshot
-    var loadError: (any Error)?
-    var saveError: (any Error)?
-    var ackError: (any Error)?
-    var loadCalls = 0
-    var saveCalls = 0
-    var discarded: [Set<UUID>] = []
-    var assets: [UUID: ManagedAsset] = [:]
-    var installConflictsRemaining = 0
-    private let publishedBox: PublishedBox
-
-    init(groups: [RuleGroup] = [], rules: [Rule] = [], revision: UInt64 = 1, notice: MigrationNotice? = nil, templatesVersion: Int? = nil) {
-        let initial = RuleSnapshot(revision: revision, groups: groups, rules: rules, migrationNotice: notice, templatesVersion: templatesVersion)
-        snapshot = initial
-        publishedBox = PublishedBox(initial)
+final class MockRuleStore: Sendable {
+  struct State: Sendable { var snap: RuleSnapshot, loadErr: (any Error)? = nil, conflicts = 0, assets: [UUID: ManagedAsset] = [:] }
+  let st: OSAllocatedUnfairLock<State>
+  init(groups: [RuleGroup] = [], rules: [Rule] = [], rev: UInt64 = 1, notice: MigrationNotice? = nil) {
+    st = .init(initialState: .init(snap: .init(revision: rev, groups: groups, rules: rules, migrationNotice: notice)))
+  }
+  func client() -> RulesRepositoryClient {
+    let st = self.st
+    @Sendable func rec(_ n: String, _ sz: Int64) -> ManagedAsset {
+      let a = ManagedAsset(id: UUID(), size: sz, displayName: n, importedAt: ts(1000))
+      st.withLock { $0.assets[a.id] = a }
+      return a
     }
-
-    func setLoadError(_ error: (any Error)?) { loadError = error }
-    func setSaveError(_ error: (any Error)?) { saveError = error }
-    func setInstallConflicts(_ n: Int) { installConflictsRemaining = n }
-    func putAsset(_ asset: ManagedAsset) { assets[asset.id] = asset }
-    func setSnapshot(_ snap: RuleSnapshot) {
-        snapshot = snap
-        publishedBox.set(snap)
-    }
-
-    private func doLoad() throws -> RuleSnapshot {
-        loadCalls += 1
-        if let err = loadError { throw err }
-        publishedBox.set(snapshot)
-        return snapshot
-    }
-
-    private func doSave(_ groups: [RuleGroup], _ rules: [Rule], _ expected: UInt64) throws -> RuleSnapshot {
-        saveCalls += 1
-        if let err = saveError { throw err }
-        if expected != snapshot.revision {
-            publishedBox.set(snapshot)
-            throw RuleRepositoryError.conflict(current: snapshot)
+    return .init(
+      load: { try st.withLock { if let e = $0.loadErr { throw e } else { return $0.snap } } },
+      save: { g, r, exp in
+        try st.withLock {
+          guard exp == $0.snap.revision else { throw RuleRepositoryError.conflict(current: $0.snap) }
+          $0.snap = .init(revision: exp + 1, groups: g, rules: r, migrationNotice: $0.snap.migrationNotice, templatesVersion: $0.snap.templatesVersion)
+          return $0.snap
         }
-        snapshot = RuleSnapshot(revision: snapshot.revision + 1, groups: groups, rules: rules, migrationNotice: snapshot.migrationNotice, templatesVersion: snapshot.templatesVersion)
-        publishedBox.set(snapshot)
-        return snapshot
-    }
-
-    private func doReset() -> RuleConfigurationReset {
-        snapshot = RuleSnapshot(revision: snapshot.revision + 1, groups: [], rules: [])
-        publishedBox.set(snapshot)
-        return RuleConfigurationReset(snapshot: snapshot, backupName: "rules.bak")
-    }
-
-    private func doImportFile(_ name: String) -> ManagedAsset {
-        let a = makeAsset(name: name, size: 16)
-        assets[a.id] = a
-        return a
-    }
-
-    private func doDiscard(_ ids: Set<UUID>) { discarded.append(ids) }
-    private func doAsset(_ id: UUID) -> ManagedAsset? { assets[id] }
-    private func doRecordAsset(_ name: String, _ size: Int64) -> ManagedAsset {
-        let a = makeAsset(name: name, size: size)
-        assets[a.id] = a
-        return a
-    }
-
-    private func doAck() throws -> RuleSnapshot {
-        if let err = ackError { throw err }
-        var next = snapshot
-        if var notice = next.migrationNotice {
-            notice.acknowledged = true
-            next.migrationNotice = notice
+      },
+      reset: {
+        st.withLock {
+          $0.snap = .init(revision: $0.snap.revision + 1, groups: [], rules: [])
+          return .init(snapshot: $0.snap, backupName: "rules.bak")
         }
-        snapshot = next
-        publishedBox.set(next)
-        return next
-    }
-
-    private func doInstall(_ set: DefaultTemplateSet, _ expected: UInt64) throws -> RuleSnapshot {
-        if installConflictsRemaining > 0 {
-            installConflictsRemaining -= 1
-            snapshot = RuleSnapshot(revision: snapshot.revision + 1, groups: snapshot.groups, rules: snapshot.rules, templatesVersion: snapshot.templatesVersion)
-            publishedBox.set(snapshot)
-            throw RuleRepositoryError.conflict(current: snapshot)
+      },
+      importFile: { _, n in rec(n, 16) }, discardImports: { _ in }, asset: { id in st.withLock { $0.assets[id] } },
+      importStream: { sz, n, _ in rec(n, sz) }, published: { st.withLock(\.snap) },
+      acknowledgeNotice: {
+        st.withLock {
+          $0.snap.migrationNotice?.acknowledged = true
+          return $0.snap
         }
-        if expected != snapshot.revision {
-            publishedBox.set(snapshot)
-            throw RuleRepositoryError.conflict(current: snapshot)
+      },
+      installTemplates: { set, _, exp in
+        try st.withLock {
+          if $0.conflicts > 0 {
+            $0.conflicts -= 1
+            $0.snap.revision += 1
+            throw RuleRepositoryError.conflict(current: $0.snap)
+          }
+          guard exp == $0.snap.revision else { throw RuleRepositoryError.conflict(current: $0.snap) }
+          $0.snap = .init(revision: exp + 1, groups: set.groups + $0.snap.groups, rules: set.rules + $0.snap.rules, migrationNotice: $0.snap.migrationNotice, templatesVersion: set.version)
+          return $0.snap
         }
-        snapshot = RuleSnapshot(revision: snapshot.revision + 1, groups: set.groups + snapshot.groups, rules: set.rules + snapshot.rules, templatesVersion: set.version)
-        publishedBox.set(snapshot)
-        return snapshot
-    }
-
-    func client() -> RulesRepositoryClient {
-        let box = publishedBox
-        return RulesRepositoryClient(
-            load: { try await self.doLoad() },
-            save: { try await self.doSave($0, $1, $2) },
-            reset: { await self.doReset() },
-            importFile: { _, name in await self.doImportFile(name) },
-            discardImports: { await self.doDiscard($0) },
-            asset: { await self.doAsset($0) },
-            importStream: { size, name, read in
-                var total = 0
-                var offset: Int64 = 0
-                while offset < size {
-                    let chunk = try await read(offset, 64 * 1024)
-                    if chunk.isEmpty { break }
-                    total += chunk.count
-                    offset += Int64(chunk.count)
-                }
-                return await self.doRecordAsset(name, Int64(total))
-            },
-            published: { box.get() },
-            acknowledgeNotice: { try await self.doAck() },
-            installTemplates: { set, _, expected in try await self.doInstall(set, expected) })
-    }
+      })
+  }
 }
-
-final class PublishedBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: RuleSnapshot
-    init(_ initial: RuleSnapshot) { value = initial }
-    func get() -> RuleSnapshot { lock.withLock { value } }
-    func set(_ next: RuleSnapshot) { lock.withLock { value = next } }
+@MainActor func makeModel(_ s: MockRuleStore = .init(), bp: Bool = false) -> RulesEditorModel {
+  .init(client: s.client(), limits: .init(), liveBreakpoints: bp, fileAccess: okAccess, directoryBookmarking: .init(make: { _ in Data([1]) }))
 }
-
-private let sharedLeaseStore = makeStore()
-
-func makeMemoryLease(_ data: Data) -> HTTPBodyReadLease {
-    try! sharedLeaseStore.acquireBody(.memory(data))
-}
-
-func makeStore() -> FlowStore {
-    FlowStore(bodyDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("pw-store-\(UUID().uuidString)"))
-}
-
-func enLocalizer() -> Localizer { Localizer(bundle: L10n.bundle, preferredLanguages: ["en"]) }
+func makeStore() -> FlowStore { FlowStore(bodyDirectory: tmpURL("fs")) }
+func makeAssets(_ lim: RLim = .init()) -> ManagedAssetStore { ManagedAssetStore(directory: tmpURL("as"), limits: lim, budgets: .init(limits: lim)) }

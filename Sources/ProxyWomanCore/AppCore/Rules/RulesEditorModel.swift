@@ -1,666 +1,517 @@
 import Foundation
-import Localization
 import Observation
 import UniformTypeIdentifiers
 import os
 
 private let packLog = Logger(subsystem: "ProxyWoman", category: "RulesPack")
 
-public struct RulesRepositoryClient: Sendable {
-    public var load: @Sendable () async throws -> RuleSnapshot
-    public var save: @Sendable (_ groups: [RuleGroup], _ rules: [Rule], _ expectedRevision: UInt64) async throws -> RuleSnapshot
-    public var reset: @Sendable () async throws -> RuleConfigurationReset
-    public var importFile: @Sendable (_ source: URL, _ displayName: String) async throws -> ManagedAsset
-    public var discardImports: @Sendable (Set<UUID>) async -> Void
-    public var asset: @Sendable (UUID) async -> ManagedAsset?
-    public var importStream: @Sendable (_ expectedSize: Int64, _ displayName: String, _ read: @escaping @Sendable (_ offset: Int64, _ maxBytes: Int) async throws -> Data) async throws -> ManagedAsset
-    public var published: @Sendable () -> RuleSnapshot
-    public var acknowledgeNotice: @Sendable () async throws -> RuleSnapshot
-    public var installTemplates: @Sendable (_ set: DefaultTemplateSet, _ legacy: LegacyTemplateTexts?, _ expectedRevision: UInt64) async throws -> RuleSnapshot
-    public static func live(repository: RuleRepository, assets: ManagedAssetStore) -> Self {
-        Self(
-            load: { try await repository.load() },
-            save: { try await repository.save(groups: $0, rules: $1, expectedRevision: $2) },
-            reset: { try await repository.resetUnreadableConfiguration() },
-            importFile: { try await assets.importFile($0, displayName: $1) },
-            discardImports: { await assets.discardImports($0) },
-            asset: { await assets.asset($0) },
-            importStream: { try await assets.importStream(expectedSize: $0, displayName: $1, read: $2) },
-            published: { repository.provider.current() },
-            acknowledgeNotice: { try await repository.acknowledgeMigrationNotice() },
-            installTemplates: { try await repository.installDefaultTemplates($0, legacy: $1, expectedRevision: $2) })
-    }
+struct RulesRepositoryClient: Sendable {
+  var load: @Sendable () async throws -> RuleSnapshot
+  var save: @Sendable ([RuleGroup], [Rule], UInt64) async throws -> RuleSnapshot
+  var reset: @Sendable () async throws -> RuleConfigurationReset
+  var importFile: @Sendable (URL, String) async throws -> ManagedAsset
+  var discardImports: @Sendable (Set<UUID>) async -> Void
+  var asset: @Sendable (UUID) async -> ManagedAsset?
+  var importStream: @Sendable (Int64, String, @escaping @Sendable (Int64, Int) async throws -> Data) async throws -> ManagedAsset
+  var published: @Sendable () -> RuleSnapshot
+  var acknowledgeNotice: @Sendable () async throws -> RuleSnapshot
+  var installTemplates: @Sendable (DefaultTemplateSet, LegacyTemplateTexts?, UInt64) async throws -> RuleSnapshot
+  static func live(repository r: RuleRepository, assets a: ManagedAssetStore) -> Self {
+    .init(
+      load: { try await r.load() }, save: { try await r.save(groups: $0, rules: $1, expectedRevision: $2) },
+      reset: { try await r.resetUnreadableConfiguration() }, importFile: { try await a.importFile($0, displayName: $1) },
+      discardImports: { await a.discardImports($0) }, asset: { await a.asset($0) },
+      importStream: { try await a.importStream(expectedSize: $0, displayName: $1, read: $2) },
+      published: { r.provider.current() }, acknowledgeNotice: { try await r.acknowledgeMigrationNotice() },
+      installTemplates: { try await r.installDefaultTemplates($0, legacy: $1, expectedRevision: $2) })
+  }
 }
-
-public struct ScopedFileAccess: Sendable {
-    public var start: @Sendable (URL) -> Bool
-    public var stop: @Sendable (URL) -> Void
-    public static let securityScoped = ScopedFileAccess(start: { $0.startAccessingSecurityScopedResource() }, stop: { $0.stopAccessingSecurityScopedResource() })
-    public func withAccess<T: Sendable>(to url: URL, _ body: @Sendable () async throws -> T) async throws -> T {
-        let started = start(url)
-        defer { if started { stop(url) } }
-        return try await body()
-    }
+struct ScopedFileAccess: Sendable {
+  var start: @Sendable (URL) -> Bool, stop: @Sendable (URL) -> Void
+  static let securityScoped = Self(start: { $0.startAccessingSecurityScopedResource() }, stop: { $0.stopAccessingSecurityScopedResource() })
+  func withAccess<T: Sendable>(to u: URL, _ body: @Sendable () async throws -> T) async throws -> T {
+    let s = start(u)
+    defer { if s { stop(u) } }
+    return try await body()
+  }
 }
-
-public struct DirectoryBookmarking: Sendable {
-    public var make: @Sendable (_ directory: URL) throws -> Data
-    public static let live = DirectoryBookmarking(make: { try DirectoryBookmark.make(for: $0) })
+struct DirectoryBookmarking: Sendable {
+  var make: @Sendable (_ directory: URL) throws -> Data
+  static let live = Self(make: { try DirectoryBookmark.make(for: $0) })
 }
-
-public enum RulesEditorError: Equatable, Sendable {
-    case conflict, unavailable(RuleConfigurationProblem), notLoaded, loadFailed, invalidRule, unknownAsset
-    case configurationTooLarge, revisionExhausted
-    case storage(OwnedFileError.Code), backupFailed(OwnedFileError.Code), importFailed(OwnedFileError.Code)
-    case directoryFailed, breakpointsUnavailable
-    private static let importCodes: Set<OwnedFileError.Code> = [.notRegularFile, .fileTooLarge, .capacityExceeded, .insufficientDiskSpace, .sourceChanged]
-    public var localizationKey: String {
-        switch self {
-        case .conflict, .notLoaded, .loadFailed, .invalidRule, .unknownAsset, .configurationTooLarge, .revisionExhausted, .breakpointsUnavailable:
-            "rules.error.\(self)"
-        case .directoryFailed: "rules.error.directory"
-        case .unavailable(let p): "rules.error.unavailable.\(p.rawValue)"
-        case .storage(let c): c == .insufficientDiskSpace ? "rules.error.storage.diskFull" : "rules.error.storage"
-        case .backupFailed(.insufficientDiskSpace): "rules.error.backup.diskFull"
-        case .backupFailed(.notRegularFile): "rules.error.backup.notRegularFile"
-        case .backupFailed: "rules.error.backup"
-        case .importFailed(let c): Self.importCodes.contains(c) ? "rules.error.import.\(c.rawValue)" : "rules.error.import"
-        }
+enum RulesEditorError: Equatable {
+  case conflict, unavailable(RuleConfigurationProblem), notLoaded, loadFailed, invalidRule, unknownAsset
+  case configurationTooLarge, revisionExhausted, directoryFailed, breakpointsUnavailable
+  case storage(OwnedFileError.Code), backupFailed(OwnedFileError.Code), importFailed(OwnedFileError.Code)
+  static let impCodes: Set<OwnedFileError.Code> = [.notRegularFile, .fileTooLarge, .capacityExceeded, .insufficientDiskSpace, .sourceChanged]
+  var localizationKey: String {
+    let tail = switch self {
+    case .directoryFailed: "directory" case .unavailable(let p): "unavailable.\(p.rawValue)" case .storage(let c): c == .insufficientDiskSpace ? "storage.diskFull" : "storage"
+    case .backupFailed(.insufficientDiskSpace): "backup.diskFull" case .backupFailed(.notRegularFile): "backup.notRegularFile"
+    case .backupFailed: "backup" case .importFailed(let c): Self.impCodes.contains(c) ? "import.\(c.rawValue)" : "import" default: "\(self)"
     }
-    public func message(localizer: Localizer = L10n.localizer) -> String { localizer.string(localizationKey) }
-    init(_ error: any Error) {
-        switch error {
-        case let error as RuleRepositoryError:
-            self = switch error {
-            case .conflict: .conflict
-            case .unavailable(let p): .unavailable(p)
-            case .notLoaded: .notLoaded
-            case .invalidRule: .invalidRule
-            case .unknownAsset: .unknownAsset
-            case .configurationTooLarge: .configurationTooLarge
-            case .revisionExhausted: .revisionExhausted
-            case .storage(let e): .storage(e.code)
-            case .configurationReadable: .loadFailed
-            case .backupFailed(let e): .backupFailed(e.code)
-            }
-        case let error as OwnedFileError: self = error.code == .unknownAsset ? .unknownAsset : .storage(error.code)
-        default: self = .loadFailed
-        }
+    return "rules.error.\(tail)"
+  }
+  func message() -> String { tr(localizationKey) }
+  init(_ error: any Error) {
+    switch error {
+    case let e as RuleRepositoryError:
+      self = switch e {
+      case .conflict: .conflict case .unavailable(let p): .unavailable(p) case .notLoaded: .notLoaded
+      case .invalidRule: .invalidRule case .unknownAsset: .unknownAsset case .configurationTooLarge: .configurationTooLarge
+      case .revisionExhausted: .revisionExhausted case .storage(let f): .storage(f.code) case .configurationReadable: .loadFailed case .backupFailed(let f): .backupFailed(f.code)
+      }
+    case let e as OwnedFileError: self = e.code == .unknownAsset ? .unknownAsset : .storage(e.code) default: self = .loadFailed
     }
+  }
 }
-
-public enum ExternalRuleOutcome: Equatable, Sendable {
-    case saved(id: UUID, enabled: Bool, revision: UInt64), invalid([RuleDraftField: RuleDraftIssue])
-    case notFound, busy, beingEdited, ruleIsEnabled, conflict, breakpointsUnavailable
+enum ExternalRuleOutcome: Equatable {
+  case saved(id: UUID, enabled: Bool, revision: UInt64), invalid(DraftIss), notFound, busy, beingEdited, ruleIsEnabled, conflict, breakpointsUnavailable
 }
-
-@MainActor @Observable public final class RulesEditorModel {
-    public enum LoadState: Equatable, Sendable { case notLoaded, loading, loaded, unavailable(RuleConfigurationProblem), failed }
-    public enum ImportState: Equatable, Sendable { case idle, importing, failed(RulesEditorError) }
-    public private(set) var loadState: LoadState = .notLoaded
-    public private(set) var rules: [Rule] = []
-    public private(set) var groups: [RuleGroup] = []
-    public private(set) var revision: UInt64 = 0
-    public private(set) var migrationNotice: MigrationNotice?
-    public private(set) var isUpgradeNoticeReopened = false
-    public private(set) var draft: RuleEditorDraft?
-    public internal(set) var error: RulesEditorError?
-    public private(set) var conflict: RuleSnapshot?
-    public internal(set) var isBusy = false
-    public private(set) var importState: ImportState = .idle
-    public private(set) var mockImportProgress: (done: Int64, total: Int64)?
-    public private(set) var lastBackupName: String?
-    public private(set) var didReset = false
-    public private(set) var knownAssets: [UUID: ManagedAsset] = [:]
-    public let liveBreakpoints: Bool
-    public let limits: RulesLimits
-    @ObservationIgnored let client: RulesRepositoryClient
-    @ObservationIgnored let fileAccess: ScopedFileAccess
-    @ObservationIgnored let directoryBookmarking: DirectoryBookmarking
-    @ObservationIgnored private let cardNumbering = RuleCardNumbering()
-    @ObservationIgnored var templateInstallAttempted = false
-    @ObservationIgnored private var loadTask: Task<Void, Never>?
-    @ObservationIgnored private var sessionImports: Set<UUID> = []
-    @ObservationIgnored private var importGeneration = 0
-    @ObservationIgnored private var importTask: Task<ManagedAsset, any Error>?
-    @ObservationIgnored private var idleWaiters: [CheckedContinuation<Void, Never>] = []
-    @ObservationIgnored var isRuleBeingEdited: ((UUID) -> Bool)?
-    public init(
-        client: RulesRepositoryClient, limits: RulesLimits, liveBreakpoints: Bool = false,
-        fileAccess: ScopedFileAccess = .securityScoped, directoryBookmarking: DirectoryBookmarking = .live
-    ) {
-        self.client = client
-        self.limits = limits
-        self.liveBreakpoints = liveBreakpoints
-        self.fileAccess = fileAccess
-        self.directoryBookmarking = directoryBookmarking
-    }
-    public convenience init(
-        repository: RuleRepository, assets: ManagedAssetStore, limits: RulesLimits, liveBreakpoints: Bool = false, directoryBookmarking: DirectoryBookmarking = .live
-    ) {
-        self.init(client: .live(repository: repository, assets: assets), limits: limits, liveBreakpoints: liveBreakpoints, directoryBookmarking: directoryBookmarking)
-    }
-    public var tree: RuleTree { RuleTree(groups: groups, rules: rules) }
-    public var canMutate: Bool { loadState == .loaded && !isBusy && conflict == nil }
-    public var offersMigrationRetry: Bool { loadState == .unavailable(.migrationFailed) }
-    public var offersReset: Bool { if case .unavailable(let p) = loadState { p.allowsReset } else { false } }
-    public var hasUpgradeNotice: Bool { migrationNotice?.listsAffectedRules == true }
-    public var hasUnreadUpgradeNotice: Bool { hasUpgradeNotice && migrationNotice?.acknowledged == false }
-    public var showsUpgradeNotice: Bool { hasUnreadUpgradeNotice || (hasUpgradeNotice && isUpgradeNoticeReopened) }
-    public var canAcknowledgeUpgradeNotice: Bool { hasUpgradeNotice && (migrationNotice?.acknowledged == true || canMutate) }
-    public var upgradeNotice: UpgradeNoticePresentation? {
-        guard showsUpgradeNotice else { return nil }
-        let names = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        return UpgradeNoticePresentation.make(notice: migrationNotice, ruleName: { names[$0] })
-    }
-    public func isReadOnly(_ id: UUID) -> Bool { rules.first { $0.id == id }.map { $0.oldEditorForm == nil } ?? false }
-    public var mockImportProgressText: String? {
-        mockImportProgress.map { L10n.format("rules.mock.importing", Formatting.size(Int(clamping: $0.done)), Formatting.size(Int(clamping: $0.total))) }
-    }
-    public var reusableAssets: [ManagedAsset] {
-        let referenced = rules.referencedAssetIDs
-        return knownAssets.values.filter { referenced.contains($0.id) }.sorted { ($0.importedAt, $0.id.uuidString) > ($1.importedAt, $1.id.uuidString) }
-    }
-    public func outcomeCardIndex(rule id: UUID, stored: Int, code: RuleOutcomeCode) -> Int? {
-        cardNumbering.index(rule: rules.first { $0.id == id }, revision: revision, stored: stored, code: code)
-    }
-    public func load() async {
-        if let loadTask {
-            await loadTask.value
-            return
-        }
-        let task = Task { @MainActor in await self.performLoad() }
-        loadTask = task
-        await task.value
-    }
-    public func loadIfNeeded() async { await load() }
-    public func retryMigration() async {
-        guard offersMigrationRetry, !isBusy else { return }
-        (loadTask, error) = (nil, nil)
-        await load()
-    }
-    private func performLoad() async {
-        loadState = .loading
-        do {
-            apply(try await client.load())
-            loadState = .loaded
-            await refreshAssets()
-        } catch RuleRepositoryError.unavailable(let problem) {
-            apply(client.published())
-            loadState = .unavailable(problem)
-        } catch {
-            apply(client.published())
-            (loadState, self.error) = (.failed, .loadFailed)
-        }
-    }
-    @discardableResult public func resetUnavailableConfiguration() async -> Bool {
-        guard offersReset, !isBusy else { return false }
-        isBusy = true
-        defer { endBusy() }
-        do {
-            let reset = try await client.reset()
-            apply(reset.snapshot)
-            (lastBackupName, didReset, loadState, error) = (reset.backupName, true, .loaded, nil)
-            return true
-        } catch {
-            self.error = RulesEditorError(error)
-            return false
-        }
-    }
-    public func acknowledgeUpgradeNotice() async {
-        guard let notice = migrationNotice, notice.listsAffectedRules else { return }
-        if notice.acknowledged {
-            isUpgradeNoticeReopened = false
-            return
-        }
-        guard canMutate else { return }
-        isBusy = true
-        defer { endBusy() }
-        do {
-            migrationNotice = try await client.acknowledgeNotice().migrationNotice
-            (isUpgradeNoticeReopened, error) = (false, nil)
-        } catch {
-            self.error = RulesEditorError(error)
-        }
-    }
-    public func reopenUpgradeNotice() { if hasUpgradeNotice { isUpgradeNoticeReopened = true } }
-    public func discardChanges() {
-        guard !isBusy else { return }
-        rebaseOnLatest()
-        (error, draft) = (nil, nil)
-        discardSessionImports()
-    }
-    public func rebaseOnLatest() {
-        guard let conflict, !isBusy else { return }
-        (self.conflict, error) = (nil, nil)
-        apply(conflict)
-        Task { await refreshAssets() }
-    }
-    public func dismissError() { error = nil }
-    public func dismissResetNotice() { (lastBackupName, didReset) = (nil, false) }
-    public func beginMockDraft(
-        from flow: Flow, acquireBody: BodyLeaseAcquirer?, deliver: (@MainActor (RuleEditorDraft) -> Void)? = nil
-    ) async -> MockBlockReason? {
-        guard canMutate else { return nil }
-        let source: ResponseMockSource
-        switch ResponseMockExtractor.extract(from: flow, limits: limits) {
-        case .failure(let reason): return reason
-        case .success(let extracted): source = extracted
-        }
-        cancelMockImport()
-        let generation = importGeneration
-        (error, importState, mockImportProgress) = (nil, .importing, (0, source.size))
-        let client = self.client
-        let progress: @Sendable (Int64) async -> Void = { [weak self] done in await self?.setMockImportProgress(done: done, total: source.size, generation: generation) }
-        let task = Task { () throws -> ManagedAsset in
-            guard let body = source.body else { return try await client.importStream(0, source.displayName) { _, _ in Data() } }
-            guard let acquireBody else { throw OwnedFileError(.ioFailure) }
-            let lease = try acquireBody(body.ref)
-            defer { lease.cancel() }
-            return try await client.importStream(source.size, source.displayName, ResponseMockDraft.reader(lease: lease, slice: body, progress: progress))
-        }
-        importTask = task
-        let result = await task.result
-        if isBusy { await waitUntilIdle() }
-        guard generation == importGeneration else {
-            if case .success(let asset) = result { await client.discardImports([asset.id]) }
-            return nil
-        }
-        (importTask, importState, mockImportProgress) = (nil, .idle, nil)
-        switch result {
-        case .success(let asset):
-            let made = ResponseMockDraft.make(from: flow, source: source, asset: asset)
-            if let deliver { deliver(made) }
-            else {
-                discardSessionImports()
-                draft = made
-                sessionImports.insert(asset.id)
-            }
-        case .failure(let failure):
-            if (failure as? OwnedFileError)?.code != .cancelled, !(failure is CancellationError) {
-                error = .importFailed((failure as? OwnedFileError)?.code ?? .ioFailure)
-            }
-        }
-        return nil
-    }
-    public func cancelMockImport() {
-        importGeneration += 1
-        importTask?.cancel()
-        (importTask, importState, mockImportProgress) = (nil, .idle, nil)
-    }
-    private func setMockImportProgress(done: Int64, total: Int64, generation: Int) {
-        if generation == importGeneration, importState == .importing { mockImportProgress = (done, total) }
-    }
-    @discardableResult public func save() async -> Bool {
-        guard canMutate, importState != .importing, let current = draft,
-            var rule = RuleDocument.seed(from: current, limits: limits).validate(limits: limits).rule
-        else { return false }
-        if rule.containsBreakpoint, !liveBreakpoints { rule.enabled = false }
-        var next = rules
-        if let index = next.firstIndex(where: { $0.id == rule.id }) { next[index] = rule.replacing(next[index]) } else { next.append(rule) }
-        guard await commit(next) else { return false }
-        if let asset = current.mapLocal.asset { knownAssets[asset.id] = asset }
-        discardSessionImports()
-        return true
-    }
-    static func contentType(for name: String) -> String {
-        UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-    }
-    @discardableResult public func setEnabled(id: UUID, enabled: Bool) async -> Bool {
-        guard canMutate, let index = rules.firstIndex(where: { $0.id == id }) else { return false }
-        if enabled, rules[index].containsBreakpoint, !liveBreakpoints {
-            error = .breakpointsUnavailable
-            return false
-        }
-        var next = rules
-        next[index].enabled = enabled
-        return await commit(next)
-    }
-    @discardableResult public func delete(id: UUID) async -> Bool {
-        canMutate && rules.contains { $0.id == id } ? await commit(rules.filter { $0.id != id }) : false
-    }
-    private func validateStructure(groups nextGroups: [RuleGroup], rules nextRules: [Rule]) -> Bool {
-        do {
-            try RuleSnapshot(revision: revision, groups: nextGroups, rules: nextRules)
-                .validateStructure(limits: limits, enforcingRuleCount: nextRules.count > max(limits.ruleCount, rules.count))
-            return true
-        } catch let failure as RuleValidationError {
-            error = failure.code == .tooManyRules ? .configurationTooLarge : .invalidRule
-            return false
-        } catch {
-            self.error = .invalidRule
-            return false
-        }
-    }
-    @discardableResult public func apply(_ tree: RuleTree) async -> Bool {
-        guard canMutate else { return false }
-        let tree = tree.normalized()
-        return validateStructure(groups: tree.groups, rules: tree.rules) ? await commit(tree.rules, groups: tree.groups) : false
-    }
-    @discardableResult public func addGroup(name: String, inParent parent: UUID?) async -> UUID? {
-        guard canMutate else { return nil }
-        var next = tree
-        guard let id = next.addGroup(name: name, inParent: parent, at: 0, limits: limits) else {
-            error = .invalidRule
-            return nil
-        }
-        return await apply(next) ? id : nil
-    }
-    private func mutateGroup(_ id: UUID, _ edit: (inout RuleGroup) -> Void) async -> Bool {
-        var next = tree
-        guard canMutate, let index = next.groups.firstIndex(where: { $0.id == id }) else { return false }
-        edit(&next.groups[index])
-        return await apply(next)
-    }
-    @discardableResult public func renameGroup(id: UUID, name: String) async -> Bool { await mutateGroup(id) { $0.name = name } }
-    @discardableResult public func setGroupEnabled(id: UUID, enabled: Bool) async -> Bool { await mutateGroup(id) { $0.enabled = enabled } }
-    @discardableResult public func moveItems(_ ids: [UUID], toParent: UUID?, at index: Int) async -> Bool {
-        var next = tree
-        return canMutate && next.move(ids, toParent: toParent, at: index, limits: limits) == .allowed ? await apply(next) : false
-    }
-    @discardableResult public func moveItem(_ id: UUID, by delta: Int) async -> Bool {
-        var next = tree
-        return canMutate && next.moveStep(id, by: delta) ? await apply(next) : false
-    }
-    @discardableResult public func duplicateItem(_ id: UUID) async -> Bool {
-        guard canMutate else { return false }
-        guard let copy = tree.duplicating(id, limits: limits) else {
-            error = .configurationTooLarge
-            return false
-        }
-        return await apply(copy.tree)
-    }
-    @discardableResult public func deleteItems(_ ids: [UUID]) async -> Bool {
-        guard canMutate else { return false }
-        let removal = tree.removing(ids)
-        return removal.removedRules + removal.removedGroups > 0 ? await apply(removal.tree) : false
-    }
-    @discardableResult public func commitNewRule(_ rule: Rule, inParent parent: UUID?) async -> Bool {
-        guard canMutate, !refusesBreakpoint(rule) else { return false }
-        guard !rules.contains(where: { $0.id == rule.id }), !groups.contains(where: { $0.id == rule.id }),
-            parent == nil || groups.contains(where: { $0.id == parent })
-        else {
-            error = .invalidRule
-            return false
-        }
-        var next = tree
-        next.insertRule(rule, inParent: parent, at: 0)
-        return await apply(next)
-    }
-    @discardableResult public func commitEditedRule(_ rule: Rule) async -> Bool {
-        guard canMutate, let old = rules.first(where: { $0.id == rule.id }), !refusesBreakpoint(rule) else { return false }
-        guard rule.groupID == nil || groups.contains(where: { $0.id == rule.groupID }) else {
-            error = .invalidRule
-            return false
-        }
-        var next = tree
-        if old.groupID == rule.groupID {
-            var kept = rule
-            kept.order = old.order
-            guard let index = next.rules.firstIndex(where: { $0.id == rule.id }) else { return false }
-            next.rules[index] = kept
-        } else {
-            next = next.removing([rule.id]).tree
-            next.insertRule(rule, inParent: rule.groupID, at: 0)
-        }
-        return await apply(next)
-    }
-    @discardableResult public func setNote(ruleID: UUID, note: String) async -> Bool {
-        guard var rule = rules.first(where: { $0.id == ruleID }), !isReadOnly(ruleID) else { return false }
-        rule.note = note.trimmedLines.nilIfEmpty
-        return await commitEditedRule(rule)
-    }
-    private func refusesBreakpoint(_ rule: Rule) -> Bool {
-        guard rule.enabled, rule.containsBreakpoint, !liveBreakpoints else { return false }
-        error = .breakpointsUnavailable
-        return true
-    }
-    public func importManagedFile(from source: URL) async throws -> ManagedAsset {
-        let (client, name) = (self.client, source.lastPathComponent)
-        return try await fileAccess.withAccess(to: source) { try await client.importFile(source, name) }
-    }
-    public func makeDirectoryBookmark(for url: URL) async throws -> Data {
-        let bookmarking = directoryBookmarking
-        return try await fileAccess.withAccess(to: url) { try bookmarking.make(url) }
-    }
-    public func discardManagedAssets(_ ids: Set<UUID>) async { if !ids.isEmpty { await client.discardImports(ids) } }
-    public func exportPack(ids: Set<UUID>?, client packClient: RulePackClient) async throws -> RulePackExport {
-        guard loadState == .loaded else { throw RulePackError.nothingToExport }
-        return try await packClient.export(ids, groups, rules)
-    }
-    func commitImport(_ plan: RulePackImportPlan) async -> Bool {
-        guard loadState == .loaded, conflict == nil else {
-            error = loadState == .loaded ? .conflict : .notLoaded
-            return false
-        }
-        guard validateStructure(groups: plan.groups, rules: plan.rules), await commit(plan.rules, groups: plan.groups) else { return false }
+@MainActor @Observable final class RulesEditorModel {
+  enum LoadState: Equatable { case notLoaded, loading, loaded, unavailable(RuleConfigurationProblem), failed }
+  enum ImportState: Equatable { case idle, importing, failed(RulesEditorError) }
+  struct IO {
+    var cardMap: [UUID: (rev: UInt64, first: [Int], last: [Int])] = [:], cardRev: UInt64 = 0
+    var tplTried = false, impGen = 0
+    var loadTask: Task<Void, Never>? = nil, impTask: Task<ManagedAsset, any Error>? = nil, waiters: [CheckedContinuation<Void, Never>] = []
+  }
+  private(set) var loadState: LoadState = .notLoaded
+  private(set) var rules: [Rule] = []
+  private(set) var groups: [RuleGroup] = []
+  private(set) var revision: UInt64 = 0
+  private(set) var migrationNotice: MigrationNotice?
+  private(set) var isUpgradeNoticeReopened = false
+  private(set) var didReset = false
+  var error: RulesEditorError?
+  private(set) var conflict: RuleSnapshot?
+  var isBusy = false
+  private(set) var importState: ImportState = .idle
+  private(set) var mockImportProgress: (done: Int64, total: Int64)?
+  private(set) var lastBackupName: String?
+  private(set) var knownAssets: [UUID: ManagedAsset] = [:]
+  let liveBreakpoints: Bool
+  let limits: RLim
+  @ObservationIgnored let client: RulesRepositoryClient
+  @ObservationIgnored let fileAccess: ScopedFileAccess
+  @ObservationIgnored let directoryBookmarking: DirectoryBookmarking
+  @ObservationIgnored var isRuleBeingEdited: ((UUID) -> Bool)?
+  @ObservationIgnored var io = IO()
+  init(client: RulesRepositoryClient, limits: RLim, liveBreakpoints: Bool = false, fileAccess: ScopedFileAccess = .securityScoped, directoryBookmarking: DirectoryBookmarking = .live) {
+    (self.client, self.limits, self.liveBreakpoints, self.fileAccess, self.directoryBookmarking) = (client, limits, liveBreakpoints, fileAccess, directoryBookmarking)
+  }
+  convenience init(repository: RuleRepository, assets: ManagedAssetStore, limits: RLim, liveBreakpoints: Bool = false, directoryBookmarking: DirectoryBookmarking = .live) {
+    self.init(client: .live(repository: repository, assets: assets), limits: limits, liveBreakpoints: liveBreakpoints, directoryBookmarking: directoryBookmarking)
+  }
+  func rule(_ id: UUID) -> Rule? { rules.byID(id) }
+  func ruleIdx(_ id: UUID) -> Int? { rules.idx(id) }
+  func hasGroup(_ id: UUID?) -> Bool { id == nil || groups.idx(id!) != nil }
+  var tree: RuleTree { .init(groups: groups, rules: rules) }
+  var canMutate: Bool { loadState == .loaded && !isBusy && conflict == nil }
+  var offersMigrationRetry: Bool { loadState == .unavailable(.migrationFailed) }
+  var offersReset: Bool { if case .unavailable(let p) = loadState { p.allowsReset } else { false } }
+  var hasUpgradeNotice: Bool { migrationNotice?.listsAffectedRules == true }
+  var hasUnreadUpgradeNotice: Bool { hasUpgradeNotice && migrationNotice?.acknowledged == false }
+  var showsUpgradeNotice: Bool { hasUnreadUpgradeNotice || (hasUpgradeNotice && isUpgradeNoticeReopened) }
+  var canAcknowledgeUpgradeNotice: Bool { hasUpgradeNotice && (migrationNotice?.acknowledged == true || canMutate) }
+  var upgradeNotice: UpgradeNoticePresentation? {
+    guard showsUpgradeNotice else { return nil }
+    let ns = Dictionary(rules.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+    return UpgradeNoticePresentation.make(notice: migrationNotice) { ns[$0] }
+  }
+  func isReadOnly(_ id: UUID) -> Bool { rule(id).map { $0.oldEditorForm == nil } ?? false }
+  var mockImportProgressText: String? { mockImportProgress.map { rtr("mock.importing", Formatting.size(Int(clamping: $0.done)), Formatting.size(Int(clamping: $0.total))) } }
+  var reusableAssets: [ManagedAsset] {
+    let refs = rules.referencedAssetIDs
+    return knownAssets.values.filter { refs.contains($0.id) }.sorted { ($0.importedAt, $0.id.uuidString) > ($1.importedAt, $1.id.uuidString) }
+  }
+  func outcomeCardIndex(rule id: UUID, stored: Int, code: RuleOutcomeCode) -> Int? {
+    if revision > io.cardRev { (io.cardRev, io.cardMap) = (revision, io.cardMap.filter { $0.value.rev == revision }) }
+    guard let r = rule(id) else { return nil }
+    let e = io.cardMap[id].flatMap { $0.rev == revision ? $0 : nil } ?? {
+      let p = RuleDocument(rule: r).plan(), built = (revision, p.map(\.range.lowerBound), p.map { $0.range.upperBound - 1 })
+      io.cardMap[id] = built
+      return built
+    }()
+    let cs = (code == .finalStop || code == .skippedAfterFinal) ? e.last : e.first
+    return cs.indices.contains(stored) ? cs[stored] : nil
+  }
+  func fail(_ e: RulesEditorError) -> Bool { (error = e, false).1 }
+  func withBusy<T>(_ body: () async -> T) async -> T {
+    let held = isBusy
+    isBusy = true
+    defer { if !held { endBusy() } }
+    return await body()
+  }
+  func load() async {
+    if let t = io.loadTask { return await t.value }
+    let t = Task { @MainActor in
+      loadState = .loading
+      do {
+        apply(try await client.load())
+        loadState = .loaded
         await refreshAssets()
+      } catch RuleRepositoryError.unavailable(let p) {
+        apply(client.published())
+        loadState = .unavailable(p)
+      } catch {
+        apply(client.published())
+        (loadState, self.error) = (.failed, .loadFailed)
+      }
+    }
+    io.loadTask = t
+    await t.value
+  }
+  func loadIfNeeded() async { await load() }
+  func retryMigration() async {
+    guard offersMigrationRetry, !isBusy else { return }
+    (io.loadTask, error) = (nil, nil)
+    await load()
+  }
+  @discardableResult func resetUnavailableConfiguration() async -> Bool {
+    guard offersReset, !isBusy else { return false }
+    return await withBusy {
+      do {
+        let r = try await client.reset()
+        apply(r.snapshot)
+        (lastBackupName, didReset, loadState, error) = (r.backupName, true, .loaded, nil)
         return true
+      } catch { return fail(.init(error)) }
     }
-    public func installTemplatesIfNeeded(presentation: DefaultTemplatePresentation = DefaultTemplatePresentation()) async {
-        guard loadState == .loaded, canMutate, !templateInstallAttempted else { return }
-        templateInstallAttempted = true
-        let set = presentation.templateSet()
-        guard (client.published().templatesVersion ?? 0) < set.version else { return }
-        isBusy = true
-        defer { endBusy() }
-        do {
-            let installed: RuleSnapshot
-            do { installed = try await client.installTemplates(set, presentation.legacy, revision) }
-            catch RuleRepositoryError.conflict(let current) {
-                if (current.templatesVersion ?? 0) >= set.version {
-                    apply(current)
-                    return
-                }
-                installed = try await client.installTemplates(set, presentation.legacy, current.revision)
-            }
-            apply(installed)
-            await refreshAssets()
-        } catch {
-            packLog.error("Template install skipped this launch: \(String(describing: type(of: error)), privacy: .public)")
+  }
+  func acknowledgeUpgradeNotice() async {
+    guard let n = migrationNotice, n.listsAffectedRules else { return }
+    guard !n.acknowledged else { return (isUpgradeNoticeReopened = false) }
+    guard canMutate else { return }
+    await withBusy {
+      do {
+        migrationNotice = try await client.acknowledgeNotice().migrationNotice
+        (isUpgradeNoticeReopened, error) = (false, nil)
+      } catch { self.error = .init(error) }
+    }
+  }
+  func reopenUpgradeNotice() { if hasUpgradeNotice { isUpgradeNoticeReopened = true } }
+  func discardChanges() {
+    guard !isBusy else { return }
+    rebaseOnLatest()
+    error = nil
+  }
+  func rebaseOnLatest() {
+    guard let conflict, !isBusy else { return }
+    (self.conflict, error) = (nil, nil)
+    apply(conflict)
+    Task { await refreshAssets() }
+  }
+  func dismissError() { error = nil }
+  func dismissResetNotice() { (lastBackupName, didReset) = (nil, false) }
+  func beginMockDraft(from flow: Flow, acquireBody: BodyLeaseAcquirer?, deliver: (@MainActor (RuleEditorDraft) -> Void)? = nil) async -> MockBlockReason? {
+    guard canMutate else { return nil }
+    let src: ResponseMockSource
+    switch ResponseMockExtractor.extract(from: flow, limits: limits) {
+    case .failure(let r): return r
+    case .success(let s): src = s
+    }
+    cancelMockImport()
+    let (gen, c) = (io.impGen, client)
+    (error, importState, mockImportProgress) = (nil, .importing, (0, src.size))
+    let prog: @Sendable (Int64) async -> Void = { [weak self] in await self?.setMockProgress($0, src.size, gen) }
+    let task = Task { () throws -> ManagedAsset in
+      guard let body = src.body else { return try await c.importStream(0, src.displayName) { _, _ in Data() } }
+      guard let acquireBody else { throw OwnedFileError(.ioFailure) }
+      let l = try acquireBody(body.ref)
+      defer { l.cancel() }
+      return try await c.importStream(src.size, src.displayName) { off, maxB in
+        await prog(off)
+        let rem = Int64(body.count) - off
+        guard off >= 0, rem > 0 else { return Data() }
+        let n = Int(min(Int64(min(maxB, HTTPBodyReadLease.maxReadBytes)), rem))
+        return n > 0 ? try await l.read(offset: body.offset + Int(off), maxBytes: n) : Data()
+      }
+    }
+    io.impTask = task
+    let res = await task.result
+    while isBusy { await withCheckedContinuation { io.waiters.append($0) } }
+    guard gen == io.impGen else {
+      if case .success(let a) = res { await client.discardImports([a.id]) }
+      return nil
+    }
+    (io.impTask, importState, mockImportProgress) = (nil, .idle, nil)
+    switch res {
+    case .success(let a):
+      if let deliver {
+        var d = RuleEditorDraft.fromFlow(flow, kind: .mapLocal)
+        d.document.name = rtr("mock.draftName", d.document.name)
+        d.document.actions[0].file = .init(asset: a, status: String(src.status), headers: src.headers.rows)
+        deliver(d)
+      } else { await client.discardImports([a.id]) }
+    case .failure(let f): if (f as? OwnedFileError)?.code != .cancelled, !(f is CancellationError) { error = .importFailed((f as? OwnedFileError)?.code ?? .ioFailure) }
+    }
+    return nil
+  }
+  func cancelMockImport() {
+    io.impGen += 1
+    io.impTask?.cancel()
+    (io.impTask, importState, mockImportProgress) = (nil, .idle, nil)
+  }
+  func setMockProgress(_ d: Int64, _ t: Int64, _ gen: Int) { if gen == io.impGen, importState == .importing { mockImportProgress = (d, t) } }
+  static func contentType(for name: String) -> String { UTType(filenameExtension: (name as NSString).pathExtension)?.preferredMIMEType ?? "application/octet-stream" }
+  @discardableResult func setEnabled(id: UUID, enabled: Bool) async -> Bool {
+    guard canMutate, let i = ruleIdx(id) else { return false }
+    if enabled, rules[i].containsBreakpoint, !liveBreakpoints { return fail(.breakpointsUnavailable) }
+    var next = rules
+    next[i].enabled = enabled
+    return await commit(next)
+  }
+  @discardableResult func delete(id: UUID) async -> Bool { canMutate && ruleIdx(id) != nil ? await commit(rules.filter { $0.id != id }) : false }
+  func validStruct(_ ng: [RuleGroup], _ nr: [Rule]) -> Bool {
+    do {
+      try RuleSnapshot(revision: revision, groups: ng, rules: nr).validateStructure(limits: limits, enforcingRuleCount: nr.count > max(limits.ruleCount, rules.count))
+      return true
+    } catch let f as RuleValidationError { return fail(f.code == .tooManyRules ? .configurationTooLarge : .invalidRule) }
+    catch { return fail(.invalidRule) }
+  }
+  @discardableResult func apply(_ tree: RuleTree) async -> Bool {
+    guard canMutate else { return false }
+    let t = tree.normalized()
+    return validStruct(t.groups, t.rules) ? await commit(t.rules, groups: t.groups) : false
+  }
+  func mutateTree(_ edit: (inout RuleTree) -> Bool) async -> Bool {
+    var next = tree
+    return canMutate && edit(&next) ? await apply(next) : false
+  }
+  @discardableResult func addGroup(name: String, inParent parent: UUID?) async -> UUID? {
+    guard canMutate else { return nil }
+    var next = tree
+    guard let id = next.addGroup(name: name, inParent: parent, at: 0, limits: limits) else { return (error = .invalidRule, nil).1 }
+    return await apply(next) ? id : nil
+  }
+  @discardableResult func renameGroup(id: UUID, name: String) async -> Bool { await mutateGroup(id) { $0.name = name } }
+  @discardableResult func setGroupEnabled(id: UUID, enabled: Bool) async -> Bool { await mutateGroup(id) { $0.enabled = enabled } }
+  func mutateGroup(_ id: UUID, _ edit: (inout RuleGroup) -> Void) async -> Bool {
+    await mutateTree { t in
+      guard let i = t.groups.idx(id) else { return false }
+      edit(&t.groups[i])
+      return true
+    }
+  }
+  @discardableResult func moveItems(_ ids: [UUID], toParent p: UUID?, at i: Int) async -> Bool { await mutateTree { $0.move(ids, toParent: p, at: i, limits: limits) == .allowed } }
+  @discardableResult func moveItem(_ id: UUID, by d: Int) async -> Bool { await mutateTree { $0.moveStep(id, by: d) } }
+  @discardableResult func duplicateItem(_ id: UUID) async -> Bool {
+    guard canMutate else { return false }
+    guard let c = tree.duplicating(id, limits: limits) else { return fail(.configurationTooLarge) }
+    return await apply(c.tree)
+  }
+  @discardableResult func deleteItems(_ ids: [UUID]) async -> Bool {
+    guard canMutate else { return false }
+    let r = tree.removing(ids)
+    return r.removedRules + r.removedGroups > 0 ? await apply(r.tree) : false
+  }
+  @discardableResult func commitNewRule(_ rule: Rule, inParent p: UUID?) async -> Bool {
+    guard canMutate, !refusesBP(rule) else { return false }
+    guard !tree.allIDs.contains(rule.id), hasGroup(p) else { return fail(.invalidRule) }
+    return await mutateTree { ($0.insertRule(rule, inParent: p, at: 0), true).1 }
+  }
+  @discardableResult func commitEditedRule(_ rule: Rule) async -> Bool {
+    guard canMutate, let old = self.rule(rule.id), !refusesBP(rule) else { return false }
+    guard hasGroup(rule.groupID) else { return fail(.invalidRule) }
+    return await mutateTree { next in
+      if old.groupID == rule.groupID, let i = next.rules.idx(rule.id) {
+        var k = rule
+        k.order = old.order
+        next.rules[i] = k
+      } else {
+        next = next.removing([rule.id]).tree
+        next.insertRule(rule, inParent: rule.groupID, at: 0)
+      }
+      return true
+    }
+  }
+  @discardableResult func setNote(ruleID: UUID, note: String) async -> Bool {
+    guard var r = rule(ruleID), !isReadOnly(ruleID) else { return false }
+    r.note = note.trimmedLines.nilIfEmpty
+    return await commitEditedRule(r)
+  }
+  func refusesBP(_ r: Rule) -> Bool { r.enabled && r.containsBreakpoint && !liveBreakpoints ? !fail(.breakpointsUnavailable) : false }
+  func importManagedFile(from src: URL) async throws -> ManagedAsset {
+    let (c, n) = (client, src.lastPathComponent)
+    return try await fileAccess.withAccess(to: src) { try await c.importFile(src, n) }
+  }
+  func makeDirectoryBookmark(for u: URL) async throws -> Data {
+    let bm = directoryBookmarking
+    return try await fileAccess.withAccess(to: u) { try bm.make(u) }
+  }
+  func discardManagedAssets(_ ids: Set<UUID>) async { if !ids.isEmpty { await client.discardImports(ids) } }
+  func exportPack(ids: Set<UUID>?, client pc: RulePackClient) async throws -> RulePackExport {
+    guard loadState == .loaded else { throw RulePackError.nothingToExport }
+    return try await pc.export(ids, groups, rules)
+  }
+  func commitImport(_ plan: RulePackImportPlan) async -> Bool {
+    guard loadState == .loaded, conflict == nil else { return fail(loadState == .loaded ? .conflict : .notLoaded) }
+    guard validStruct(plan.groups, plan.rules), await commit(plan.rules, groups: plan.groups) else { return false }
+    await refreshAssets()
+    return true
+  }
+  func installTemplatesIfNeeded(presentation p: DefaultTemplatePresentation = .init()) async {
+    guard loadState == .loaded, canMutate, !io.tplTried else { return }
+    io.tplTried = true
+    let set = p.templateSet()
+    guard (client.published().templatesVersion ?? 0) < set.version else { return }
+    await withBusy {
+      do {
+        let inst: RuleSnapshot
+        do { inst = try await client.installTemplates(set, p.legacy, revision) }
+        catch RuleRepositoryError.conflict(let cur) {
+          guard (cur.templatesVersion ?? 0) < set.version else { return apply(cur) }
+          inst = try await client.installTemplates(set, p.legacy, cur.revision)
         }
+        apply(inst)
+        await refreshAssets()
+      } catch { packLog.error("Template install skipped this launch: \(String(describing: type(of: error)), privacy: .public)") }
     }
-    public func relocalizeTemplates(current: DefaultTemplatePresentation = DefaultTemplatePresentation(), others: [DefaultTemplatePresentation]) async {
-        guard canMutate else { return }
-        var changed = false
-        func relocalize<T>(_ items: [T], map: [UUID: (String, Set<String>)], id: (T) -> UUID, name: WritableKeyPath<T, String>) -> [T] {
-            items.map { item in
-                guard let (cur, alt) = map[id(item)], item[keyPath: name] != cur, alt.contains(item[keyPath: name]) else { return item }
-                changed = true
-                var copy = item
-                copy[keyPath: name] = cur
-                return copy
-            }
-        }
-        let groupMap = Dictionary(uniqueKeysWithValues: DefaultTemplateGroupKey.allCases.map { k in (DefaultTemplateCatalog.groupID(k), (current.groupName(k), Set(others.map { $0.groupName(k) }))) })
-        let ruleMap = Dictionary(uniqueKeysWithValues: DefaultTemplateRuleKey.allCases.map { k in (DefaultTemplateCatalog.ruleID(k), (current.ruleName(k), Set(others.map { $0.ruleName(k) }))) })
-        let newGroups = relocalize(groups, map: groupMap, id: \.id, name: \.name)
-        let newRules = relocalize(rules, map: ruleMap, id: \.id, name: \.name)
-        if changed, !(await commit(newRules, groups: newGroups)) { packLog.error("Template names were not relocalized this launch") }
+  }
+  func relocalizeTemplates(current cur: DefaultTemplatePresentation = .init(), others: [DefaultTemplatePresentation]) async {
+    guard canMutate else { return }
+    var ch = false
+    func reloc<T>(_ xs: [T], _ map: [UUID: (String, Set<String>)], _ id: (T) -> UUID, _ kp: WritableKeyPath<T, String>) -> [T] {
+      xs.map { x in
+        guard let (c, alt) = map[id(x)], x[keyPath: kp] != c, alt.contains(x[keyPath: kp]) else { return x }
+        ch = true
+        var copy = x
+        copy[keyPath: kp] = c
+        return copy
+      }
     }
-    @discardableResult public func commitExternal(rule external: Rule, isNew: Bool, allowEnabledRule: Bool) async -> ExternalRuleOutcome {
-        guard canMutate else { return conflict != nil ? .conflict : .busy }
-        let index = rules.firstIndex { $0.id == external.id }
-        switch (isNew, index) {
-        case (true, .some): return .conflict
-        case (false, .none): return .notFound
-        case (false, .some(let i)):
-            if isRuleBeingEdited?(external.id) == true { return .beingEdited }
-            if rules[i].enabled && !allowEnabledRule { return .ruleIsEnabled }
-        case (true, .none): break
-        }
-        var rule = external
-        if rule.containsBreakpoint, !liveBreakpoints { rule.enabled = false }
-        rule.order = index.map { rules[$0].order } ?? rules.count
-        do { try rule.validate(limits: limits) }
-        catch let err as RuleValidationError { return .invalid([.name: RuleDraftIssue(err)]) }
-        catch { return .invalid([.name: .headerInvalid]) }
-        var next = rules
-        if let index {
-            rule = rule.replacing(rules[index])
-            next[index] = rule
-        } else {
-            next.append(rule)
-        }
-        return await commit(next) ? savedOutcome(for: rule.id) : (conflict != nil ? .conflict : .busy)
+    let gm = Dictionary(uniqueKeysWithValues: DefaultTemplateGroupKey.allCases.map { k in (DefaultTemplateCatalog.groupID(k), (cur.groupName(k), Set(others.map { $0.groupName(k) }))) })
+    let rm = Dictionary(uniqueKeysWithValues: DefaultTemplateRuleKey.allCases.map { k in (DefaultTemplateCatalog.ruleID(k), (cur.ruleName(k), Set(others.map { $0.ruleName(k) }))) })
+    let (ng, nr) = (reloc(groups, gm, \.id, \.name), reloc(rules, rm, \.id, \.name))
+    if ch, !(await commit(nr, groups: ng)) { packLog.error("Template names were not relocalized this launch") }
+  }
+  @discardableResult func commitExternal(rule ext: Rule, isNew: Bool, allowEnabledRule allow: Bool) async -> ExternalRuleOutcome {
+    guard canMutate else { return conflict != nil ? .conflict : .busy }
+    let idx = ruleIdx(ext.id)
+    if isNew, idx != nil { return .conflict }
+    if !isNew {
+      guard let i = idx else { return .notFound }
+      if isRuleBeingEdited?(ext.id) == true { return .beingEdited }
+      if rules[i].enabled && !allow { return .ruleIsEnabled }
     }
-    @discardableResult public func setEnabledExternal(id: UUID, enabled: Bool) async -> ExternalRuleOutcome {
-        guard canMutate else { return conflict != nil ? .conflict : .busy }
-        guard let index = rules.firstIndex(where: { $0.id == id }) else { return .notFound }
-        if isRuleBeingEdited?(id) == true { return .beingEdited }
-        if enabled, rules[index].containsBreakpoint, !liveBreakpoints { return .breakpointsUnavailable }
-        guard rules[index].enabled != enabled else { return savedOutcome(for: id) }
-        var next = rules
-        next[index].enabled = enabled
-        return await commit(next) ? savedOutcome(for: id) : (conflict != nil ? .conflict : .busy)
+    var r = ext
+    if r.containsBreakpoint, !liveBreakpoints { r.enabled = false }
+    r.order = idx.map { rules[$0].order } ?? rules.count
+    do { try r.validate(limits: limits) } catch let e as RuleValidationError { return .invalid(DraftIss(e)) } catch { return .invalid(.headerInvalid) }
+    var next = rules
+    if let idx {
+      let s = rules[idx]
+      (r.groupID, r.note, r.order) = (s.groupID, s.note, s.order)
+      if let old = s.oldEditorForm, old == r.oldEditorForm { r.conditions = s.conditions }
+      next[idx] = r
+    } else { next.append(r) }
+    return await commitExt(next, r.id)
+  }
+  @discardableResult func setEnabledExternal(id: UUID, enabled: Bool) async -> ExternalRuleOutcome {
+    guard canMutate else { return conflict != nil ? .conflict : .busy }
+    guard let i = ruleIdx(id) else { return .notFound }
+    if isRuleBeingEdited?(id) == true { return .beingEdited }
+    if enabled, rules[i].containsBreakpoint, !liveBreakpoints { return .breakpointsUnavailable }
+    guard rules[i].enabled != enabled else { return savedOut(id) }
+    var next = rules
+    next[i].enabled = enabled
+    return await commitExt(next, id)
+  }
+  func commitExt(_ next: [Rule], _ id: UUID) async -> ExternalRuleOutcome { await commit(next) ? savedOut(id) : (conflict != nil ? .conflict : .busy) }
+  func savedOut(_ id: UUID) -> ExternalRuleOutcome { .saved(id: id, enabled: rule(id)?.enabled ?? false, revision: revision) }
+  func endBusy() {
+    isBusy = false
+    let w = io.waiters
+    io.waiters = []
+    w.forEach { $0.resume() }
+  }
+  func commit(_ next: [Rule], groups ng: [RuleGroup]? = nil) async -> Bool {
+    await withBusy {
+      do {
+        apply(try await client.save(ng ?? groups, ng == nil ? numbered(next) : next, revision))
+        error = nil
+        return true
+      } catch RuleRepositoryError.conflict {
+        conflict = client.published()
+        return fail(.conflict)
+      } catch { return fail(.init(error)) }
     }
-    private func savedOutcome(for id: UUID) -> ExternalRuleOutcome { .saved(id: id, enabled: rules.first { $0.id == id }?.enabled ?? false, revision: revision) }
-    func endBusy() {
-        isBusy = false
-        let waiters = idleWaiters
-        idleWaiters = []
-        waiters.forEach { $0.resume() }
+  }
+  func apply(_ s: RuleSnapshot) { (rules, groups, revision, migrationNotice) = (RuleTree(groups: s.groups, rules: s.rules).normalized().rules, s.groups, s.revision, s.migrationNotice) }
+  func numbered(_ list: [Rule]) -> [Rule] {
+    var r = list
+    let saved = Set(rules.map(\.id))
+    for p in Set(list.map(\.groupID)) {
+      let idx = r.indices.filter { r[$0].groupID == p }, gn = groups.filter { $0.parentID == p }.map(\.order)
+      if gn.isEmpty {
+        for (pos, i) in idx.enumerated() { r[i].order = pos }
+        continue
+      }
+      var ns = idx.filter { saved.contains(r[$0].id) }.map { r[$0].order }.sorted(), nxt = (ns + gn).max().map { $0 + 1 } ?? 0
+      for i in idx { if saved.contains(r[i].id) { r[i].order = ns.removeFirst() } else { (r[i].order, nxt) = (nxt, nxt + 1) } }
     }
-    private func waitUntilIdle() async { while isBusy { await withCheckedContinuation { idleWaiters.append($0) } } }
-    func commit(_ next: [Rule], groups newGroups: [RuleGroup]? = nil) async -> Bool {
-        let heldByCaller = isBusy
-        isBusy = true
-        defer { if !heldByCaller { endBusy() } }
-        do {
-            apply(try await client.save(newGroups ?? groups, newGroups == nil ? numbered(next) : next, revision))
-            error = nil
-            return true
-        } catch RuleRepositoryError.conflict {
-            (conflict, error) = (client.published(), .conflict)
-            return false
-        } catch {
-            self.error = RulesEditorError(error)
-            return false
-        }
-    }
-    func apply(_ snapshot: RuleSnapshot) {
-        rules = RuleTree(groups: snapshot.groups, rules: snapshot.rules).normalized().rules
-        groups = snapshot.groups
-        revision = snapshot.revision
-        migrationNotice = snapshot.migrationNotice
-    }
-    private func numbered(_ rules: [Rule]) -> [Rule] {
-        var result = rules
-        let saved = Set(self.rules.map(\.id))
-        for parent in Set(rules.map(\.groupID)) {
-            let indices = result.indices.filter { result[$0].groupID == parent }
-            let groupNumbers = groups.filter { $0.parentID == parent }.map(\.order)
-            guard !groupNumbers.isEmpty else {
-                for (position, index) in indices.enumerated() { result[index].order = position }
-                continue
-            }
-            var numbers = indices.filter { saved.contains(result[$0].id) }.map { result[$0].order }.sorted()
-            var next = (numbers + groupNumbers).max().map { $0 + 1 } ?? 0
-            for index in indices {
-                if saved.contains(result[index].id) { result[index].order = numbers.removeFirst() }
-                else {
-                    result[index].order = next
-                    next += 1
-                }
-            }
-        }
-        return result
-    }
-    func refreshAssets() async {
-        for id in rules.referencedAssetIDs where knownAssets[id] == nil {
-            if let asset = await client.asset(id) { knownAssets[id] = asset }
-        }
-    }
-    private func discardSessionImports() {
-        let unused = sessionImports.subtracting(rules.referencedAssetIDs)
-        sessionImports = []
-        guard !unused.isEmpty else { return }
-        let client = self.client
-        Task { await client.discardImports(unused) }
-    }
+    return r
+  }
+  func refreshAssets() async {
+    for id in rules.referencedAssetIDs where knownAssets[id] == nil { if let a = await client.asset(id) { knownAssets[id] = a } }
+  }
 }
-
-extension Rule {
-    public var containsBreakpoint: Bool { actions.contains { if case .breakpoint = $0.kind { true } else { false } } }
-    fileprivate func replacing(_ stored: Rule) -> Rule {
-        var rule = self
-        (rule.groupID, rule.note, rule.order) = (stored.groupID, stored.note, stored.order)
-        if let old = stored.oldEditorForm, old == oldEditorForm { rule.conditions = stored.conditions }
-        return rule
-    }
+extension Rule { var containsBreakpoint: Bool { actions.contains { if case .breakpoint = $0.kind { true } else { false } } } }
+@MainActor @Observable final class GlobalRulesSwitch {
+  private(set) var isOn: Bool
+  @ObservationIgnored let io: (p: RuleSnapshotProvider, persist: @MainActor (Bool) -> Void)
+  init(provider p: RuleSnapshotProvider, initial: Bool, persist: @escaping @MainActor (Bool) -> Void) {
+    io = (p, persist)
+    p.setEnabled(initial)
+    isOn = p.isEnabled
+  }
+  func setOn(_ on: Bool) {
+    let b = isOn
+    io.p.setEnabled(on)
+    refresh()
+    if isOn != b { io.persist(isOn) }
+  }
+  func toggle() { setOn(!isOn) }
+  func refresh() { isOn = io.p.isEnabled }
 }
-
-@MainActor @Observable public final class GlobalRulesSwitch {
-    public static let messageKeys = ["rules.globalSwitch.toggle", "rules.globalSwitch.onHelp", "rules.globalSwitch.offHelp", "rules.globalSwitch.offNotice"]
-    public private(set) var isOn: Bool
-    @ObservationIgnored private let provider: RuleSnapshotProvider
-    @ObservationIgnored private let persist: @MainActor (Bool) -> Void
-    public init(provider: RuleSnapshotProvider, initial: Bool, persist: @escaping @MainActor (Bool) -> Void) {
-        self.provider = provider
-        self.persist = persist
-        provider.setEnabled(initial)
-        isOn = provider.isEnabled
-    }
-    public func setOn(_ on: Bool) {
-        let before = isOn
-        provider.setEnabled(on)
-        refresh()
-        if isOn != before { persist(isOn) }
-    }
-    public func toggle() { setOn(!isOn) }
-    public func refresh() { isOn = provider.isEnabled }
+@MainActor @Observable final class RuleHitsModel {
+  private(set) var counts: [UUID: Int] = [:]
+  @ObservationIgnored let io: (count: @Sendable (UUID) -> Int, reset: @Sendable (UUID) -> Void)
+  init(count: @escaping @Sendable (UUID) -> Int, reset: @escaping @Sendable (UUID) -> Void) { io = (count, reset) }
+  func refresh(ids: [UUID]) {
+    let n = Dictionary(uniqueKeysWithValues: ids.map { ($0, io.count($0)) })
+    if n != counts { counts = n }
+  }
+  func total(for g: UUID, in t: RuleTree) -> Int { t.ruleIDs(inGroup: g).reduce(0) { $0 + (counts[$1] ?? 0) } }
+  func clearAll(ids: [UUID]) { (ids.forEach(io.reset), counts = Dictionary(uniqueKeysWithValues: ids.map { ($0, 0) })).1 }
 }
-
-@MainActor @Observable public final class RuleHitsModel {
-    public private(set) var counts: [UUID: Int] = [:]
-    @ObservationIgnored private let count: @Sendable (UUID) -> Int
-    @ObservationIgnored private let reset: @Sendable (UUID) -> Void
-    public init(count: @escaping @Sendable (UUID) -> Int, reset: @escaping @Sendable (UUID) -> Void) {
-        self.count = count
-        self.reset = reset
-    }
-    public func refresh(ids: [UUID]) {
-        let next = Dictionary(uniqueKeysWithValues: ids.map { ($0, count($0)) })
-        if next != counts { counts = next }
-    }
-    public func total(for group: UUID, in tree: RuleTree) -> Int { tree.ruleIDs(inGroup: group).reduce(0) { $0 + (counts[$1] ?? 0) } }
-    public func clearAll(ids: [UUID]) {
-        ids.forEach(reset)
-        counts = Dictionary(uniqueKeysWithValues: ids.map { ($0, 0) })
-    }
+@MainActor @Observable final class PatternHealthMonitor {
+  private(set) var revision = 0
+  @ObservationIgnored let cache: PatternCache
+  init(cache: PatternCache = .shared) {
+    self.cache = cache
+    cache.addDisableObserver { [weak self] in Task { @MainActor in self?.revision += 1 } }
+  }
+  func isDisabled(_ m: RuleMatcher) -> Bool { (_ = revision, m.hasDisabledPattern(in: cache)).1 }
+  func isDisabled(_ r: Rule) -> Bool { (_ = revision, r.conditions.rows.contains { $0.legacyMatcher?.hasDisabledPattern(in: cache) ?? false }).1 }
 }
-
-@MainActor @Observable public final class PatternHealthMonitor {
-    public private(set) var revision = 0
-    @ObservationIgnored private let cache: PatternCache
-    public init(cache: PatternCache = .shared) {
-        self.cache = cache
-        cache.addDisableObserver { [weak self] in Task { @MainActor in self?.revision += 1 } }
+@MainActor @Observable final class RulesTabState {
+  var selection = Set<UUID>()
+  var collapsed = Set<UUID>()
+  var pendingDeletion: [UUID]?
+  var noteEditing: UUID?
+  var renaming: UUID?
+  var filter = ToolListFilter()
+  func prune(to t: RuleTree) {
+    let known = t.allIDs
+    selection.formIntersection(known)
+    collapsed.formIntersection(known)
+    pendingDeletion = pendingDeletion.flatMap { ids in
+      let k = ids.filter(known.contains)
+      return k.isEmpty ? nil : k
     }
-    public func isDisabled(_ matcher: RuleMatcher) -> Bool {
-        _ = revision
-        return matcher.hasDisabledPattern(in: cache)
-    }
-    public func isDisabled(_ rule: Rule) -> Bool {
-        _ = revision
-        return rule.conditions.rows.contains { $0.legacyMatcher?.hasDisabledPattern(in: cache) ?? false }
-    }
-}
-
-@MainActor @Observable public final class RulesTabState {
-    public var selection = Set<UUID>()
-    public var pendingDeletion: [UUID]?
-    public var noteEditing: UUID?
-    public var renaming: UUID?
-    public var collapsed = Set<UUID>()
-    public var filter = ToolListFilter()
-    public init() {}
-    public func prune(to tree: RuleTree) {
-        let known = Set(tree.rules.map(\.id)).union(tree.groups.map(\.id))
-        selection.formIntersection(known)
-        collapsed.formIntersection(known)
-        pendingDeletion = pendingDeletion.flatMap { $0.filter(known.contains).isEmpty ? nil : $0.filter(known.contains) }
-        if let id = noteEditing, !tree.rules.contains(where: { $0.id == id }) { noteEditing = nil }
-        if let id = renaming, !known.contains(id) { renaming = nil }
-    }
+    if let id = noteEditing, t.rule(id) == nil { noteEditing = nil }
+    if let id = renaming, !known.contains(id) { renaming = nil }
+  }
 }

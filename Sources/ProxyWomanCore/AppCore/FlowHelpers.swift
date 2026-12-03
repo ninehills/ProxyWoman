@@ -2,408 +2,217 @@ import Foundation
 import Localization
 import os
 
-public struct FlowAnnotationCommands {
-    private let store: FlowStore
-    public init(store: FlowStore) { self.store = store }
-    public func mark(_ preset: MarkPreset, flowID: Int) { if let mark = FlowMark(background: preset.lightHex, source: .manual) { store.setManualMark(mark, for: flowID) } }
-    @discardableResult public func markCustom(hex: String, flowID: Int) -> Bool {
-        guard let mark = FlowMark(background: hex, source: .manual) else { return false }
-        store.setManualMark(mark, for: flowID)
-        return true
-    }
-    public func clearMark(flowID: Int) { store.setManualMark(nil, for: flowID) }
-    public func setComment(_ text: String?, flowID: Int) { store.setComment(text, for: flowID) }
+struct FlowAnnotationCommands {
+  let store: FlowStore
+  func mark(_ p: MarkPreset, flowID id: Int) { _ = markCustom(hex: p.lightHex, flowID: id) }
+  @discardableResult func markCustom(hex: String, flowID id: Int) -> Bool {
+    guard let m = FlowMark(background: hex, source: .manual) else { return false }
+    store.setManualMark(m, for: id)
+    return true
+  }
+  func clearMark(flowID id: Int) { store.setManualMark(nil, for: id) }
+  func setComment(_ text: String?, flowID id: Int) { store.setComment(text, for: id) }
 }
-
-public enum FlowAnnotationPresentation {
-    public static func colourName(forHex hex: String, localizer: Localizer = L10n.localizer) -> String {
-        localizer.string(MarkPalette.preset(forHex: hex)?.localizationKey ?? "mark.color.custom")
+enum FlowAnnotationPresentation {
+  static func colourName(forHex hex: String) -> String { tr(MarkPalette.preset(forHex: hex)?.localizationKey ?? "mark.color.custom") }
+  static func markLine(_ m: FlowMark) -> String { tr("flowAnnotation.mark.line", m.text ?? colourName(forHex: m.background)) }
+  static func markSourceLine(_ m: FlowMark) -> String {
+    switch m.source {
+    case .rule(_, let n): tr("flowAnnotation.mark.sourceRule", n) case .manual: tr("flowAnnotation.mark.sourceManual")
+    case .execute(_, _, let n): tr("flowAnnotation.mark.sourceExecute", n)
     }
-    public static func markLine(_ mark: FlowMark, localizer: Localizer = L10n.localizer) -> String {
-        localizer.format("flowAnnotation.mark.line", arguments: [mark.text ?? colourName(forHex: mark.background, localizer: localizer)])
-    }
-    public static func markSourceLine(_ mark: FlowMark, localizer: Localizer = L10n.localizer) -> String {
-        switch mark.source {
-        case .rule(_, let name): localizer.format("flowAnnotation.mark.sourceRule", arguments: [name])
-        case .manual: localizer.string("flowAnnotation.mark.sourceManual")
-        case .execute(_, _, let name): localizer.format("flowAnnotation.mark.sourceExecute", arguments: [name])
-        }
-    }
-    public static func commentLine(_ comment: String, localizer: Localizer = L10n.localizer) -> String {
-        localizer.format("flowAnnotation.comment.line", arguments: [comment])
-    }
-    public static func tooltip(for flow: Flow, localizer: Localizer = L10n.localizer) -> String? {
-        var lines: [String] = []
-        if let mark = flow.displayMark { lines += [markLine(mark, localizer: localizer), markSourceLine(mark, localizer: localizer)] }
-        if let comment = flow.comment { lines.append(commentLine(comment, localizer: localizer)) }
-        return lines.isEmpty ? nil : lines.joined(separator: "\n")
-    }
+  }
+  static func commentLine(_ c: String) -> String { tr("flowAnnotation.comment.line", c) }
+  static func tooltip(for f: Flow) -> String? {
+    let ls = (f.displayMark.map { [markLine($0), markSourceLine($0)] } ?? []) + (f.comment.map { [commentLine($0)] } ?? [])
+    return ls.isEmpty ? nil : ls.joined(separator: "\n")
+  }
 }
-
-public struct FlowDiagnostics: Sendable, Equatable {
-    public let failure: String?
-    public let note: String?
-    public let incompleteBoundaries: [HTTPMessageBoundary]
-    public let provenanceKnown: Bool
-    public init(flow: Flow) {
-        failure = if case .failed(let reason) = flow.state { reason } else { nil }
-        provenanceKnown = flow.provenance.isKnown
-        incompleteBoundaries = HTTPMessageBoundary.allCases.filter { boundary in
-            guard let snap = flow.messages[boundary] else { return false }
-            return snap.transferState == .partiallySent || snap.transferState == .failed
-                || snap.bodyState == .truncated || snap.bodyState == .incomplete || snap.bodyState == .unavailable
-        }
-        let trimmed = flow.note?.trimmedLines
-        note = trimmed?.isEmpty == false && trimmed != failure?.trimmedLines ? trimmed : nil
-    }
+struct FlowDiagnostics: Equatable {
+  let failure, note: String?, incompleteBoundaries: [HTTPBound], provenanceKnown: Bool
+  init(flow f: Flow) {
+    failure = if case .failed(let r) = f.state { r } else { nil }
+    provenanceKnown = f.provenance.isKnown
+    incompleteBoundaries = HTTPBound.allCases.filter { f.messages[$0].map { [.partiallySent, .failed].contains($0.transferState) || [.truncated, .incomplete, .unavailable].contains($0.bodyState) } ?? false }
+    let t = f.note?.trimmedLines
+    note = t?.isEmpty == false && t != failure?.trimmedLines ? t : nil
+  }
 }
-
-public enum SSLIndicator: Sendable {
-    case none, decrypted, tunnel
-    public var symbolName: String? {
-        switch self {
-        case .none: nil
-        case .decrypted: "lock.open"
-        case .tunnel: "lock"
-        }
-    }
+enum SSLIndicator {
+  case none, decrypted, tunnel
+  var symbolName: String? { self == .decrypted ? "lock.open" : self == .tunnel ? "lock" : nil }
 }
-
-public enum FlowIndicators {
-    public static func dotTone(of flow: Flow) -> BadgeTone {
-        switch flow.state {
-        case .completed: .success
-        case .inProgress: .pending
-        case .failed: .failure
-        case .tunnel: .neutral
-        }
-    }
-    public static func appName(of flow: Flow) -> String {
-        if let client = flow.client { return client.name }
-        if let run = flow.provenance.tools.repeatRun { return L10n.format("repeat.flow.appName", run.index) }
-        return flow.provenance.isCompose ? L10n.string("compose.flow.appName") : ""
-    }
-    public static func appSymbolName(of flow: Flow) -> String? {
-        guard flow.client == nil else { return nil }
-        return flow.provenance.isRepeat ? "repeat" : (flow.provenance.isCompose ? "paperplane" : nil)
-    }
-    public static func ssl(of flow: Flow) -> SSLIndicator { flow.method == "CONNECT" ? .tunnel : (flow.scheme == "https" ? .decrypted : .none) }
+enum FlowIndicators {
+  static func dotTone(of f: Flow) -> BadgeTone { switch f.state { case .completed: .success case .inProgress: .pending case .failed: .failure case .tunnel: .neutral } }
+  static func appName(of f: Flow) -> String { f.client?.name ?? f.provenance.tools.repeatRun.map { tr("repeat.flow.appName", $0.index) } ?? (f.provenance.isCompose ? tr("compose.flow.appName") : "") }
+  static func appSymbolName(of f: Flow) -> String? { f.client != nil ? nil : f.provenance.isRepeat ? "repeat" : f.provenance.isCompose ? "paperplane" : nil }
+  static func ssl(of f: Flow) -> SSLIndicator { f.method == "CONNECT" ? .tunnel : f.scheme == "https" ? .decrypted : .none }
 }
-
-public enum FlowTableLayout {
-    public static func urlWidth(viewport: Double, fixedColumns: Double, spacing: Double) -> Double { max(120, floor(viewport - fixedColumns - spacing)) }
+enum FlowTableLayout { static func urlWidth(viewport v: Double, fixedColumns f: Double, spacing s: Double) -> Double { max(120, floor(v - f - s)) } }
+enum Formatting {
+  struct TimeKey: Hashable { var u24, full: Bool, tz: TimeZone, loc: Locale }
+  static let timeCache = OSAllocatedUnfairLock(uncheckedState: [TimeKey: DateFormatter]())
+  static let sizeBox = OSAllocatedUnfairLock<ByteCountFormatter>(uncheckedState: {
+    let f = ByteCountFormatter()
+    (f.countStyle, f.isAdaptive) = (.memory, false)
+    return f
+  }())
+  static func time(_ d: Date, use24Hour u24: Bool, full: Bool, timeZone tz: TimeZone = .current, locale loc: Locale = L10n.locale) -> String {
+    let k = TimeKey(u24: u24, full: full, tz: tz, loc: loc)
+    return timeCache.withLockUnchecked { cache in
+      let f = cache[k] ?? {
+        let df = DateFormatter()
+        (df.locale, df.calendar, df.timeZone) = (loc, Calendar(identifier: .gregorian), tz)
+        df.dateFormat = (full ? "yyyy-MM-dd " : "") + (u24 ? "HH:mm:ss.SSS" : "h:mm:ss.SSS a") + (full ? " xxx" : "")
+        cache[k] = df
+        return df
+      }()
+      return f.string(from: d)
+    }
+  }
+  static func size(_ bytes: Int?) -> String { bytes.flatMap { n in n > 0 ? sizeBox.withLockUnchecked { $0.string(fromByteCount: Int64(n)) } : nil } ?? "–" }
+  static func rate(_ bps: Double, locale loc: Locale = L10n.locale) -> String {
+    let kb = max(bps, 0) / 1024, rnd: (Double) -> Double = { $0 < 10 ? ($0 * 10).rounded() / 10 : $0.rounded() }
+    let fmt: (Double) -> String = {
+      let r = rnd($0)
+      return r == r.rounded() ? String(Int(r)) : String(format: "%.1f", locale: loc, r)
+    }
+    return rnd(kb) < 1024 ? fmt(kb) + " KB/s" : fmt(kb / 1024) + " MB/s"
+  }
+  static func duration(_ s: TimeInterval?, locale loc: Locale = L10n.locale) -> String { s.map { $0 < 1 ? "\(Int(($0 * 1000).rounded())) ms" : String(format: "%.2f s", locale: loc, $0) } ?? "–" }
+  static func certificateDate(_ d: Date, timeZone tz: TimeZone = .current, locale loc: Locale = L10n.locale) -> String {
+    let f = DateFormatter()
+    (f.locale, f.calendar, f.timeZone) = (loc, Calendar(identifier: .gregorian), tz)
+    f.setLocalizedDateFormatFromTemplate("yyyyMMMMdEEEE HHmmss ZZZZZ")
+    return f.string(from: d)
+  }
+  static func selectedRows(selected s: Int, total t: Int) -> String { tr("statusBar.selectedRows", s, t) }
+  static func moreFilters(_ c: Int) -> String { tr("quickFilterBar.moreFiltersCount", c) }
+  static func deletionLimits(maxFlows mf: Int, maxSpilledBytes ms: Int) -> String {
+    tr("advancedPane.deletionLimits", mf, mf.formatted(.number.locale(L10n.locale)), ms, ByteCountFormatter.string(fromByteCount: Int64(ms), countStyle: .binary))
+  }
 }
-
-public enum Formatting {
-    private static let placeholder = "–"
-    private struct TimeKey: Hashable {
-        var use24Hour: Bool
-        var full: Bool
-        var timeZone: TimeZone
-        var locale: Locale
-    }
-    private static let timeCache = OSAllocatedUnfairLock(uncheckedState: [TimeKey: DateFormatter]())
-    private static let sizeBox = OSAllocatedUnfairLock<ByteCountFormatter>(uncheckedState: {
-        let f = ByteCountFormatter()
-        (f.countStyle, f.isAdaptive) = (.memory, false)
-        return f
-    }())
-    public static func time(_ date: Date, use24Hour: Bool, full: Bool, timeZone: TimeZone = .current, locale: Locale = L10n.locale) -> String {
-        let key = TimeKey(use24Hour: use24Hour, full: full, timeZone: timeZone, locale: locale)
-        return timeCache.withLockUnchecked { cache in
-            let f = cache[key] ?? {
-                let d = DateFormatter()
-                (d.locale, d.calendar, d.timeZone) = (locale, Calendar(identifier: .gregorian), timeZone)
-                d.dateFormat = (full ? "yyyy-MM-dd " : "") + (use24Hour ? "HH:mm:ss.SSS" : "h:mm:ss.SSS a") + (full ? " xxx" : "")
-                cache[key] = d
-                return d
-            }()
-            return f.string(from: date)
-        }
-    }
-    public static func size(_ bytes: Int?) -> String {
-        guard let bytes, bytes > 0 else { return placeholder }
-        return sizeBox.withLockUnchecked { $0.string(fromByteCount: Int64(bytes)) }
-    }
-    public static func rate(_ bytesPerSecond: Double, locale: Locale = L10n.locale) -> String {
-        let kb = max(bytesPerSecond, 0) / 1024
-        let round: (Double) -> Double = { $0 < 10 ? ($0 * 10).rounded() / 10 : $0.rounded() }
-        let fmt: (Double) -> String = { v in
-            let r = round(v)
-            return r == r.rounded() ? String(Int(r)) : String(format: "%.1f", locale: locale, r)
-        }
-        return round(kb) < 1024 ? fmt(kb) + " KB/s" : fmt(kb / 1024) + " MB/s"
-    }
-    public static func duration(_ seconds: TimeInterval?, locale: Locale = L10n.locale) -> String {
-        guard let seconds else { return placeholder }
-        return seconds < 1 ? "\(Int((seconds * 1000).rounded())) ms" : String(format: "%.2f s", locale: locale, seconds)
-    }
-    public static func certificateDate(_ date: Date, timeZone: TimeZone = .current, locale: Locale = L10n.locale) -> String {
-        let f = DateFormatter()
-        (f.locale, f.calendar, f.timeZone) = (locale, Calendar(identifier: .gregorian), timeZone)
-        f.setLocalizedDateFormatFromTemplate("yyyyMMMMdEEEE HHmmss ZZZZZ")
-        return f.string(from: date)
-    }
-    public static func selectedRows(selected: Int, total: Int, localizer: Localizer = L10n.localizer) -> String { localizer.format("statusBar.selectedRows", arguments: [selected, total]) }
-    public static func moreFilters(_ count: Int, localizer: Localizer = L10n.localizer) -> String { localizer.format("quickFilterBar.moreFiltersCount", arguments: [count]) }
-    public static func deletionLimits(maxFlows: Int, maxSpilledBytes: Int, localizer: Localizer = L10n.localizer) -> String {
-        localizer.format("advancedPane.deletionLimits", arguments: [
-            maxFlows, maxFlows.formatted(.number.locale(localizer.locale)),
-            maxSpilledBytes, ByteCountFormatter.string(fromByteCount: Int64(maxSpilledBytes), countStyle: .binary),
-        ])
-    }
+enum HTTPTransportPresentation {
+  static func summary(_ t: HTTPTransportMetadata) -> String { tr("httpTransport.summary", leg(t.downstreamRequest, t.downstreamResponse, t.downstreamStreamID), leg(t.upstreamRequest, t.upstreamResponse, t.upstreamStreamID)) }
+  static func capabilityDescription() -> String { tr("httpTransport.capabilityDescription") }
+  static func leg(_ rq: HTTPWireVersion?, _ rs: HTTPWireVersion?, _ sid: Int?) -> String {
+    let u = tr("httpTransport.unknown"), b = rq == rs ? (rq?.rawValue ?? u) : tr("httpTransport.requestResponse", rq?.rawValue ?? u, rs?.rawValue ?? u)
+    return b + (sid.map { tr("httpTransport.stream", String($0)) } ?? "")
+  }
 }
-
-public enum HTTPTransportPresentation {
-    public static func summary(_ transport: HTTPTransportMetadata, localizer: Localizer = L10n.localizer) -> String {
-        let client = leg(transport.downstreamRequest, transport.downstreamResponse, transport.downstreamStreamID, localizer)
-        let upstream = leg(transport.upstreamRequest, transport.upstreamResponse, transport.upstreamStreamID, localizer)
-        return localizer.format("httpTransport.summary", arguments: [client, upstream])
-    }
-    public static func capabilityDescription(localizer: Localizer = L10n.localizer) -> String { localizer.string("httpTransport.capabilityDescription") }
-    private static func leg(_ request: HTTPWireVersion?, _ response: HTTPWireVersion?, _ streamID: Int?, _ localizer: Localizer) -> String {
-        let unknown = localizer.string("httpTransport.unknown")
-        var text = request == response ? (request?.rawValue ?? unknown) : localizer.format("httpTransport.requestResponse", arguments: [request?.rawValue ?? unknown, response?.rawValue ?? unknown])
-        if let streamID { text += localizer.format("httpTransport.stream", arguments: [String(streamID)]) }
-        return text
-    }
+enum QuickFilterChip: CaseIterable {
+  case all, http, https, websocket, json, form, xml, javascript, css, graphql, document, media, other
+  static let titles: [Self: String] = [.http: "HTTP", .https: "HTTPS", .websocket: "WebSocket", .json: "JSON", .xml: "XML", .javascript: "JS", .css: "CSS", .graphql: "GraphQL"]
+  static let kinds: [Self: Set<ContentKind>] = [
+    .json: [.json], .form: [.form], .xml: [.xml], .javascript: [.javascript], .css: [.css], .graphql: [.graphql], .document: [.html], .media: [.image, .font, .media], .other: [.text, .other],
+  ]
+  var title: String { self == .all ? tr("common.all") : Self.titles[self] ?? tr("quickFilter.\(self)") }
+  var flowProtocol: FlowProtocol? { self == .http ? .http : self == .https ? .https : self == .websocket ? .websocket : nil }
+  var contentKinds: Set<ContentKind> { Self.kinds[self] ?? [] }
 }
-
-public enum QuickFilterChip: CaseIterable, Hashable, Sendable {
-    case all, http, https, websocket, json, form, xml, javascript, css, graphql, document, media, other
-    public var title: String {
-        switch self {
-        case .all: L10n.string("common.all")
-        case .http: "HTTP"
-        case .https: "HTTPS"
-        case .websocket: "WebSocket"
-        case .json: "JSON"
-        case .form: L10n.string("quickFilter.form")
-        case .xml: "XML"
-        case .javascript: "JS"
-        case .css: "CSS"
-        case .graphql: "GraphQL"
-        case .document: L10n.string("quickFilter.document")
-        case .media: L10n.string("quickFilter.media")
-        case .other: L10n.string("quickFilter.other")
-        }
-    }
-    var flowProtocol: FlowProtocol? {
-        switch self {
-        case .http: .http
-        case .https: .https
-        case .websocket: .websocket
-        default: nil
-        }
-    }
-    var contentKinds: Set<ContentKind> {
-        switch self {
-        case .json: [.json]
-        case .form: [.form]
-        case .xml: [.xml]
-        case .javascript: [.javascript]
-        case .css: [.css]
-        case .graphql: [.graphql]
-        case .document: [.html]
-        case .media: [.image, .font, .media]
-        case .other: [.text, .other]
-        case .all, .http, .https, .websocket: []
-        }
-    }
+enum QuickFilter {
+  static func moreFilterCount(_ f: FlowFilter) -> Int { f.methods.count + f.statusClasses.count + (f.hasMark ? 1 : 0) + (f.rulesModified ? 1 : 0) + (f.commentContains.isEmpty ? 0 : 1) }
+  static func showRuleMatches(ids: [Int], in f: inout FlowFilter) { f.ids = Set(ids) }
+  static func clearRuleMatches(_ f: inout FlowFilter) { f.ids = nil }
+  static func ruleMatchesTitle(_ f: FlowFilter) -> String? { f.ids.map { tr("quickFilterBar.ruleMatches", $0.count) } }
+  static func clearAnnotationFilters(_ f: inout FlowFilter) { (f.hasMark, f.rulesModified, f.commentContains) = (false, false, "") }
+  static func apply(_ sel: Set<QuickFilterChip>, to f: inout FlowFilter) {
+    (f.protocols, f.contentKinds) = sel.contains(.all) ? ([], []) : (Set(sel.compactMap(\.flowProtocol)), sel.reduce(into: []) { $0.formUnion($1.contentKinds) })
+  }
+  static func toggling(_ chip: QuickFilterChip, in sel: Set<QuickFilterChip>) -> Set<QuickFilterChip> {
+    guard chip != .all else { return [.all] }
+    var r = sel.subtracting([.all])
+    if r.remove(chip) == nil { r.insert(chip) }
+    return r.isEmpty ? [.all] : r
+  }
+  static func selection(from f: FlowFilter) -> Set<QuickFilterChip> {
+    f.protocols.isEmpty && f.contentKinds.isEmpty ? [.all] : Set(QuickFilterChip.allCases.filter {
+      $0.flowProtocol.map(f.protocols.contains) ?? (!$0.contentKinds.isEmpty && $0.contentKinds.isSubset(of: f.contentKinds))
+    })
+  }
 }
-
-public enum QuickFilter {
-    public static func moreFilterCount(_ filter: FlowFilter) -> Int {
-        filter.methods.count + filter.statusClasses.count + (filter.hasMark ? 1 : 0) + (filter.rulesModified ? 1 : 0) + (filter.commentContains.isEmpty ? 0 : 1)
+enum RawMessage {
+  static let textLimit = 2 * 1024 * 1024
+  static func rm(_ k: String) -> String { tr("rawMessage.\(k)") }
+  static func request(_ f: Flow, boundary b: HTTPBound? = nil) -> String {
+    if let b {
+      guard let s = f.messages[b], let t = s.target else { return rm("boundaryUnavailable") }
+      return render(s, "\(t.method) \(t.pathAndQuery) \(s.wireVersion?.rawValue ?? "HTTP/?")")
     }
-    public static func showRuleMatches(ids: [Int], in filter: inout FlowFilter) { filter.ids = Set(ids) }
-    public static func clearRuleMatches(_ filter: inout FlowFilter) { filter.ids = nil }
-    public static func ruleMatchesTitle(_ filter: FlowFilter, localizer: Localizer = L10n.localizer) -> String? {
-        filter.ids.map { localizer.format("quickFilterBar.ruleMatches", arguments: [$0.count]) }
+    return fmt("\(f.method) \(f.path) \(f.transport.downstreamRequest?.rawValue ?? "HTTP/?")", f.requestHeaders,
+      f.requestBody.map { b in (b.size, { try b.load(maxBytes: $0) }) }, f.requestBodyTruncated ? rm("captureTruncated") : nil, f.transport.downstreamRequest, f.requestTrailers)
+  }
+  static func response(_ f: Flow, boundary b: HTTPBound? = nil) -> String {
+    if let b {
+      guard let s = f.messages[b], let st = s.status else { return rm("boundaryUnavailable") }
+      return render(s, "\(s.wireVersion?.rawValue ?? "HTTP/?") \(st)\(s.reason?.nilIfEmpty.map { " " + $0 } ?? "")")
     }
-    public static func clearAnnotationFilters(_ filter: inout FlowFilter) {
-        (filter.hasMark, filter.rulesModified, filter.commentContains) = (false, false, "")
+    guard let st = f.statusCode else { return rm("responsePending") }
+    return fmt("\(f.transport.upstreamResponse?.rawValue ?? "HTTP/?") \(st)\(f.statusReason?.nilIfEmpty.map { " " + $0 } ?? "")", f.responseHeaders,
+      f.responseBody.map { b in (b.size, { try b.load(maxBytes: $0) }) }, f.responseBodyTruncated ? rm("captureTruncated") : nil, f.transport.upstreamResponse, f.responseTrailers)
+  }
+  static func render(_ s: HTTPMessageSnapshot, _ start: String) -> String {
+    let note: String? = switch s.bodyState {
+    case .complete: nil case .pending: rm("bodyPending") case .truncated: rm("captureTruncated") case .incomplete: rm("bodyIncomplete") case .unavailable: rm("bodyUnavailable")
     }
-    public static func apply(_ selected: Set<QuickFilterChip>, to filter: inout FlowFilter) {
-        if selected.contains(.all) {
-            (filter.protocols, filter.contentKinds) = ([], [])
-            return
-        }
-        filter.protocols = Set(selected.compactMap(\.flowProtocol))
-        filter.contentKinds = selected.reduce(into: []) { $0.formUnion($1.contentKinds) }
+    return fmt(start, s.headers, s.body.map { b in (b.count, { try b.load(maxBytes: $0) }) }, note, s.wireVersion, s.trailers)
+  }
+  static func fmt(_ start: String, _ hs: [HdrField], _ body: (size: Int, load: (Int) throws -> (data: Data, isTruncated: Bool))?, _ note: String?, _ ver: HTTPWireVersion?, _ trls: [HdrField]) -> String {
+    var r = ([start] + hs.map { "\($0.name): \($0.value)" }).joined(separator: "\r\n") + "\r\n\r\n"
+    if let body {
+      do {
+        let ld = try body.load(textLimit + 4), cap = ld.isTruncated || ld.data.count > textLimit, d = Data(ld.data.prefix(textLimit)), ct = hs.value(for: "content-type")
+        let txt = (0...(cap ? min(3, d.count) : 0)).lazy.compactMap { b -> String? in
+          guard let s = TextDecoding.string(from: Data(d.dropLast(b)), contentType: ct), !s.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) }) else { return nil }
+          return s
+        }.first
+        r += txt.map { $0 + (cap ? rm("displayTruncated") : "") } ?? tr("rawMessage.binaryBody", body.size)
+      } catch { r += tr("rawMessage.bodyReadFailed", error.localizedDescription) }
     }
-    public static func toggling(_ chip: QuickFilterChip, in selection: Set<QuickFilterChip>) -> Set<QuickFilterChip> {
-        guard chip != .all else { return [.all] }
-        var result = selection.subtracting([.all])
-        if result.remove(chip) == nil { result.insert(chip) }
-        return result.isEmpty ? [.all] : result
-    }
-    public static func selection(from filter: FlowFilter) -> Set<QuickFilterChip> {
-        if filter.protocols.isEmpty && filter.contentKinds.isEmpty { return [.all] }
-        return Set(QuickFilterChip.allCases.filter { chip in
-            if let proto = chip.flowProtocol { return filter.protocols.contains(proto) }
-            let kinds = chip.contentKinds
-            return !kinds.isEmpty && kinds.isSubset(of: filter.contentKinds)
-        })
-    }
+    if let note { r += note }
+    if ver == .http2 { r = "<\(tr("httpTransport.reconstructed"))>\r\n\r\n" + r }
+    if !trls.isEmpty { r += "\r\n\r\n<\(tr("httpTransport.capturedTrailers"))>\r\n" + trls.map { "\($0.name): \($0.value)" }.joined(separator: "\r\n") }
+    return r
+  }
 }
-
-public enum RawMessage {
-    private static let textLimit = 2 * 1024 * 1024
-    public static func request(_ flow: Flow, boundary: HTTPMessageBoundary? = nil, localizer: Localizer = L10n.localizer) -> String {
-        if let boundary {
-            guard let snap = flow.messages[boundary], let target = snap.target else { return localizer.string("rawMessage.boundaryUnavailable") }
-            return render(snap, start: "\(target.method) \(target.pathAndQuery) \(snap.wireVersion?.rawValue ?? "HTTP/?")", localizer: localizer)
-        }
-        return formatMessage(
-            start: "\(flow.method) \(flow.path) \(flow.transport.downstreamRequest?.rawValue ?? "HTTP/?")",
-            headers: flow.requestHeaders, body: flow.requestBody.map { .ref($0) },
-            note: flow.requestBodyTruncated ? localizer.string("rawMessage.captureTruncated") : nil,
-            version: flow.transport.downstreamRequest, trailers: flow.requestTrailers, localizer: localizer)
+struct RawMessagePresentationKey: Equatable {
+  let id: Int, flags: [Bool], boundary: HTTPBound?, ver: HTTPWireVersion?, bState: HTTPBodyState?, tState: HTTPTransferState?, strs: [String?], hdrs: [[HdrField]], ints: [UInt64?]
+  init(flow f: Flow, isRequest rq: Bool, boundary b: HTTPBound? = nil) {
+    (id, boundary) = (f.id, b)
+    if let b {
+      let s = f.messages[b]
+      (flags, ver, bState, tState) = ([rq, s != nil, s.map { $0.bodyState != .complete } ?? false], s?.wireVersion, s?.bodyState, s?.transferState)
+      (strs, hdrs, ints) = ([s?.target?.method, s?.target?.pathAndQuery, s?.reason], [s?.headers ?? [], s?.trailers ?? []], [s?.body.map { UInt64($0.count) }, s?.status.map { UInt64($0) }, s?.observedBytes])
+    } else {
+      (flags, ver, bState, tState) = ([rq, true, rq ? f.requestBodyTruncated : f.responseBodyTruncated], rq ? f.transport.downstreamRequest : f.transport.upstreamResponse, nil, nil)
+      (strs, hdrs) = ([rq ? f.method : nil, rq ? f.path : nil, rq ? nil : f.statusReason], rq ? [f.requestHeaders, f.requestTrailers] : [f.responseHeaders, f.responseTrailers])
+      ints = [(rq ? f.requestBody?.size : f.responseBody?.size).map(UInt64.init), rq ? nil : f.statusCode.map(UInt64.init), nil]
     }
-    public static func response(_ flow: Flow, boundary: HTTPMessageBoundary? = nil, localizer: Localizer = L10n.localizer) -> String {
-        if let boundary {
-            guard let snap = flow.messages[boundary], let status = snap.status else { return localizer.string("rawMessage.boundaryUnavailable") }
-            return render(snap, start: "\(snap.wireVersion?.rawValue ?? "HTTP/?") \(status)\(snap.reason?.nilIfEmpty.map { " " + $0 } ?? "")", localizer: localizer)
-        }
-        guard let status = flow.statusCode else { return localizer.string("rawMessage.responsePending") }
-        return formatMessage(
-            start: "\(flow.transport.upstreamResponse?.rawValue ?? "HTTP/?") \(status)\(flow.statusReason?.nilIfEmpty.map { " " + $0 } ?? "")",
-            headers: flow.responseHeaders, body: flow.responseBody.map { .ref($0) },
-            note: flow.responseBodyTruncated ? localizer.string("rawMessage.captureTruncated") : nil,
-            version: flow.transport.upstreamResponse, trailers: flow.responseTrailers, localizer: localizer)
-    }
-    private enum BodySource {
-        case ref(BodyRef), slice(HTTPBodySlice)
-        var size: Int {
-            switch self {
-            case .ref(let r): r.size
-            case .slice(let s): s.count
-            }
-        }
-        func load(maxBytes: Int) throws -> (data: Data, isTruncated: Bool) {
-            switch self {
-            case .ref(let r): try r.load(maxBytes: maxBytes)
-            case .slice(let s): try s.load(maxBytes: maxBytes)
-            }
-        }
-    }
-    private static func render(_ snap: HTTPMessageSnapshot, start: String, localizer: Localizer) -> String {
-        let noteKey: String? = switch snap.bodyState {
-        case .complete: nil
-        case .pending: "rawMessage.bodyPending"
-        case .truncated: "rawMessage.captureTruncated"
-        case .incomplete: "rawMessage.bodyIncomplete"
-        case .unavailable: "rawMessage.bodyUnavailable"
-        }
-        return formatMessage(start: start, headers: snap.headers, body: snap.body.map { .slice($0) }, note: noteKey.map { localizer.string($0) }, version: snap.wireVersion, trailers: snap.trailers, localizer: localizer)
-    }
-    private static func formatMessage(
-        start: String, headers: [HeaderField], body: BodySource?, note: String?, version: HTTPWireVersion?, trailers: [HeaderField], localizer: Localizer
-    ) -> String {
-        var result = ([start] + headers.map { "\($0.name): \($0.value)" }).joined(separator: "\r\n") + "\r\n\r\n"
-        if let body {
-            do {
-                let loaded = try body.load(maxBytes: textLimit + 4)
-                let capped = loaded.isTruncated || loaded.data.count > textLimit
-                let data = Data(loaded.data.prefix(textLimit))
-                let contentType = headers.value(for: "content-type")
-                let text = (0...(capped ? min(3, data.count) : 0)).lazy.compactMap { backoff -> String? in
-                    guard let decoded = TextDecoding.string(from: Data(data.dropLast(backoff)), contentType: contentType),
-                        !decoded.unicodeScalars.contains(where: { $0.value < 32 && ![9, 10, 13].contains($0.value) })
-                    else { return nil }
-                    return decoded
-                }.first
-                result += text.map { $0 + (capped ? localizer.string("rawMessage.displayTruncated") : "") }
-                    ?? localizer.format("rawMessage.binaryBody", arguments: [body.size])
-            } catch { result += localizer.format("rawMessage.bodyReadFailed", arguments: [error.localizedDescription]) }
-        }
-        if let note { result += note }
-        if version == .http2 { result = "<\(localizer.string("httpTransport.reconstructed"))>\r\n\r\n" + result }
-        if !trailers.isEmpty { result += "\r\n\r\n<\(localizer.string("httpTransport.capturedTrailers"))>\r\n" + trailers.map { "\($0.name): \($0.value)" }.joined(separator: "\r\n") }
-        return result
-    }
+  }
 }
-
-public struct RawMessagePresentationKey: Equatable, Sendable {
-    private let id: Int
-    private let isRequest, truncated, present: Bool
-    private let boundary: HTTPMessageBoundary?
-    private let method, path, reason: String?
-    private let version: HTTPWireVersion?
-    private let headers, trailers: [HeaderField]
-    private let size, status: Int?
-    private let bodyState: HTTPBodyState?
-    private let observedBytes: UInt64?
-    private let transferState: HTTPTransferState?
-    public init(flow: Flow, isRequest: Bool, boundary: HTTPMessageBoundary? = nil) {
-        (id, self.isRequest, self.boundary) = (flow.id, isRequest, boundary)
-        if let boundary {
-            let s = flow.messages[boundary]
-            (present, method, path, version) = (s != nil, s?.target?.method, s?.target?.pathAndQuery, s?.wireVersion)
-            (headers, trailers, size, truncated) = (s?.headers ?? [], s?.trailers ?? [], s?.body?.count, s.map { $0.bodyState != .complete } ?? false)
-            (status, reason, bodyState, observedBytes, transferState) = (s?.status, s?.reason, s?.bodyState, s?.observedBytes, s?.transferState)
-            return
-        }
-        (present, bodyState, observedBytes, transferState) = (true, nil, nil, nil)
-        (method, path, version) = (isRequest ? flow.method : nil, isRequest ? flow.path : nil, isRequest ? flow.transport.downstreamRequest : flow.transport.upstreamResponse)
-        (headers, trailers, size, truncated) = isRequest
-            ? (flow.requestHeaders, flow.requestTrailers, flow.requestBody?.size, flow.requestBodyTruncated)
-            : (flow.responseHeaders, flow.responseTrailers, flow.responseBody?.size, flow.responseBodyTruncated)
-        (status, reason) = isRequest ? (nil, nil) : (flow.statusCode, flow.statusReason)
-    }
+enum ReplayBlockReason: String, Error, CaseIterable {
+  case bodyOnDisk, bodyTooLarge, bodyTruncated, bodyIncomplete
+  var localizationKey: String { "replay.blocked.\(rawValue)" }
+  var localizedDescription: String { tr(localizationKey) }
 }
-
-public enum ReplayBlockReason: String, Error, Sendable, CaseIterable {
-    case bodyOnDisk, bodyTooLarge, bodyTruncated, bodyIncomplete
-    public var localizationKey: String { "replay.blocked.\(rawValue)" }
-    public var localizedDescription: String { L10n.string(localizationKey) }
-}
-
-public enum ReplayEligibility {
-    public static func evaluate(flow: Flow) -> Result<Void, ReplayBlockReason> {
-        let limit = ComposeImportEligibility.inlineLimit
-        if let req = flow.messages[.downstreamRequest] {
-            return isOnDisk(req.body?.ref) ? .failure(.bodyOnDisk) : checkBoundary(req, limit: limit).map { _ in () }
-        }
-        return isOnDisk(flow.requestBody) ? .failure(.bodyOnDisk) : checkLegacy(flow, limit: limit).map { _ in () }
-    }
-    static func isOnDisk(_ body: BodyRef?) -> Bool {
-        switch body {
-        case .file: true
-        case .managed(let handle): handle.isOnDisk
-        case .memory, nil: false
-        }
-    }
-    static func checkBoundary(_ message: HTTPMessageSnapshot, limit: Int) -> Result<HTTPBodySlice?, ReplayBlockReason> {
-        if message.bodyState == .truncated { return .failure(.bodyTruncated) }
-        if message.observedBytes > UInt64(limit) || (message.body?.count ?? 0) > limit { return .failure(.bodyTooLarge) }
-        guard message.bodyState == .complete, message.transferState == .finished else { return .failure(.bodyIncomplete) }
-        guard let body = message.body else { return message.observedBytes == 0 ? .success(nil) : .failure(.bodyIncomplete) }
-        guard body.offset <= body.ref.size, body.count <= body.ref.size - body.offset, UInt64(body.count) == message.observedBytes else { return .failure(.bodyIncomplete) }
-        return .success(body)
-    }
-    static func checkLegacy(_ flow: Flow, limit: Int) -> Result<HTTPBodySlice?, ReplayBlockReason> {
-        if flow.requestBodyTruncated { return .failure(.bodyTruncated) }
-        if flow.bytesSent > limit || (flow.requestBody?.size ?? 0) > limit { return .failure(.bodyTooLarge) }
-        guard flow.state == .completed, flow.bytesSent >= 0, (flow.requestBody?.size ?? 0) == flow.bytesSent else { return .failure(.bodyIncomplete) }
-        return .success(flow.requestBody.map { HTTPBodySlice(ref: $0, offset: 0, count: $0.size) })
-    }
-}
-
-public enum ComposeImportEligibility: Sendable, Equatable {
-    case inline, importable(HTTPBodySlice), blocked(ReplayBlockReason)
-    static let inlineLimit = 1_048_576
-    public static func evaluate(flow: Flow, boundary: HTTPMessageBoundary) -> ComposeImportEligibility {
-        let maxBytes = RulesLimits().assetFileBytes
-        let result: Result<HTTPBodySlice?, ReplayBlockReason>
-        if let message = flow.messages[boundary] { result = ReplayEligibility.checkBoundary(message, limit: maxBytes) }
-        else if boundary == .downstreamRequest { result = ReplayEligibility.checkLegacy(flow, limit: maxBytes) }
-        else { return .blocked(.bodyIncomplete) }
-        return switch result {
-        case .failure(let reason): .blocked(reason)
-        case .success(nil): .inline
-        case .success(let slice?): !ReplayEligibility.isOnDisk(slice.ref) && slice.count <= inlineLimit ? .inline : .importable(slice)
-        }
-    }
+enum ReplayEligibility {
+  static let inlineLimit = 1_048_576
+  static func evaluate(flow f: Flow) -> Result<Void, ReplayBlockReason> {
+    if let r = f.messages[.downstreamRequest] { return isOnDisk(r.body?.ref) ? .failure(.bodyOnDisk) : checkBoundary(r, limit: inlineLimit).map { _ in () } }
+    return isOnDisk(f.requestBody) ? .failure(.bodyOnDisk) : checkLegacy(f, limit: inlineLimit).map { _ in () }
+  }
+  static func isOnDisk(_ b: BodyRef?) -> Bool { switch b { case .file: true case .managed(let h): h.isOnDisk case .memory, nil: false } }
+  static func checkBoundary(_ m: HTTPMessageSnapshot, limit: Int) -> Result<HTTPBodySlice?, ReplayBlockReason> {
+    if m.bodyState == .truncated { return .failure(.bodyTruncated) }
+    if m.observedBytes > UInt64(limit) || (m.body?.count ?? 0) > limit { return .failure(.bodyTooLarge) }
+    guard m.bodyState == .complete, m.transferState == .finished else { return .failure(.bodyIncomplete) }
+    guard let b = m.body else { return m.observedBytes == 0 ? .success(nil) : .failure(.bodyIncomplete) }
+    return b.offset <= b.ref.size && b.count <= b.ref.size - b.offset && UInt64(b.count) == m.observedBytes ? .success(b) : .failure(.bodyIncomplete)
+  }
+  static func checkLegacy(_ f: Flow, limit: Int) -> Result<HTTPBodySlice?, ReplayBlockReason> {
+    if f.requestBodyTruncated { return .failure(.bodyTruncated) }
+    if f.bytesSent > limit || (f.requestBody?.size ?? 0) > limit { return .failure(.bodyTooLarge) }
+    guard f.state == .completed, f.bytesSent >= 0, (f.requestBody?.size ?? 0) == f.bytesSent else { return .failure(.bodyIncomplete) }
+    return .success(f.requestBody.map { .init(ref: $0, offset: 0, count: $0.size) })
+  }
 }
