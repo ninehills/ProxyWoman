@@ -243,11 +243,11 @@ final class WSExporter: @unchecked Sendable {
     do {
       try check(.manifest)
       let s = sum, h = s.handshake, lim = st.wsLim, cap = min(200, lim.pageRows)
-      func dir(_ d: WSDirSummary) -> JObj { ["capture": d.capture, "wireBytes": d.wireBytes, "applicationBytes": d.applicationBytes,
+      func dir(_ d: WSDirSummary) -> FSJObj { ["capture": d.capture, "wireBytes": d.wireBytes, "applicationBytes": d.applicationBytes,
         "droppedEvents": d.droppedEvents, "completedClose": d.completedClose, "closeCode": jn(d.closeCode), "diagnostics": d.diagnostic.map { [$0] } ?? []] }
-      let ses: JObj = ["flowID": tok.flowID, "sessionID": tok.sessionID, "generation": tok.generation, "lifecycle": s.lifecycle, "openedAt": jn(s.openedAt),
+      let ses: FSJObj = ["flowID": tok.flowID, "sessionID": tok.sessionID, "generation": tok.generation, "lifecycle": s.lifecycle, "openedAt": jn(s.openedAt),
         "closedAt": jn(s.closedAt), "lowerBound": s.lowerBound, "clientToServer": dir(s.clientToServer), "serverToClient": dir(s.serverToClient), "pausedIntervals": s.pausedIntervals]
-      let cut: JObj = ["revision": rev, "eventID": maxID, "firstAvailableEventID": jn(first), "retainedAtCutoff": elig + omit, "eligibleAtCutoff": elig, "omittedAtCutoff": omit, "priorEvictionObserved": evict]
+      let cut: FSJObj = ["revision": rev, "eventID": maxID, "firstAvailableEventID": jn(first), "retainedAtCutoff": elig + omit, "eligibleAtCutoff": elig, "omittedAtCutoff": omit, "priorEvictionObserved": evict]
       try wOpen(jo(["schemaVersion": 1, "type": "manifest", "session": ses, "cutoff": cut, "omissionPolicy": "activeAtCutoffNeverAdded;missingIsEligibleMinusCommitted;noHistoricalSnapshot",
         "wireByteDomain": wsWireDom, "applicationByteDomain": wsAppDom, "initialOmissions": iEv, "unknownOmittedIDCount": iUnk]), ",\"handshake\":")
       try wOpen(h, "},\"limits\":", [("requestURI", h.requestURI), ("selectedProtocol", h.selectedProtocol)])

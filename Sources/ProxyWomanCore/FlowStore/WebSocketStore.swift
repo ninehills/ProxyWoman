@@ -297,7 +297,7 @@ extension FlowStore {
   func webSocketSummary(token tok: WSToken) -> WSSum? { ws { $0.sess(tok)?.sum } }
   func webSocketHARSummary(token tok: WSToken) -> WebSocketHARSummary? { ws { $0.sess(tok).map {
     let s = $0.sum
-    var o: JObj = ["schemaVersion": 1, "messagesIncluded": false, "token": tok, "lifecycle": s.lifecycle, "lowerBound": s.lowerBound,
+    var o: FSJObj = ["schemaVersion": 1, "messagesIncluded": false, "token": tok, "lifecycle": s.lifecycle, "lowerBound": s.lowerBound,
       "openedAt": s.openedAt, "closedAt": s.closedAt, "pausedIntervals": s.pausedIntervals, "limits": wsLim, "wireByteDomain": wsWireDom, "applicationByteDomain": wsAppDom]
     for (p, x) in [("client", s.clientToServer), ("server", s.serverToClient)] {
       o.d.merge(jo(["\(p)Capture": x.capture, "\(p)WireBytes": x.wireBytes, "\(p)ApplicationBytes": x.applicationBytes,

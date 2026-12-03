@@ -3,13 +3,13 @@ struct JBox: Encodable {
   let v: any Encodable
   func encode(to e: Encoder) throws { try v.encode(to: e) }
 }
-struct JObj: Encodable, ExpressibleByDictionaryLiteral {
+struct FSJObj: Encodable, ExpressibleByDictionaryLiteral {
   var d: [String: JBox]
   init(dictionaryLiteral ps: (String, (any Encodable)?)...) { d = Dictionary(uniqueKeysWithValues: ps.compactMap { k, v in v.map { (k, JBox(v: $0)) } }) }
   func encode(to e: Encoder) throws { try d.encode(to: e) }
 }
-typealias WebSocketHARSummary = JObj
-func jo(_ o: JObj) -> JObj { o }
+typealias WebSocketHARSummary = FSJObj
+func jo(_ o: FSJObj) -> FSJObj { o }
 func jn(_ v: (some Encodable)?) -> JBox { JBox(v: v) }
 let utcISO = Date.ISO8601FormatStyle(includingFractionalSeconds: true, timeZone: TimeZone(secondsFromGMT: 0)!)
 let wsWireDom = "observedDecryptedPostHTTPIncludingFrameAndMask", wsAppDom = "decodedTextBinaryExcludingControl"
@@ -27,41 +27,41 @@ enum HARExporter {
     let es = fs.filter { (inc || !$0.isHidden) && $0.method != "CONNECT" && $0.state != .tunnel }.map { entry($0, ws($0), dec) }
     return try isoEnc([.prettyPrinted, .sortedKeys]).encode(jo(["log": jo(["version": "1.2", "creator": jo(["name": cn, "version": cv]), "entries": es])]))
   }
-  static func entry(_ f: Flow, _ ws: WebSocketHARSummary?, _ dec: (Data, String?) -> Data?) -> JObj {
+  static func entry(_ f: Flow, _ ws: WebSocketHARSummary?, _ dec: (Data, String?) -> Data?) -> FSJObj {
     let tm = (f.duration ?? 0) * 1000, hs = !f.messages.isEmpty, bad = "body unreadable", tr = f.transport, mp = MessageParsing.self
     func ct(_ h: [Hdr]) -> String { h.value(for: "content-type") ?? "" }
     var un: Set<MsgBound> = []
     let rs = f.clientVisibleMessage(.request), ar = rs?.target != nil ? rs : nil, ss = f.clientVisibleMessage(.response)
     let t = ar?.target, rh = ar?.headers ?? f.requestHeaders, rb = body(ar?.body, ar == nil ? f.requestBody : nil)
     if let ar, rb.1 { un.insert(ar.boundary) }
-    let post: JObj? = rb.0.isEmpty && !rb.1 ? nil : ["mimeType": ct(rh), "text": rb.0.utf8 ?? rb.0.base64EncodedString(), "comment": rb.1 ? bad : nil]
-    let req: JObj = ["method": t?.method ?? f.method, "url": t?.url ?? f.url, "httpVersion": (ar != nil ? ar!.wireVersion : tr.downstreamRequest)?.rawValue ?? "",
+    let post: FSJObj? = rb.0.isEmpty && !rb.1 ? nil : ["mimeType": ct(rh), "text": rb.0.utf8 ?? rb.0.base64EncodedString(), "comment": rb.1 ? bad : nil]
+    let req: FSJObj = ["method": t?.method ?? f.method, "url": t?.url ?? f.url, "httpVersion": (ar != nil ? ar!.wireVersion : tr.downstreamRequest)?.rawValue ?? "",
       "cookies": mp.requestCookies(rh), "headers": rh, "queryString": mp.queryItems(path: t?.pathAndQuery ?? f.path),
       "postData": post, "headersSize": -1, "bodySize": ar.map { Int(clamping: $0.observedBytes) } ?? rb.0.count]
     let sh = hs ? (ss?.headers ?? []) : f.responseHeaders, sb = body(ss?.body, hs ? nil : f.responseBody)
     if sb.1, let ss { un.insert(ss.boundary) }
     let dc = sh.value(for: "content-encoding").flatMap { dec(sb.0, $0) }, bd = dc ?? sb.0, tx = bd.utf8
-    let cnt: JObj = ["size": bd.count, "mimeType": ct(sh), "text": tx ?? bd.base64EncodedString(),
+    let cnt: FSJObj = ["size": bd.count, "mimeType": ct(sh), "text": tx ?? bd.base64EncodedString(),
       "compression": dc.map { sb.0.count - $0.count }, "encoding": tx == nil ? "base64" : nil, "comment": sb.1 ? bad : nil]
-    let resp: JObj = ["status": hs ? (ss?.status ?? 0) : (f.statusCode ?? 0), "statusText": hs ? (ss?.reason ?? "") : (f.statusReason ?? ""),
+    let resp: FSJObj = ["status": hs ? (ss?.status ?? 0) : (f.statusCode ?? 0), "statusText": hs ? (ss?.reason ?? "") : (f.statusReason ?? ""),
       "httpVersion": (hs ? ss?.wireVersion : tr.downstreamResponse)?.rawValue ?? "",
       "cookies": mp.responseCookies(sh).map { NameValue(name: $0.name, value: $0.value) }, "headers": sh, "content": cnt,
       "redirectURL": sh.value(for: "location") ?? "", "headersSize": -1, "bodySize": hs ? Int(clamping: ss?.observedBytes ?? 0) : sb.0.count]
-    let bs: [String: JObj]? = hs ? Dictionary(uniqueKeysWithValues: f.messages.map { k, s in
+    let bs: [String: FSJObj]? = hs ? Dictionary(uniqueKeysWithValues: f.messages.map { k, s in
       (k.rawValue, ["wireVersion": s.wireVersion, "streamID": s.streamID, "transferState": s.transferState, "bodyState": s.bodyState, "observedBytes": s.observedBytes,
         "bodyBytes": s.body?.count, "method": s.target?.method, "url": s.target?.url, "status": s.status, "trailers": s.trailers.isEmpty ? nil : s.trailers, "bodyReadFailed": un.contains(k) ? true : nil])
     }) : nil
-    let ext: JObj = ["upstreamRequestVersion": tr.upstreamRequest, "upstreamResponseVersion": tr.upstreamResponse, "downstreamStreamID": tr.downstreamStreamID, "upstreamStreamID": tr.upstreamStreamID,
+    let ext: FSJObj = ["upstreamRequestVersion": tr.upstreamRequest, "upstreamResponseVersion": tr.upstreamResponse, "downstreamStreamID": tr.downstreamStreamID, "upstreamStreamID": tr.upstreamStreamID,
       "requestTrailers": f.requestTrailers, "responseTrailers": f.responseTrailers, "provenance": prov(f.provenance, f), "boundaries": bs, "mark": f.displayMark.map(mark)]
     return ["startedDateTime": utcISO.format(f.startedAt), "time": tm, "request": req, "response": resp, "cache": jo([:]),
       "timings": jo(["send": 0.0, "wait": tm, "receive": 0.0]), "_proxywoman": ext, "_proxywomanWebSocket": ws, "comment": f.comment]
   }
-  static func mark(_ m: FlowMark) -> JObj {
+  static func mark(_ m: FlowMark) -> FSJObj {
     let (src, run, rid, rn): (String, UUID?, UUID?, String?) = switch m.source { case .manual: ("manual", nil, nil, nil) case .rule(let id, let n): ("rule", nil, id, n) case .execute(let r, let id, let n): ("execute", r, id, n) }
     return ["background": m.background, "foreground": m.foreground, "text": m.text, "source": src, "runID": run, "ruleID": rid, "ruleName": rn]
   }
-  static func prov(_ v: FlowProvenance, _ f: Flow) -> JObj {
-    let ex: JObj? = f.execute.map { ["runID": $0.runID, "ruleIDs": $0.matches.ruleIDs, "modified": f.executeOverlay != nil] }
+  static func prov(_ v: FlowProvenance, _ f: Flow) -> FSJObj {
+    let ex: FSJObj? = f.execute.map { ["runID": $0.runID, "ruleIDs": $0.matches.ruleIDs, "modified": f.executeOverlay != nil] }
     guard v.isKnown else { return ["known": false, "execute": ex] }
     let cp: (UUID, Int?, MsgBound?)? = if case .compose(let s, let id, let b) = v.source { (s, id, b) } else { nil }
     let m = v.ruleMatches, t = v.tools, r = t.repeatRun
