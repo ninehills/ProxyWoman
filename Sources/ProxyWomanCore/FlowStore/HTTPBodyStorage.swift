@@ -1,335 +1,260 @@
 import Foundation
-import os
-
-final class BodyMemoryBudget: Sendable {
-    private let limit: Int, used = OSAllocatedUnfairLock(initialState: 0)
-    init(limit: Int) { self.limit = max(0, limit) }
-    var usedBytes: Int { used.withLock { $0 } }
-    func reserve(_ bytes: Int) -> Bool {
-        bytes >= 0 && used.withLock { u in
-            guard bytes <= limit - u else { return false }
-            u += bytes
-            return true
-        }
-    }
-    func release(_ bytes: Int) {
-        used.withLock { u in
-            precondition(bytes >= 0 && bytes <= u, "Cannot release unreserved body memory")
-            u -= bytes
-        }
-    }
+typealias BodyH = HTTPBodyHandle
+final class BodyBudget: Sendable {
+  let limit: Int, used = Lock(initialState: 0)
+  init(limit l: Int) { limit = max(0, l) }
+  var usedBytes: Int { used.withLock { $0 } }
+  func reserve(_ n: Int) -> Bool { n >= 0 && used.withLock {
+    guard n <= limit - $0 else { return false }
+    $0 += n
+    return true
+  } }
+  func release(_ n: Int) { used.withLock {
+    precondition(n >= 0 && n <= $0)
+    $0 -= n
+  } }
 }
-
-public final class BodyCapture: @unchecked Sendable {
-    public static let spillThreshold = 1_048_576, defaultMaxCapturedBytes = 50 * 1_048_576
-    private let directory: URL, maxCapturedBytes: Int, budget: BodyMemoryBudget?, registry: HTTPBodyRegistry
-    private var ownedID: HTTPBodyID?, memory = Data(), file: FileHandle?, fileSize = 0, finished = false
-    private(set) var isTruncated = false
-    init(directory: URL, maxCapturedBytes: Int = BodyCapture.defaultMaxCapturedBytes, budget: BodyMemoryBudget? = nil, registry: HTTPBodyRegistry = HTTPBodyRegistry()) {
-        (self.registry, self.directory, self.maxCapturedBytes, self.budget) = (registry, directory, max(0, maxCapturedBytes), budget)
+final class BodyCapture: @unchecked Sendable {
+  static let spillThreshold = 1_048_576, defaultMaxCapturedBytes = 50 * 1_048_576
+  let dir: URL, cap: Int, bgt: BodyBudget?, reg: BodyStore
+  var oid: UUID?, mem = Data(), file: FileHandle?, fSz = 0, done = false
+  private(set) var isTruncated = false
+  init(directory d: URL, maxCapturedBytes m: Int = defaultMaxCapturedBytes, budget b: BodyBudget? = nil, registry r: BodyStore = .init()) { (dir, cap, bgt, reg) = (d, max(0, m), b, r) }
+  deinit {
+    dropMem()
+    if !done { abandon() }
+  }
+  func append(_ bytes: some Sequence<UInt8>) {
+    guard !done, !isTruncated else { return }
+    var ch = Data(bytes)
+    let room = cap - (file == nil ? mem.count : fSz)
+    if ch.count > room { (ch, isTruncated) = (ch.prefix(room), true) }
+    guard !ch.isEmpty else { return }
+    if file != nil { write(ch) }
+    else if mem.count + ch.count > Self.spillThreshold || bgt?.reserve(ch.count) == false { if spill() { write(ch) } }
+    else { mem.append(ch) }
+  }
+  func finish() -> (body: BodyRef?, truncated: Bool) {
+    guard !done else { return (nil, isTruncated) }
+    done = true
+    defer { dropMem() }
+    guard let f = file else { return (mem.isEmpty ? nil : .managed(reg.registerMemory(mem)), isTruncated) }
+    try? f.close()
+    file = nil
+    if fSz > 0, let id = oid, let h = reg.seal(id, fSz) {
+      oid = nil
+      return (.managed(h), isTruncated)
     }
-    deinit {
-        releaseMemory()
-        if !finished { closeFile(abandon: true) }
-    }
-    public func append(_ bytes: some Sequence<UInt8>) {
-        guard !finished, !isTruncated else { return }
-        var chunk = Data(bytes)
-        let room = maxCapturedBytes - (file == nil ? memory.count : fileSize)
-        if chunk.count > room { (chunk, isTruncated) = (chunk.prefix(room), true) }
-        guard !chunk.isEmpty else { return }
-        if file != nil { write(chunk) }
-        else if memory.count + chunk.count > Self.spillThreshold || budget?.reserve(chunk.count) == false {
-            if spill() { write(chunk) }
-        } else { memory.append(chunk) }
-    }
-    public func finish() -> (body: BodyRef?, truncated: Bool) {
-        guard !finished else { return (nil, isTruncated) }
-        finished = true
-        if file != nil {
-            closeFile(abandon: false)
-            if fileSize > 0, let id = ownedID, let handle = registry.seal(id, size: fileSize) {
-                ownedID = nil
-                return (.managed(handle), isTruncated)
-            }
-            closeFile(abandon: true)
-            return (nil, isTruncated)
-        }
-        defer { releaseMemory() }
-        return (memory.isEmpty ? nil : .managed(registry.registerMemory(memory)), isTruncated)
-    }
-    private func releaseMemory() {
-        let count = memory.count
-        memory = Data()
-        budget?.release(count)
-    }
-    private func closeFile(abandon: Bool) {
-        try? file?.close()
-        file = nil
-        if abandon, let id = ownedID {
-            ownedID = nil
-            HTTPBodyRegistry.discard(registry.abandonProducer(id))
-        }
-    }
-    private func spill() -> Bool {
-        if (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil {
-            for _ in 0..<8 {
-                let url = directory.appendingPathComponent("\(UUID().uuidString).body")
-                let fd = url.path.withCString { Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
-                if fd >= 0 {
-                    (file, ownedID) = (FileHandle(fileDescriptor: fd, closeOnDealloc: true), registry.registerCreatedFile(url))
-                    if write(memory) {
-                        releaseMemory()
-                        return true
-                    }
-                    fileSize = 0
-                    closeFile(abandon: true)
-                    return false
-                }
-                guard errno == EEXIST else { break }
-            }
-        }
-        isTruncated = true
-        return false
-    }
-    @discardableResult
-    private func write(_ chunk: Data) -> Bool {
-        guard let file, (try? file.write(contentsOf: chunk)) != nil else {
-            isTruncated = true
-            return false
-        }
-        fileSize += chunk.count
+    abandon()
+    return (nil, isTruncated)
+  }
+  func dropMem() {
+    bgt?.release(mem.count)
+    mem = Data()
+  }
+  func abandon() {
+    try? file?.close()
+    (file, fSz) = (nil, 0)
+    guard let id = oid else { return }
+    oid = nil
+    BodyStore.discard(reg.release(id).1)
+  }
+  func spill() -> Bool {
+    defer { if file == nil { isTruncated = true } }
+    guard (try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)) != nil else { return false }
+    for _ in 0..<8 {
+      let u = dir.appendingPathComponent("\(UUID().uuidString).body"), fd = u.path.withCString { open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600) }
+      if fd < 0 { if errno == EEXIST { continue } else { return false } }
+      (file, oid) = (FileHandle(fileDescriptor: fd, closeOnDealloc: true), reg.insert(.file(u), 0))
+      if write(mem) {
+        dropMem()
         return true
+      }
+      abandon()
+      return false
     }
+    return false
+  }
+  @discardableResult func write(_ ch: Data) -> Bool {
+    guard let file, (try? file.write(contentsOf: ch)) != nil else {
+      isTruncated = true
+      return false
+    }
+    fSz += ch.count
+    return true
+  }
 }
-
-public struct HTTPBodyID: Hashable, Sendable { let rawValue = UUID() }
-public enum HTTPBodyError: Error, Equatable {
-    case revoked, cancelled, invalidRange, unreadable
-    public var isRevoked: Bool { self == .revoked }
-}
+enum BodyError: Error, Equatable { case revoked, cancelled, invalidRange, unreadable }
 public struct HTTPBodyHandle: Sendable, Equatable {
-    public let id: HTTPBodyID
-    public let size: Int
-    public let isOnDisk: Bool
-    let registry: HTTPBodyRegistry
-    private let producer: HTTPBodyProducerClaim
-    init(id: HTTPBodyID, size: Int, isOnDisk: Bool, registry: HTTPBodyRegistry) {
-        (self.id, self.size, self.isOnDisk, self.registry, self.producer) = (id, size, isOnDisk, registry, HTTPBodyProducerClaim(registry: registry, id: id))
+  final class Claim: Sendable {
+    let r: BodyStore, id: UUID
+    init(_ r: BodyStore, _ id: UUID) { (self.r, self.id) = (r, id) }
+    deinit { BodyStore.discard(r.release(id).1) }
+  }
+  let id: UUID, size: Int, isOnDisk: Bool, registry: BodyStore, claim: Claim
+  init(_ id: UUID, _ s: Int, _ d: Bool, _ r: BodyStore) { (self.id, size, isOnDisk, registry, claim) = (id, s, d, r, Claim(r, id)) }
+  public static func == (l: Self, r: Self) -> Bool { l.id == r.id && l.registry === r.registry }
+  func load(offset o: Int, maxBytes m: Int) throws -> Data {
+    let l = try registry.acquire(self), want = max(0, min(m, size - o))
+    defer { l.cancel() }
+    var out = Data(capacity: want)
+    while out.count < want {
+      let ch = try l.readChunkSync(offset: o + out.count, maxBytes: want - out.count)
+      guard !ch.isEmpty else { throw BodyError.unreadable }
+      out.append(ch)
     }
-    public static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id && lhs.registry === rhs.registry }
-    func load(offset: Int, maxBytes: Int) throws -> Data {
-        let lease = try registry.acquire(self), wanted = max(0, min(maxBytes, size - offset))
-        defer { lease.cancel() }
-        var data = Data(capacity: wanted)
-        while data.count < wanted {
-            let chunk = try lease.readChunkSync(offset: offset + data.count, maxBytes: wanted - data.count)
-            guard !chunk.isEmpty else { throw HTTPBodyError.unreadable }
-            data.append(chunk)
-        }
-        return data
-    }
+    return out
+  }
 }
-final class HTTPBodyProducerClaim: Sendable {
-    let registry: HTTPBodyRegistry, id: HTTPBodyID
-    init(registry: HTTPBodyRegistry, id: HTTPBodyID) { (self.registry, self.id) = (registry, id) }
-    deinit { HTTPBodyRegistry.discard(registry.abandonProducer(id)) }
+final class BodyStore: Sendable {
+  enum Storage { case memory(Data), file(URL) }
+  struct OwnershipSnapshot: Equatable { var retainedBodies = 0, retainedMemoryBytes = 0, retainedDiskBytes = 0, producerClaims = 0, readers = 0, cells = 0 }
+  struct Cell {
+    var st: Storage, size: Int, refs: [Int: Int] = [:], prod = true, rd = 0
+    var isLive: Bool { prod || !refs.isEmpty }
+    var url: URL? { if case .file(let u) = st { u } else { nil } }
+  }
+  let cs = Lock(initialState: [UUID: Cell]()), readHook = Lock<(@Sendable () -> Void)?>(initialState: nil)
+  func insert(_ st: Storage, _ sz: Int) -> UUID {
+    let id = UUID()
+    cs.withLock { $0[id] = Cell(st: st, size: sz) }
+    return id
+  }
+  func registerMemory(_ d: Data) -> BodyH { BodyH(insert(.memory(d), d.count), d.count, false, self) }
+  func seal(_ id: UUID, _ s: Int) -> BodyH? { cs.withLock { c in
+    guard c[id] != nil else { return nil }
+    c[id]!.size = s
+    return BodyH(id, s, true, self)
+  } }
+  func release(_ id: UUID, fid: Int? = nil, rdr: Bool = false) -> (Bool, URL?) { cs.withLock { c in
+    guard var e = c[id] else { return (false, nil) }
+    var unref = false
+    switch (fid, rdr) {
+    case (let fid?, _):
+      guard let n = e.refs[fid] else { return (false, nil) }
+      (e.refs[fid], unref) = (n > 1 ? n - 1 : nil, n == 1 && e.refs.count == 1)
+    case (nil, true) where e.rd > 0: e.rd -= 1
+    case (nil, false) where e.prod: e.prod = false
+    default: return (false, nil)
+    }
+    c[id] = e.isLive || e.rd > 0 ? e : nil
+    return (unref, c[id] == nil ? e.url : nil)
+  } }
+  func retain(_ h: BodyH, _ fid: Int) -> Bool? { h.registry === self ? cs.withLock { c in
+    guard var e = c[h.id], e.isLive else { return nil }
+    let first = e.refs.isEmpty
+    (e.refs[fid], e.prod) = (e.refs[fid, default: 0] + 1, false)
+    c[h.id] = e
+    return first
+  } : nil }
+  func acquire(_ h: BodyH) throws -> BodyLease {
+    guard h.registry === self else { throw BodyError.revoked }
+    let (st, sz): (Storage, Int) = try cs.withLock { c in
+      guard let e = c[h.id], e.isLive else { throw BodyError.revoked }
+      c[h.id]!.rd += 1
+      return (e.st, e.size)
+    }
+    do {
+      let src: BodyLease.Source = switch st { case .memory(let d): .memory(d) case .file(let u): .file(try BodyLease.openFD(u)) }
+      return BodyLease(sz, src, (self, h.id))
+    } catch {
+      Self.discard(release(h.id, rdr: true).1)
+      throw error
+    }
+  }
+  func fileURL(for h: BodyH) -> URL? { cs.withLock { $0[h.id]?.url } }
+  func snapshot() -> OwnershipSnapshot { cs.withLock { c in c.values.reduce(into: OwnershipSnapshot(cells: c.count)) { s, e in
+    if !e.refs.isEmpty {
+      s.retainedBodies += 1
+      if case .memory = e.st { s.retainedMemoryBytes += e.size } else { s.retainedDiskBytes += e.size }
+    }
+    s.producerClaims += e.prod ? 1 : 0
+    s.readers += e.rd
+  } } }
+  static func discard(_ u: URL?) { if let u { _ = u.path.withCString { unlink($0) } } }
 }
-
-final class HTTPBodyRegistry: Sendable {
-    enum RetainOutcome: Equatable { case rejected, first, alias }
-    enum Storage { case memory(Data), file(URL) }
-    struct OwnershipSnapshot: Equatable { var retainedBodies = 0, retainedMemoryBytes = 0, retainedDiskBytes = 0, producerClaims = 0, readers = 0, cells = 0 }
-    private struct Cell {
-        var storage: Storage, size: Int, flowReferences: [Int: Int] = [:], producerClaim = true, readers = 0
-        var isLive: Bool { producerClaim || !flowReferences.isEmpty }
-        var fileURL: URL? { if case .file(let url) = storage { url } else { nil } }
-    }
-    private let cells = OSAllocatedUnfairLock(initialState: [HTTPBodyID: Cell]())
-    let readHook = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
-    private func insert(_ storage: Storage, size: Int) -> HTTPBodyID {
-        let id = HTTPBodyID()
-        cells.withLock { $0[id] = Cell(storage: storage, size: size) }
-        return id
-    }
-    func registerCreatedFile(_ url: URL) -> HTTPBodyID { insert(.file(url), size: 0) }
-    func registerMemory(_ data: Data) -> HTTPBodyHandle { HTTPBodyHandle(id: insert(.memory(data), size: data.count), size: data.count, isOnDisk: false, registry: self) }
-    func seal(_ id: HTTPBodyID, size: Int) -> HTTPBodyHandle? {
-        cells.withLock { c -> Bool in
-            guard c[id] != nil else { return false }
-            c[id]?.size = size
-            return true
-        } ? HTTPBodyHandle(id: id, size: size, isOnDisk: true, registry: self) : nil
-    }
-    private func release(_ id: HTTPBodyID, flowID: Int? = nil, reader: Bool = false) -> (Bool, URL?) {
-        cells.withLock { c in
-            guard var cell = c[id] else { return (false, nil) }
-            var unref = false
-            if let flowID {
-                guard let n = cell.flowReferences[flowID], n > 0 else { return (false, nil) }
-                cell.flowReferences[flowID] = n > 1 ? n - 1 : nil
-                unref = cell.flowReferences.isEmpty
-            } else if reader {
-                guard cell.readers > 0 else { return (false, nil) }
-                cell.readers -= 1
-            } else {
-                guard cell.producerClaim else { return (false, nil) }
-                cell.producerClaim = false
-            }
-            let dead = !cell.isLive && cell.readers == 0
-            c[id] = dead ? nil : cell
-            return (unref, dead ? cell.fileURL : nil)
-        }
-    }
-    func abandonProducer(_ id: HTTPBodyID) -> URL? { release(id).1 }
-    func releaseReader(_ id: HTTPBodyID) -> URL? { release(id, reader: true).1 }
-    func retainForFlow(_ handle: HTTPBodyHandle, flowID: Int) -> RetainOutcome {
-        guard handle.registry === self else { return .rejected }
-        return cells.withLock { c in
-            guard var cell = c[handle.id], cell.isLive else { return .rejected }
-            let out: RetainOutcome = cell.flowReferences.isEmpty ? .first : .alias
-            (cell.flowReferences[flowID], cell.producerClaim) = (cell.flowReferences[flowID, default: 0] + 1, false)
-            c[handle.id] = cell
-            return out
-        }
-    }
-    func releaseForFlow(_ handle: HTTPBodyHandle, flowID: Int) -> (unreferenced: Bool, reclaim: URL?) { handle.registry === self ? release(handle.id, flowID: flowID) : (false, nil) }
-    func acquire(_ handle: HTTPBodyHandle) throws -> HTTPBodyReadLease {
-        guard handle.registry === self else { throw HTTPBodyError.revoked }
-        let (storage, size): (Storage, Int) = try cells.withLock { c in
-            guard var cell = c[handle.id], cell.isLive else { throw HTTPBodyError.revoked }
-            cell.readers += 1
-            c[handle.id] = cell
-            return (cell.storage, cell.size)
-        }
-        do {
-            let src: HTTPBodyReadLease.Source = switch storage {
-            case .memory(let data): .memory(data)
-            case .file(let url): .file(try HTTPBodyReadLease.openBorrowedFile(url))
-            }
-            return HTTPBodyReadLease(size: size, source: src, owner: (self, handle.id))
-        } catch {
-            Self.discard(releaseReader(handle.id))
-            throw error
-        }
-    }
-    func isLive(_ id: HTTPBodyID) -> Bool { cells.withLock { $0[id]?.isLive ?? false } }
-    func fileURL(for handle: HTTPBodyHandle) -> URL? { cells.withLock { $0[handle.id]?.fileURL } }
-    func snapshot() -> OwnershipSnapshot {
-        cells.withLock { c in
-            c.values.reduce(into: OwnershipSnapshot(cells: c.count)) { s, cell in
-                if !cell.flowReferences.isEmpty {
-                    s.retainedBodies += 1
-                    if case .memory = cell.storage { s.retainedMemoryBytes += cell.size } else { s.retainedDiskBytes += cell.size }
-                }
-                (s.producerClaims, s.readers) = (s.producerClaims + (cell.producerClaim ? 1 : 0), s.readers + cell.readers)
-            }
-        }
-    }
-    static func discard(_ url: URL?) { if let url { _ = url.path.withCString { Darwin.unlink($0) } } }
-    static func discard(_ urls: [URL]) { urls.forEach { discard($0) } }
-}
-
 public final class HTTPBodyReadLease: Sendable {
-    public static let maxReadBytes = 65_536
-    enum Source: Sendable { case memory(Data), file(Int32) }
-    private struct State { var cancelled = false, closed = false, inFlight = 0 }
-    public let size: Int
-    private let source: Source, owner: (registry: HTTPBodyRegistry, id: HTTPBodyID)?
-    private let state = OSAllocatedUnfairLock(initialState: State()), queue = DispatchQueue(label: "proxywoman.body-read")
-    init(size: Int, source: Source, owner: (registry: HTTPBodyRegistry, id: HTTPBodyID)?) { (self.size, self.source, self.owner) = (size, source, owner) }
-    deinit { closeIf { _ in true } }
-    public func read(offset: Int, maxBytes: Int) async throws -> Data {
-        try Task.checkCancellation()
-        try state.withLock { try ensureLive($0) }
-        return try await withCheckedThrowingContinuation { cont in queue.async { cont.resume(with: Result { try self.readChunkSync(offset: offset, maxBytes: maxBytes) }) } }
+  static let maxReadBytes = 65_536
+  enum Source { case memory(Data), file(Int32) }
+  struct State { var canc = false, cls = false, act = 0 }
+  let size: Int, src: Source, own: (reg: BodyStore, id: UUID)?
+  let st = Lock(initialState: State()), q = DispatchQueue(label: "pw.body")
+  init(_ s: Int, _ src: Source, _ o: (BodyStore, UUID)? = nil) { (size, self.src, own) = (s, src, o) }
+  deinit { finish(0) }
+  func cancel() { finish(1) }
+  func read(offset o: Int, maxBytes m: Int) async throws -> Data {
+    try Task.checkCancellation()
+    try st.withLock(live)
+    return try await withCheckedThrowingContinuation { c in q.async { c.resume(with: Result { try self.readChunkSync(offset: o, maxBytes: m) }) } }
+  }
+  func readChunkSync(offset o: Int, maxBytes m: Int) throws -> Data { try run(o) {
+    let n = min(max(0, m), Self.maxReadBytes, size - o)
+    guard n > 0 else { return Data() }
+    switch src {
+    case .memory(let d): return d.slice(o, n)
+    case .file(let fd):
+      var d = Data(count: n), done = 0
+      while done < n {
+        let r = d.withUnsafeMutableBytes { pread(fd, $0.baseAddress! + done, n - done, off_t(o + done)) }
+        if r < 0 && errno == EINTR { continue }
+        guard r > 0 else { throw BodyError.unreadable }
+        done += r
+      }
+      return d
     }
-    public func readChunkSync(offset: Int, maxBytes: Int) throws -> Data {
-        try withInFlightRead(offset: offset) {
-            let count = min(max(0, maxBytes), Self.maxReadBytes, size - offset)
-            guard count > 0 else { return Data() }
-            return switch source {
-            case .memory(let data): Data(data[(data.startIndex + offset)..<(data.startIndex + offset + count)])
-            case .file(let fd): try Self.pread(fd, offset: offset, count: count)
-            }
-        }
+  } }
+  func withMappedBytes<T>(offset o: Int = 0, count cnt: Int? = nil, _ body: (UnsafeBufferPointer<UInt8>) throws -> T) throws -> T { try run(o) {
+    let n = min(max(0, cnt ?? (size - o)), size - o)
+    guard n > 0 else { return try body(.init(start: nil, count: 0)) }
+    func call(_ p: UnsafeRawPointer) throws -> T { try body(.init(start: p.assumingMemoryBound(to: UInt8.self) + o, count: n)) }
+    switch src {
+    case .memory(let d):
+      return try d.withUnsafeBytes {
+        guard o + n <= $0.count, let b = $0.baseAddress else { throw BodyError.unreadable }
+        return try call(b)
+      }
+    case .file(let fd):
+      guard Self.okSize(fd, size), let b = mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0), b != MAP_FAILED else { throw BodyError.unreadable }
+      defer { _ = munmap(b, size) }
+      _ = madvise(b, size, MADV_SEQUENTIAL)
+      return try call(b)
     }
-    public func withMappedBytes<T>(offset: Int = 0, count: Int? = nil, _ body: (UnsafeBufferPointer<UInt8>) throws -> T) throws -> T {
-        try withInFlightRead(offset: offset) {
-            let n = min(max(0, count ?? (size - offset)), size - offset)
-            guard n > 0 else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
-            func invoke(_ base: UnsafeRawPointer) throws -> T { try body(UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self) + offset, count: n)) }
-            switch source {
-            case .memory(let data):
-                return try data.withUnsafeBytes { raw in
-                    guard offset + n <= raw.count, let base = raw.baseAddress else { throw HTTPBodyError.unreadable }
-                    return try invoke(base)
-                }
-            case .file(let fd):
-                try Self.verifyReadableFileSize(fd, atLeast: size)
-                guard let base = Darwin.mmap(nil, size, PROT_READ, MAP_PRIVATE, fd, 0), base != MAP_FAILED else { throw HTTPBodyError.unreadable }
-                defer { _ = Darwin.munmap(base, size) }
-                _ = Darwin.madvise(base, size, MADV_SEQUENTIAL)
-                return try invoke(base)
-            }
-        }
+  } }
+  func run<T>(_ o: Int, _ body: () throws -> T) throws -> T {
+    guard o >= 0, o <= size else { throw BodyError.invalidRange }
+    try st.withLock { s in
+      try live(&s)
+      s.act += 1
     }
-    public func cancel() {
-        closeIf { s in
-            s.cancelled = true
-            return s.inFlight == 0
-        }
+    defer { finish(2) }
+    own?.reg.readHook.withLock { $0 }?()
+    return try body()
+  }
+  func live(_ s: inout State) throws {
+    guard !s.canc, !s.cls else { throw BodyError.cancelled }
+    if let o = own, !o.reg.cs.withLock({ $0[o.id]?.isLive == true }) { throw BodyError.revoked }
+  }
+  func finish(_ mode: Int) {
+    guard st.withLock({ s in
+      if mode == 1 { s.canc = true } else if mode == 2 { s.act -= 1 }
+      guard !s.cls && (mode == 0 || (s.canc && s.act == 0)) else { return false }
+      s.cls = true
+      return true
+    }) else { return }
+    if case .file(let fd) = src { close(fd) }
+    if let o = own { BodyStore.discard(o.reg.release(o.id, rdr: true).1) }
+  }
+  static func openFD(_ u: URL, _ m: Int? = nil) throws -> Int32 {
+    let fd = u.path.withCString { open($0, O_RDONLY | O_CLOEXEC) }
+    guard fd >= 0 else { throw BodyError.unreadable }
+    if let m, !okSize(fd, m) {
+      close(fd)
+      throw BodyError.unreadable
     }
-    private func withInFlightRead<T>(offset: Int, _ body: () throws -> T) throws -> T {
-        guard offset >= 0, offset <= size else { throw HTTPBodyError.invalidRange }
-        try state.withLock { s in
-            try ensureLive(s)
-            s.inFlight += 1
-        }
-        defer {
-            closeIf { s in
-                s.inFlight -= 1
-                return s.cancelled && s.inFlight == 0
-            }
-        }
-        owner?.registry.readHook.withLock { $0 }?()
-        return try body()
-    }
-    private func ensureLive(_ s: State) throws {
-        guard !s.cancelled, !s.closed else { throw HTTPBodyError.cancelled }
-        if let owner, !owner.registry.isLive(owner.id) { throw HTTPBodyError.revoked }
-    }
-    private func closeIf(_ update: (inout State) -> Bool) {
-        guard state.withLockUnchecked({ s in
-            guard update(&s) && !s.closed else { return false }
-            s.closed = true
-            return true
-        }) else { return }
-        if case .file(let fd) = source { Darwin.close(fd) }
-        if let owner { HTTPBodyRegistry.discard(owner.registry.releaseReader(owner.id)) }
-    }
-    private static func pread(_ fd: Int32, offset: Int, count: Int) throws -> Data {
-        var data = Data(count: count), done = 0
-        while done < count {
-            let n = data.withUnsafeMutableBytes { Darwin.pread(fd, $0.baseAddress! + done, count - done, off_t(offset + done)) }
-            if n < 0 && errno == EINTR { continue }
-            guard n > 0 else { throw HTTPBodyError.unreadable }
-            done += n
-        }
-        return data
-    }
-    static func openBorrowedFile(_ url: URL, minSize: Int? = nil) throws -> Int32 {
-        let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_CLOEXEC) }
-        guard fd >= 0 else { throw HTTPBodyError.unreadable }
-        guard let minSize else { return fd }
-        do { try verifyReadableFileSize(fd, atLeast: minSize) } catch {
-            Darwin.close(fd)
-            throw error
-        }
-        return fd
-    }
-    static func verifyReadableFileSize(_ fd: Int32, atLeast requiredSize: Int) throws {
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size >= Int64(requiredSize) else { throw HTTPBodyError.unreadable }
-    }
+    return fd
+  }
+  static func okSize(_ fd: Int32, _ m: Int) -> Bool {
+    var st = stat()
+    return fstat(fd, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size >= Int64(m)
+  }
 }

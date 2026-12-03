@@ -1,135 +1,76 @@
 import Foundation
-
-public enum StatusClass: String, CaseIterable, Sendable {
-    case informational, success, redirect, clientError, serverError, failed
-    public static func of(_ flow: Flow) -> StatusClass? {
-        if let code = flow.statusCode { return (100..<600).contains(code) ? allCases[code / 100 - 1] : nil }
-        return if case .failed = flow.state { .failed } else { nil }
-    }
+enum StatusClass: String, CaseIterable {
+  case informational, success, redirect, clientError, serverError, failed
+  static func of(_ f: Flow) -> StatusClass? { if let c = f.statusCode { (100..<600).contains(c) ? allCases[c / 100 - 1] : nil } else if case .failed = f.state { .failed } else { nil } }
 }
-
 public enum FlowProtocol: String, CaseIterable, Sendable {
-    case http, https, websocket
-    public static func of(_ flow: Flow, webSocketSummary: WebSocketSummary? = nil) -> FlowProtocol {
-        func asciiEqual(_ a: some StringProtocol, _ b: String) -> Bool { a.utf8.allSatisfy { $0 < 128 } && a.caseInsensitiveCompare(b) == .orderedSame }
-        func hasToken(_ name: String, _ token: String) -> Bool {
-            flow.requestHeaders.filter { asciiEqual($0.name, name) }.flatMap { $0.value.split(separator: ",") }
-                .contains { asciiEqual($0.trimmingCharacters(in: CharacterSet(charactersIn: " \t")), token) }
-        }
-        if webSocketSummary != nil || (flow.method == "GET" && hasToken("Upgrade", "websocket") && hasToken("Connection", "upgrade")) { return .websocket }
-        return (flow.scheme == "https" || flow.method == "CONNECT") ? .https : .http
-    }
+  case http, https, websocket
+  static func of(_ f: Flow, webSocketSummary ws: WSSum? = nil) -> FlowProtocol {
+    func eq(_ a: some StringProtocol, _ b: String) -> Bool { a.utf8.allSatisfy { $0 < 128 } && a.caseInsensitiveCompare(b) == .orderedSame }
+    func has(_ n: String, _ t: String) -> Bool { f.requestHeaders.filter { eq($0.name, n) }.flatMap { $0.value.split(separator: ",") }.contains { eq($0.trimmingCharacters(in: CharacterSet(charactersIn: " \t")), t) } }
+    return ws != nil || (f.method == "GET" && has("Upgrade", "websocket") && has("Connection", "upgrade")) ? .websocket : (f.scheme == "https" || f.method == "CONNECT") ? .https : .http
+  }
 }
-
 public enum FlowScope: Sendable, Hashable { case all, host(String), app(String), appHost(app: String, host: String) }
 public enum FlowSourceFilter: Sendable, Hashable { case any, marked, hidden, undecrypted }
-
 public struct FlowFilter: Sendable, Equatable {
-    public var text = "", commentContains = ""
-    public var methods: Set<String> = []
-    public var statusClasses: Set<StatusClass> = []
-    public var contentKinds: Set<ContentKind> = []
-    public var protocols: Set<FlowProtocol> = []
-    public var scope: FlowScope = .all
-    public var hasMark = false, rulesModified = false, includeHidden = false
-    public var ids: Set<Int>? = nil
-    public var source: FlowSourceFilter = .any
-    public init() {}
-
-    public func matches(_ flow: Flow) -> Bool {
-        if flow.isHidden && !includeHidden && source != .hidden { return false }
-        let sourceOK = switch source {
-        case .any: true
-        case .marked: flow.displayMark != nil
-        case .hidden: flow.isHidden
-        case .undecrypted: flow.method == "CONNECT"
-        }
-        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines), commentNeedle = commentContains.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard sourceOK, ids?.contains(flow.id) ?? true,
-              needle.isEmpty || flow.url.localizedCaseInsensitiveContains(needle),
-              methods.isEmpty || methods.contains(flow.method),
-              statusClasses.isEmpty || StatusClass.of(flow).map(statusClasses.contains) == true,
-              protocols.isEmpty || protocols.contains(FlowProtocol.of(flow)),
-              contentKinds.isEmpty || ContentKind.matches(flow, anyOf: contentKinds),
-              !hasMark || flow.displayMark != nil, !rulesModified || flow.provenance.rulesModified || flow.executeOverlay != nil,
-              commentNeedle.isEmpty || flow.comment?.localizedCaseInsensitiveContains(commentNeedle) == true else { return false }
-        return switch scope {
-        case .all: true
-        case .host(let host): flow.host == host
-        case .app(let name): FlowGrouping.appName(of: flow) == name
-        case .appHost(let app, let host): flow.host == host && FlowGrouping.appName(of: flow) == app
-        }
-    }
+  var text = "", commentContains = "", methods: Set<String> = [], statusClasses: Set<StatusClass> = [], contentKinds: Set<ContentKind> = []
+  var protocols: Set<FlowProtocol> = [], scope: FlowScope = .all, hasMark = false, rulesModified = false, includeHidden = false, ids: Set<Int>? = nil, source: FlowSourceFilter = .any
+  func matches(_ f: Flow) -> Bool {
+    if f.isHidden && !includeHidden && source != .hidden { return false }
+    let ok = switch source { case .any: true case .marked: f.displayMark != nil case .hidden: f.isHidden case .undecrypted: f.method == "CONNECT" }
+    let q = text.trimNL, cq = commentContains.trimNL
+    guard ok, ids?.contains(f.id) ?? true, q.isEmpty || f.url.localizedCaseInsensitiveContains(q), methods.isEmpty || methods.contains(f.method),
+      statusClasses.isEmpty || StatusClass.of(f).map(statusClasses.contains) == true, protocols.isEmpty || protocols.contains(FlowProtocol.of(f)),
+      contentKinds.isEmpty || ContentKind.matches(f, anyOf: contentKinds), !hasMark || f.displayMark != nil,
+      !rulesModified || f.provenance.rulesModified || f.executeOverlay != nil, cq.isEmpty || f.comment?.localizedCaseInsensitiveContains(cq) == true else { return false }
+    return switch scope { case .all: true case .host(let h): f.host == h case .app(let a): FlowGrouping.appName(of: f) == a case .appHost(let a, let h): f.host == h && FlowGrouping.appName(of: f) == a }
+  }
 }
-
-public enum ContentKind: String, CaseIterable, Sendable {
-    case json, html, xml, javascript, css, form, graphql, image, font, media, text, other
-    public static func classify(contentType: String?) -> ContentKind { classify(mime(of: contentType)) }
-    private static func classify(_ pair: (String, String)?) -> ContentKind {
-        guard let (type, sub) = pair else { return .other }
-        if type == "image" { return .image }
-        if type == "font" || sub.hasPrefix("font-") || sub.hasPrefix("x-font-") || sub == "vnd.ms-fontobject" { return .font }
-        if type == "video" || type == "audio" { return .media }
-        if isForm(type, sub) { return .form }
-        if type == "application" && sub == "graphql" { return .graphql }
-        if sub == "json" || sub.hasSuffix("+json") { return .json }
-        if sub == "html" || sub == "xhtml+xml" { return .html }
-        if sub == "xml" || sub.hasSuffix("+xml") { return .xml }
-        if sub == "javascript" || sub == "x-javascript" || sub == "ecmascript" { return .javascript }
-        return type == "text" ? (sub == "css" ? .css : .text) : .other
-    }
-    static func matches(_ flow: Flow, anyOf kinds: Set<ContentKind>) -> Bool {
-        let resp = mime(of: flow.responseHeaders.value(for: "content-type"))
-        if kinds.contains(classify(resp)) { return true }
-        guard kinds.contains(.form) || kinds.contains(.graphql) else { return false }
-        let req = mime(of: flow.requestHeaders.value(for: "content-type"))
-        if kinds.contains(.form), resp.map(isForm) == true || req.map(isForm) == true { return true }
-        return kinds.contains(.graphql) && (resp.map(isGraphQL) == true || req.map(isGraphQL) == true || flow.path.prefix(while: { $0 != "?" && $0 != "#" }).lowercased().hasSuffix("/graphql"))
-    }
-    private static func mime(of contentType: String?) -> (String, String)? {
-        guard let raw = contentType?.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
-        let parts = raw.trimmingCharacters(in: .whitespaces).lowercased().split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
-        return parts.count == 2 ? (String(parts[0]), String(parts[1])) : nil
-    }
-    private static func isForm(_ t: String, _ s: String) -> Bool { (t == "application" && s == "x-www-form-urlencoded") || (t == "multipart" && s == "form-data") }
-    private static func isGraphQL(_ t: String, _ s: String) -> Bool { t == "application" && (s == "graphql" || s == "graphql-response+json") }
+enum ContentKind: String, CaseIterable {
+  case json, html, xml, javascript, css, form, graphql, image, font, media, text, other
+  static func classify(contentType ct: String?) -> ContentKind { classify(mime(ct)) }
+  static func classify(_ p: (String, String)?) -> ContentKind {
+    guard let (t, s) = p else { return .other }
+    return t == "image" ? .image : (t == "font" || s.hasPrefix("font-") || s.hasPrefix("x-font-") || s == "vnd.ms-fontobject") ? .font : (t == "video" || t == "audio") ? .media
+      : isForm(t, s) ? .form : (t == "application" && s == "graphql") ? .graphql : (s == "json" || s.hasSuffix("+json")) ? .json : (s == "html" || s == "xhtml+xml") ? .html
+      : (s == "xml" || s.hasSuffix("+xml")) ? .xml : (s == "javascript" || s == "x-javascript" || s == "ecmascript") ? .javascript : t == "text" ? (s == "css" ? .css : .text) : .other
+  }
+  static func matches(_ f: Flow, anyOf ks: Set<ContentKind>) -> Bool {
+    let rs = mime(f.responseHeaders.value(for: "content-type"))
+    if ks.contains(classify(rs)) { return true }
+    guard ks.contains(.form) || ks.contains(.graphql) else { return false }
+    let rq = mime(f.requestHeaders.value(for: "content-type"))
+    return (ks.contains(.form) && (rs.map(isForm) == true || rq.map(isForm) == true))
+      || (ks.contains(.graphql) && (rs.map(isGQL) == true || rq.map(isGQL) == true || f.path.prefix(while: { $0 != "?" && $0 != "#" }).lc.hasSuffix("/graphql")))
+  }
+  static func mime(_ ct: String?) -> (String, String)? {
+    guard let raw = ct?.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false).first else { return nil }
+    let p = raw.trim.lc.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+    return p.count == 2 ? (String(p[0]), String(p[1])) : nil
+  }
+  static func isForm(_ t: String, _ s: String) -> Bool { (t == "application" && s == "x-www-form-urlencoded") || (t == "multipart" && s == "form-data") }
+  static func isGQL(_ t: String, _ s: String) -> Bool { t == "application" && (s == "graphql" || s == "graphql-response+json") }
 }
-
-public struct NameValue: Sendable, Hashable {
-    public var name, value: String
-    public init(name: String, value: String) { (self.name, self.value) = (name, value) }
-}
-public struct ResponseCookie: Sendable, Hashable {
-    public var name, value: String
-    public var attributes: [String]
-}
-
-public enum MessageParsing {
-    public static func queryItems(path: String) -> [NameValue] {
-        guard let q = path.firstIndex(of: "?") else { return [] }
-        let tail = path[path.index(after: q)...], query = tail.firstIndex(of: "#").map { tail[..<$0] } ?? tail
-        return query.split(separator: "&").map {
-            let (n, v) = splitPair($0)
-            return NameValue(name: decode(n), value: decode(v))
-        }
+struct NameValue: Hashable, Codable { var name, value: String }
+struct ResponseCookie: Hashable { var name, value: String, attributes: [String] }
+enum MessageParsing {
+  static func queryItems(path: String) -> [NameValue] {
+    guard let q = path.firstIndex(of: "?") else { return [] }
+    let t = path[path.index(after: q)...]
+    return (t.firstIndex(of: "#").map { t[..<$0] } ?? t).split(separator: "&").map { pair($0) }.map { NameValue(name: decode($0.0), value: decode($0.1)) }
+  }
+  static func requestCookies(_ h: [Hdr]) -> [NameValue] { h.values(for: "cookie").flatMap { $0.split(separator: ";") }.compactMap { cookie($0.drop { $0 == " " || $0 == "\t" }).map { NameValue(name: $0.0, value: $0.1) } } }
+  static func responseCookies(_ h: [Hdr]) -> [ResponseCookie] {
+    h.values(for: "set-cookie").compactMap { raw in
+      let ps = raw.split(separator: ";", omittingEmptySubsequences: false).map(\.trim)
+      return ps.first.flatMap { cookie(Substring($0)) }.map { ResponseCookie(name: $0.0, value: $0.1, attributes: ps.dropFirst().filter { !$0.isEmpty }) }
     }
-    public static func requestCookies(_ headers: [HeaderField]) -> [NameValue] {
-        headers.values(for: "cookie").flatMap { $0.split(separator: ";") }.compactMap { cookiePair($0.drop { $0 == " " || $0 == "\t" }).map { NameValue(name: $0.0, value: $0.1) } }
-    }
-    public static func responseCookies(_ headers: [HeaderField]) -> [ResponseCookie] {
-        headers.values(for: "set-cookie").compactMap { header in
-            let parts = header.split(separator: ";", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard let first = parts.first, let (name, value) = cookiePair(Substring(first)) else { return nil }
-            return ResponseCookie(name: name, value: value, attributes: parts.dropFirst().filter { !$0.isEmpty })
-        }
-    }
-    private static func cookiePair(_ raw: Substring) -> (String, String)? {
-        let (n, v) = splitPair(raw), name = n.trimmingCharacters(in: .whitespaces)
-        return name.isEmpty ? nil : (name, v.trimmingCharacters(in: .whitespaces))
-    }
-    private static func splitPair(_ pair: Substring) -> (Substring, Substring) { pair.firstIndex(of: "=").map { (pair[..<$0], pair[pair.index(after: $0)...]) } ?? (pair, "") }
-    private static func decode(_ s: Substring) -> String {
-        let spaced = s.replacingOccurrences(of: "+", with: " ")
-        return spaced.removingPercentEncoding ?? spaced
-    }
+  }
+  static func cookie(_ raw: Substring) -> (String, String)? {
+    let (n, v) = pair(raw), nm = n.trim
+    return nm.isEmpty ? nil : (nm, v.trim)
+  }
+  static func pair(_ s: Substring) -> (Substring, Substring) { s.firstIndex(of: "=").map { (s[..<$0], s[s.index(after: $0)...]) } ?? (s, "") }
+  static func decode(_ s: Substring) -> String { { $0.removingPercentEncoding ?? $0 }(s.replacingOccurrences(of: "+", with: " ")) }
 }
