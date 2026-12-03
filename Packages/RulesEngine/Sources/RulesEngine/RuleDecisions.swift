@@ -1,90 +1,46 @@
-import Foundation
 import FlowStore
+import Foundation
 
 public enum RuleRoute: Sendable, Equatable {
-    case original
-    // `.generated` and `.close` come from a final action (D8, D9): nothing at the request point runs after
-    // them. The response point of a generated response runs with `isLocalResponse`; a closed exchange
-    // has no response point.
-    case remote(MapRemoteAction)
-    case local(MapLocalAction)
-    case localDirectory(DirectoryRoute)
-    case generated(GeneratedResponse)
-    case close(CloseMode, ruleID: UUID)
+    case original, remote(MapRemoteAction), local(MapLocalAction), localDirectory(DirectoryRoute)
+    case generated(GeneratedResponse), close(CloseMode, ruleID: UUID)
 }
 
 public struct DirectoryRoute: Sendable, Equatable {
     public var action: MapLocalDirectoryAction
     public var subpath: DirectorySubpath
     public var method: String
-
     public init(action: MapLocalDirectoryAction, subpath: DirectorySubpath, method: String) {
-        self.action = action
-        self.subpath = subpath
-        self.method = method
+        (self.action, self.subpath, self.method) = (action, subpath, method)
     }
 }
 
 public struct RequestRuleDecision: Sendable, Equatable {
-    /// The original request head with every matching header edit applied. The target is the
-    /// original one: a Map Remote route is applied by the executor from `route`.
     public var effectiveHead: HTTPMessageHead
     public var route: RuleRoute
     public var breakpoint: BreakpointPauseMode?
     public var matches: RuleMatchSummary
-    /// Body find-and-replace steps that passed the message-level checks, in rule order. Empty means
-    /// nothing is collected. Their outcomes in `matches` are provisional (`applied`) until the
-    /// executor has seen the body.
     public var bodyRewrites: [BodyRewriteStep] = []
-    /// A header edit or a route (Map Remote, Return File, a generated response) was applied.
-    /// Breakpoints and closing the connection do not count; body rewrites are settled once the body
-    /// is seen.
-    public var rulesModified: Bool = false
-    /// What the response point of the same exchange needs. Nil only for a decision built outside
-    /// `RuleEvaluator` (the frozen oracle of the old evaluator in the tests).
-    public var carry: RuleCarry? = nil
-    /// What the rules judged at the request point did to the flow's record, in the order they ran.
-    /// Never part of `rulesModified`.
+    public var rulesModified = false
+    public var carry: RuleCarry?
     public var annotations: [FlowAnnotation] = []
-    /// Milliseconds the exchange waits before it goes on, the sum of every delay action (capped).
-    public var delayMilliseconds: Int = 0
+    public var delayMilliseconds = 0
 }
 
-/// What a rule judged at the response does instead of forwarding the origin's response (spec 12.7: Return File,
-/// manual and predefined responses, closing the connection). The origin response is discarded.
 public struct ResponseReplacement: Sendable, Equatable {
-    public enum Kind: Sendable, Equatable {
-        case file(MapLocalAction)
-        case generated(GeneratedResponse)
-        /// Closes the client connection; the response head never reaches the client.
-        case close(CloseMode)
-    }
-
+    public enum Kind: Sendable, Equatable { case file(MapLocalAction), generated(GeneratedResponse), close(CloseMode) }
     public var kind: Kind
     public var ruleID: UUID
-    /// The action's position in its rule, set as for outcomes (nil for a single-action rule).
     public var actionIndex: Int?
+    public init(_ kind: Kind, ruleID: UUID, actionIndex: Int?) { (self.kind, self.ruleID, self.actionIndex) = (kind, ruleID, actionIndex) }
 
-    public init(_ kind: Kind, ruleID: UUID, actionIndex: Int?) {
-        self.kind = kind
-        self.ruleID = ruleID
-        self.actionIndex = actionIndex
-    }
-
-    /// The route that produces the replacement's response; nil for a close.
     public var route: RuleRoute? {
         switch kind {
-        case .file(let action): .local(action)
-        case .generated(let response): .generated(response)
+        case .file(let a): .local(a)
+        case .generated(let r): .generated(r)
         case .close: nil
         }
     }
-}
-
-extension RuleOutcomeCode {
-    /// A Return File / manual / predefined action of a rule judged at the response could not replace the response:
-    /// the proxy had already produced it itself (a Return File of the request point).
-    public static let responseAlreadyLocal = RuleOutcomeCode(rawValue: "responseAlreadyLocal")!
 }
 
 public struct ResponseRuleDecision: Sendable, Equatable {
@@ -92,68 +48,37 @@ public struct ResponseRuleDecision: Sendable, Equatable {
     public var breakpoint: BreakpointPauseMode?
     public var matches: RuleMatchSummary
     public var bodyRewrites: [BodyRewriteStep] = []
-    /// The status the status rules asked for; `effectiveHead` already carries it. The rules run in
-    /// order, so the last one wins.
     public var statusRewrite: Int?
-    /// The reason phrase the winning status rule wrote, nil for the conventional one.
-    public var statusReason: String? = nil
-    /// A header edit or a status rewrite was applied.
-    public var rulesModified: Bool = false
-    /// What the rules judged at the response point did to the flow's record, in the order they ran.
+    public var statusReason: String?
+    public var rulesModified = false
     public var annotations: [FlowAnnotation] = []
-    /// Request-side actions of rules judged at the response that can change the recorded request, in the order they
-    /// ran. The request itself is already gone; the executor applies them to the record
-    /// (`RecordedRequestEditing`). Empty unless such a rule matched.
     public var recordedRequestActions: [RecordedRequestAction] = []
-    /// A Return File, manual or predefined response, or a close of a rule judged at the response: it answers in
-    /// place of the origin's response (which is discarded) or closes the client connection. A response breakpoint
-    /// and the body rewrites of the same exchange do not apply to it.
-    public var replacement: ResponseReplacement? = nil
-    /// Milliseconds the response head is held back, the sum of every delay action of rules judged at the response (capped).
-    public var delayMilliseconds: Int = 0
-    /// What the completion point needs: the final response and where a final action stopped the rules.
+    public var replacement: ResponseReplacement?
+    public var delayMilliseconds = 0
     public var carry: ResponseCarry
 
-    /// Without a `carry`, the final response is `effectiveHead` and no final action ran.
     init(
         effectiveHead: HTTPMessageHead, breakpoint: BreakpointPauseMode?, matches: RuleMatchSummary,
         bodyRewrites: [BodyRewriteStep] = [], statusRewrite: Int? = nil, statusReason: String? = nil,
-        rulesModified: Bool = false, annotations: [FlowAnnotation] = [],
-        recordedRequestActions: [RecordedRequestAction] = [], replacement: ResponseReplacement? = nil,
-        delayMilliseconds: Int = 0, carry: ResponseCarry? = nil
+        rulesModified: Bool = false, annotations: [FlowAnnotation] = [], recordedRequestActions: [RecordedRequestAction] = [],
+        replacement: ResponseReplacement? = nil, delayMilliseconds: Int = 0, carry: ResponseCarry? = nil
     ) {
-        self.effectiveHead = effectiveHead
-        self.breakpoint = breakpoint
-        self.matches = matches
-        self.bodyRewrites = bodyRewrites
-        self.statusRewrite = statusRewrite
-        self.statusReason = statusReason
-        self.rulesModified = rulesModified
-        self.annotations = annotations
-        self.recordedRequestActions = recordedRequestActions
-        self.replacement = replacement
-        self.delayMilliseconds = delayMilliseconds
-        self.carry = carry ?? ResponseCarry(finalStop: nil, head: effectiveHead)
+        (self.effectiveHead, self.breakpoint, self.matches, self.bodyRewrites, self.statusRewrite, self.statusReason) = (
+            effectiveHead, breakpoint, matches, bodyRewrites, statusRewrite, statusReason)
+        (self.rulesModified, self.annotations, self.recordedRequestActions, self.replacement, self.delayMilliseconds, self.carry) = (
+            rulesModified, annotations, recordedRequestActions, replacement, delayMilliseconds,
+            carry ?? ResponseCarry(finalStop: nil, head: effectiveHead))
     }
 }
 
-/// What the response point of an exchange leaves for its completion point (D14).
 public struct ResponseCarry: Sendable, Equatable {
-    /// Where a final action stopped the rules, at the request point or the response point. Nothing at
-    /// or below it is judged at completion.
     public var finalStop: RuleCarry.FinalStop?
-    /// The response status and headers once every response-point action ran.
     public var status: Int
     public var headers: [HeaderField]
-    /// The peeked response body once the response-point body rewrites ran on it; the completion
-    /// point's body rows read it.
     public var body: BodyPeek
 
     public init(finalStop: RuleCarry.FinalStop?, status: Int, headers: [HeaderField], body: BodyPeek = .notCollected) {
-        self.finalStop = finalStop
-        self.status = status
-        self.headers = headers
-        self.body = body
+        (self.finalStop, self.status, self.headers, self.body) = (finalStop, status, headers, body)
     }
 
     init(finalStop: RuleCarry.FinalStop?, head: HTTPMessageHead) {
@@ -163,73 +88,104 @@ public struct ResponseCarry: Sendable, Equatable {
     }
 }
 
-/// What the completion point decided: only its own rules' outcomes (the caller adds them to the flow's
-/// provenance) and their annotations. It never touches the exchange's transport.
 public struct CompletionRuleDecision: Sendable, Equatable {
     public var matches: RuleMatchSummary
-    /// What the rules judged at completion did to the flow's record, in the order they ran.
     public var annotations: [FlowAnnotation]
-
-    public init(matches: RuleMatchSummary, annotations: [FlowAnnotation] = []) {
-        self.matches = matches
-        self.annotations = annotations
-    }
+    public init(matches: RuleMatchSummary, annotations: [FlowAnnotation] = []) { (self.matches, self.annotations) = (matches, annotations) }
 }
 
-extension RuleOutcomeCode {
-    /// A later Map rule that lost to the first one. Only flows recorded by earlier versions carry it.
-    public static let shadowed = RuleOutcomeCode(rawValue: "shadowed")!
-    /// A regular expression of the rule ran out of time on this message, so the rule did not match.
-    public static let patternTimedOut = RuleOutcomeCode(rawValue: "patternTimedOut")!
-    /// A regular expression of the rule is switched off after repeated timeouts; the rule cannot
-    /// match until it is saved again.
-    public static let patternDisabled = RuleOutcomeCode(rawValue: "patternDisabled")!
-}
-
-/// A mutation failure together with the rules evaluated up to and including the failing rule.
 public struct RuleEvaluationError: Error, Equatable, Sendable {
     public let mutation: HTTPMutationError
     public let matches: RuleMatchSummary
-    /// The annotations that ran at this point before the failure; their outcomes stay `applied`.
     public let annotations: [FlowAnnotation]
-
     public init(mutation: HTTPMutationError, matches: RuleMatchSummary, annotations: [FlowAnnotation] = []) {
-        self.mutation = mutation
-        self.matches = matches
-        self.annotations = annotations
+        (self.mutation, self.matches, self.annotations) = (mutation, matches, annotations)
     }
 }
 
-/// What the tools (block list, allow list, SSL decryption list) already decided about a CONNECT before
-/// the rules see it (D12): the rules can only keep a decrypted host out of decryption.
 public enum ConnectToolDecision: Sendable { case decrypt, tunnel }
 
-/// What the CONNECT point (P0) decided (D11). Its outcomes and annotations belong to the CONNECT's own
-/// row, if it has one (D14); the requests inside a decrypted tunnel are evaluated from the start.
 public struct ConnectRuleDecision: Sendable, Equatable {
-    public enum Disposition: Sendable, Equatable {
-        /// Go on as the tools decided.
-        case proceed
-        /// Do not decrypt: open a plain tunnel instead.
-        case noDecrypt
-        /// Close the client connection.
-        case close(CloseMode, ruleID: UUID)
-    }
-
+    public enum Disposition: Sendable, Equatable { case proceed, noDecrypt, close(CloseMode, ruleID: UUID) }
     public var disposition: Disposition
     public var matches: RuleMatchSummary
-    /// What the rules did to the CONNECT's record, in the order they ran.
     public var annotations: [FlowAnnotation]
-    /// Where a final action stopped the CONNECT point, if one did.
     public var finalStop: RuleCarry.FinalStop?
+    public init(disposition: Disposition = .proceed, matches: RuleMatchSummary, annotations: [FlowAnnotation] = [], finalStop: RuleCarry.FinalStop? = nil) {
+        (self.disposition, self.matches, self.annotations, self.finalStop) = (disposition, matches, annotations, finalStop)
+    }
+}
+
+public struct ExchangeFacts: Sendable, Equatable {
+    public enum AppLookup: Sendable, Equatable { case known(ClientApp), unknown, notApplicable }
+    public var clientIP: String?
+    public var remoteIP: String?
+    public var clientHTTPVersion: HTTPWireVersion?
+    public var upstreamHTTPVersion: HTTPWireVersion?
+    public var clientTLSVersion: String?
+    public var upstreamTLSVersion: String?
+    public var certificate: CertificateSummary?
+    public var app: AppLookup
+    public var requestStartedAt: Date
+    public var timeZone: TimeZone
+    public var comment: String?
+    public var rulesModified: Bool
+    public var isPausedAtBreakpoint: Bool
 
     public init(
-        disposition: Disposition = .proceed, matches: RuleMatchSummary, annotations: [FlowAnnotation] = [],
-        finalStop: RuleCarry.FinalStop? = nil
+        clientIP: String? = nil, remoteIP: String? = nil, clientHTTPVersion: HTTPWireVersion? = nil,
+        upstreamHTTPVersion: HTTPWireVersion? = nil, clientTLSVersion: String? = nil, upstreamTLSVersion: String? = nil,
+        certificate: CertificateSummary? = nil, app: AppLookup = .notApplicable, requestStartedAt: Date = .now,
+        timeZone: TimeZone = .current, comment: String? = nil, rulesModified: Bool = false, isPausedAtBreakpoint: Bool = false
     ) {
-        self.disposition = disposition
-        self.matches = matches
-        self.annotations = annotations
-        self.finalStop = finalStop
+        (self.clientIP, self.remoteIP, self.clientHTTPVersion, self.upstreamHTTPVersion, self.clientTLSVersion, self.upstreamTLSVersion) = (
+            clientIP, remoteIP, clientHTTPVersion, upstreamHTTPVersion, clientTLSVersion, upstreamTLSVersion)
+        (self.certificate, self.app, self.requestStartedAt, self.timeZone, self.comment, self.rulesModified, self.isPausedAtBreakpoint) = (
+            certificate, app, requestStartedAt, timeZone, comment, rulesModified, isPausedAtBreakpoint)
     }
+}
+
+public struct CompletionFacts: Sendable, Equatable {
+    public enum SessionState: String, Sendable { case completed, failed, tunnel }
+    public var state: SessionState
+    public var durationMilliseconds: Int
+    public var responseWireBytes: Int?
+    public init(state: SessionState, durationMilliseconds: Int, responseWireBytes: Int?) {
+        (self.state, self.durationMilliseconds, self.responseWireBytes) = (state, durationMilliseconds, responseWireBytes)
+    }
+}
+
+public struct ConditionInput: Sendable {
+    public var target: HTTPMessageTarget
+    public var requestHeaders: [HeaderField]
+    public var response: (status: Int, headers: [HeaderField])?
+    public var facts: ExchangeFacts
+    public var completion: CompletionFacts?
+    public var requestBody: BodyPeek
+    public var responseBody: BodyPeek
+    public var bodyRegexLimit: Duration?
+
+    public init(
+        target: HTTPMessageTarget, requestHeaders: [HeaderField] = [], response: (status: Int, headers: [HeaderField])? = nil,
+        facts: ExchangeFacts = ExchangeFacts(), completion: CompletionFacts? = nil,
+        requestBody: BodyPeek = .notCollected, responseBody: BodyPeek = .notCollected, bodyRegexLimit: Duration? = nil
+    ) {
+        (self.target, self.requestHeaders, self.response, self.facts, self.completion, self.requestBody, self.responseBody, self.bodyRegexLimit) = (
+            target, requestHeaders, response, facts, completion, requestBody, responseBody, bodyRegexLimit)
+    }
+}
+
+public struct ConditionVerdict: Sendable, Equatable {
+    public var result: RuleMatchResult
+    public var notes: [RuleOutcomeCode]
+    public init(result: RuleMatchResult, notes: [RuleOutcomeCode] = []) { (self.result, self.notes) = (result, notes) }
+}
+
+extension RuleOutcomeCode {
+    public static let responseAlreadyLocal = RuleOutcomeCode(rawValue: "responseAlreadyLocal")!
+    public static let shadowed = RuleOutcomeCode(rawValue: "shadowed")!
+    public static let patternTimedOut = RuleOutcomeCode(rawValue: "patternTimedOut")!
+    public static let patternDisabled = RuleOutcomeCode(rawValue: "patternDisabled")!
+    public static let unknownSize = RuleOutcomeCode(rawValue: "unknownSize")!
+    public static let appUnknown = RuleOutcomeCode(rawValue: "appUnknown")!
 }
