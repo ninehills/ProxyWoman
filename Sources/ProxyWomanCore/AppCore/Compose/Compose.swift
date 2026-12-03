@@ -1,7 +1,6 @@
 import Foundation
 import Localization
 import Observation
-
 private func ctr(_ k: String) -> String { tr("compose.\(k)") }
 private func ctr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format("compose.\(k)", arguments: a) }
 private func hexNibble(_ b: UInt8) -> UInt8? { (48...57).contains(b) ? b - 48 : (65...70).contains(b) ? b - 55 : (97...102).contains(b) ? b - 87 : nil }
@@ -11,12 +10,9 @@ private func splitURL(_ s: String) -> (b: Substring, q: Substring?, f: Substring
   return pre.firstIndex(of: "?").map { (pre[..<$0], pre[pre.index(after: $0)...], h.map { s[$0...] }) } ?? (pre, nil, h.map { s[$0...] })
 }
 private func isSafeReplay(_ m: String) -> Bool { m == "GET" || m == "HEAD" || m == "OPTIONS" }
-private let tokEx: Set<UInt8> = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126]
-private let qKept = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$'()*+,;:@/?".utf8)
-private let wireKept = qKept.union([38, 61, 37])
+private let tokEx: Set<UInt8> = [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126], qKept = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$'()*+,;:@/?".utf8), wireKept = qKept.union([38, 61, 37])
 private func isTok(_ s: String) -> Bool { !s.isEmpty && s.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || tokEx.contains($0) } }
 private func isFVal(_ s: String) -> Bool { s.utf8.allSatisfy { $0 == 9 || ($0 >= 32 && $0 != 127) } }
-
 struct ComposeBodyFile: Hashable {
   var assetID: UUID, displayName: String, size: Int64
   var summary: String { ctr("body.file.summary", displayName, Formatting.size(Int(clamping: size))) }
@@ -27,10 +23,10 @@ protocol ComposeBodyFiles: Sendable {
   func discard(_ ids: Set<UUID>) async
 }
 struct ComposeOutgoingRequest: Equatable {
-  var id: UUID, method, url: String, headers: [HdrField], body: Data, sourceFlowID: Int?
+  var id: UUID, method, url: String, headers: [Hdr], body: Data, sourceFlowID: Int?
   var applyRules: Bool, timeoutSeconds: Int, http1Only: Bool, repeatTag: RepeatRunTag? = nil, bodyAsset: ComposeBodyFile? = nil
 }
-struct ComposeResponseSnapshot: Equatable { var status: Int, reason: String, headers: [HdrField], body: Data, bodyBytes: UInt64, truncated: Bool, trailers: [HdrField] }
+struct ComposeResponseSnapshot: Equatable { var status: Int, reason: String, headers: [Hdr], body: Data, bodyBytes: UInt64, truncated: Bool, trailers: [Hdr] }
 struct ComposeOutcomeFailure: Equatable { var code, message: String, isCancellation = false }
 enum ComposeDeliveryState { case notSent, unknown, answered }
 struct ComposeOutcome: Equatable {
@@ -79,7 +75,10 @@ enum ComposeDraftBody: Equatable {
     var d = Data(), hi: UInt8?
     for b in t.utf8 where ![32, 9, 10, 13].contains(b) {
       guard let n = hexNibble(b) else { return nil }
-      if let f = hi { (hi, _) = (nil, d.append(f << 4 | n)) } else { hi = n }
+      if let f = hi {
+        d.append(f << 4 | n)
+        hi = nil
+      } else { hi = n }
     }
     return hi == nil ? d : nil
   }
@@ -181,15 +180,14 @@ struct EditableQuery: Equatable {
 }
 struct ComposeDraft: Equatable {
   let id: UUID
-  var sourceFlowID: Int?, method: String
+  var sourceFlowID: Int?, method: String, headers: [HdrRow], body: CmpBody, policy: ComposeDraftPolicy
   private(set) var url: String, query: EditableQuery
-  var headers: [HdrRow], body: CmpBody, policy: ComposeDraftPolicy
   init(id: UUID = UUID(), sourceFlowID: Int? = nil, method: String = "GET", url: String = "", headers: [HdrRow] = [], body: CmpBody = .none, policy: ComposeDraftPolicy = .init()) {
     (self.id, self.sourceFlowID, self.method, self.url, self.headers, self.body, self.policy) = (id, sourceFlowID, method, url, headers, body, policy)
     query = EditableQuery(raw: String(splitURL(url).q ?? ""))
   }
   init(from flow: Flow, variant: ComposeRequestVariant = .original) {
-    let (t, h, b): (MsgTarget, [HdrField], HTTPBound)
+    let (t, h, b): (MsgTarget, [Hdr], MsgBound)
     if variant == .effective, let up = flow.messages[.upstreamRequest], let ut = up.target { (t, h, b) = (ut, Self.strippingTransport(up.headers, target: ut), .upstreamRequest) }
     else {
       let o = Self.originalRequest(of: flow)
@@ -197,25 +195,26 @@ struct ComposeDraft: Equatable {
     }
     self.init(sourceFlowID: flow.id, method: t.method, url: BreakpointURL.display(t), headers: h.rows, body: Self.capturedBody(of: flow, boundary: b))
   }
-  static func originalRequest(of f: Flow) -> (MsgTarget, [HdrField]) {
+  static func originalRequest(of f: Flow) -> (MsgTarget, [Hdr]) {
     let o = f.messages[.downstreamRequest]
     return (o?.target ?? .init(scheme: f.scheme, host: f.host, port: f.port, method: f.method, pathAndQuery: f.path), o?.headers ?? f.requestHeaders)
   }
   static let transport: Set<String> = ["content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection"]
-  static func strippingTransport(_ hs: [HdrField], target t: MsgTarget) -> [HdrField] {
+  static func strippingTransport(_ hs: [Hdr], target t: MsgTarget) -> [Hdr] {
     hs.filter { f in
-      let n = f.name.low
+      let n = f.name.lc
       return !transport.contains(n) && (n != "host" || !HTTPAuthority.accepts(hostHeader: f.value, scheme: t.scheme, host: t.host, port: t.port))
     }
   }
-  func hasSameContent(as o: Self) -> Bool {
-    method == o.method && url == o.url && body == o.body && policy == o.policy && headers.map { [$0.name, $0.value] } == o.headers.map { [$0.name, $0.value] }
-  }
+  func hasSameContent(as o: Self) -> Bool { method == o.method && url == o.url && body == o.body && policy == o.policy && headers.map { [$0.name, $0.value] } == o.headers.map { [$0.name, $0.value] } }
   mutating func setURL(_ text: String) { (url, query) = (text, EditableQuery(raw: String(splitURL(text).q ?? ""), reusing: query.rows)) }
   mutating func setQueryName(_ id: UUID, _ n: String) { editQ { $0.setName(id, n) } }
   mutating func setQueryValue(_ id: UUID, _ v: String?) { editQ { $0.setValue(id, v) } }
   @discardableResult mutating func appendQueryRow(name: String, value: String?) -> UUID { editQ { $0.appendRow(name: name, value: value) } }
-  mutating func removeQueryRow(_ id: UUID) { (query.removeRow(id), rebuildURL(keepQ: !query.rawValue.isEmpty)).1 }
+  mutating func removeQueryRow(_ id: UUID) {
+    query.removeRow(id)
+    rebuildURL(keepQ: !query.rawValue.isEmpty)
+  }
   mutating func editQ<T>(_ f: (inout EditableQuery) -> T) -> T {
     let o = f(&query)
     rebuildURL(keepQ: true)
@@ -233,7 +232,7 @@ struct ComposeDraft: Equatable {
   }
   typealias Wire = (sc: String, h: String, pq: String, port: Int, url: String)
   static func parseWire(_ s: String) -> Result<Wire, CmpIss.Code> {
-    guard let sep = s.range(of: "://"), ["http", "https"].contains(s[..<sep.lowerBound].lowercased()) else { return .failure(.unsupportedScheme) }
+    guard let sep = s.range(of: "://"), ["http", "https"].contains(s[..<sep.lowerBound].lc) else { return .failure(.unsupportedScheme) }
     let sc = String(s[..<sep.lowerBound]), rest = s[sep.upperBound...], end = rest.firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? rest.endIndex, auth = rest[..<end]
     if auth.contains("@") { return .failure(.userinfoNotAllowed) }
     guard let (h, port) = HTTPAuthority.parse(auth, defaultPort: HTTPAuthority.defaultPort(scheme: sc), strictPort: true) else { return .failure(.invalidURL) }
@@ -255,20 +254,18 @@ struct ComposeDraft: Equatable {
     if !isTok(method) { err(.invalidMethod, .method) } else if method.uppercased() == "CONNECT" { err(.connectNotAllowed, .method) }
     let target = Self.parseWire(url)
     if case .failure(let c) = target { err(c, .url) }
-    for r in headers {
-      if !isTok(r.name) { err(.invalidHeaderName, .header(r.id)) } else if !isFVal(r.value) { err(.invalidHeaderValue, .header(r.id)) }
-    }
+    for r in headers { if !isTok(r.name) { err(.invalidHeaderName, .header(r.id)) } else if !isFVal(r.value) { err(.invalidHeaderValue, .header(r.id)) } }
     let fs = headers.fields
     if HTTPMutationValidator.isUpgradeCandidate(fs) { err(.upgradeNotSupported, .headers) }
     else if es.isEmpty, case .success(let w) = target {
-      let unf = fs.filter { !["content-length", "transfer-encoding"].contains($0.name.low) }
+      let unf = fs.filter { !["content-length", "transfer-encoding"].contains($0.name.lc) }
       do { try HTTPMutationValidator.validate(head: .request(.init(scheme: w.sc, host: w.h, port: w.port, method: method, pathAndQuery: w.pq), headers: unf), body: .init(length: nil, complete: true, changed: false)) }
       catch let e as HTTPMutationError { es.append(Self.issue(for: e)) }
       catch { err(.invalidURL, .url) }
     }
     switch body { case .omitted: err(.bodyOmitted, .body) case .pending: err(.bodyImporting, .body) case .hex where body.bytes == nil: err(.invalidHex, .body) default: break }
     if !ComposeDraftPolicy.timeoutRange.contains(policy.timeoutSeconds) { err(.timeoutOutOfRange, .policy) }
-    let ct = fs.value(for: "Content-Type")?.low
+    let ct = fs.value(for: "Content-Type")?.lc
     if let b = body.bytes, !b.isEmpty {
       if ct == nil { warn(.missingContentType, .body) }
       else if ct!.contains("json"), case .text = body, (try? JSONSerialization.jsonObject(with: b, options: .fragmentsAllowed)) == nil { warn(.bodyNotJSON, .body) }
@@ -290,7 +287,7 @@ struct ComposeDraft: Equatable {
     }
     return .init(code: p.0, field: p.1)
   }
-  static func capturedBody(of f: Flow, boundary b: HTTPBound) -> CmpBody {
+  static func capturedBody(of f: Flow, boundary b: MsgBound) -> CmpBody {
     let maxB = RLim().assetFileBytes
     let res = f.messages[b].map { ReplayEligibility.checkBoundary($0, limit: maxB) } ?? (b == .downstreamRequest ? ReplayEligibility.checkLegacy(f, limit: maxB) : .failure(.bodyIncomplete))
     switch res {
@@ -321,10 +318,10 @@ enum ComposeEntry {
     if HTTPMutationValidator.isUpgradeCandidate(f.messages[.downstreamRequest]?.headers ?? f.requestHeaders) { return .upgrade }
     return variant == .effective && !effectiveAvailable(f) ? .noEffectiveRequest : nil
   }
-  static func comparable(_ hs: [HdrField], _ t: MsgTarget) -> [[String]] {
+  static func comparable(_ hs: [Hdr], _ t: MsgTarget) -> [[String]] {
     var out: [[String]] = [], ci: Int?
     for f in ComposeDraft.strippingTransport(hs, target: t) {
-      let n = f.name.low
+      let n = f.name.lc
       if n == "te" || n == "upgrade" { continue }
       if n == "cookie", let i = ci { out[i][1] += "; " + f.value } else {
         if n == "cookie" { ci = out.count }
@@ -376,7 +373,10 @@ struct ComposeResultPresentation: Equatable, Identifiable {
   var canSend: Bool { phase != .sending && !issues.contains { $0.severity == .error } }
   var isSendEnabled: Bool { phase != .sending && (canSend || !shownIssues.contains { $0.severity == .error }) }
   var closeAssessment: ComposeCloseAssessment { .init(isDirty: !draft.hasSameContent(as: io.base), isInFlight: phase == .sending || io.task != nil || isImportingFile) }
-  func setURL(_ t: String) { (editedURL, draft.setURL(t)).1 }
+  func setURL(_ t: String) {
+    editedURL = true
+    draft.setURL(t)
+  }
   func send() async {
     guard phase != .sending, !io.closed else { return }
     triedSend = true
@@ -387,20 +387,26 @@ struct ComposeResultPresentation: Equatable, Identifiable {
     (io.sendID, result, phase) = (nil, .init(id: req.id, outcome: out, elapsed: t0.duration(to: .now)), out.failure == nil ? .done : .failed)
   }
   func replayOnOpen() async {
-    guard isSafeReplay(draft.method) else { return (notice = ctr("replay.held", draft.method)) }
-    guard canSend else { return (notice = ctr("replay.notSent")) }
-    await send()
+    if !isSafeReplay(draft.method) { notice = ctr("replay.held", draft.method) }
+    else if !canSend { notice = ctr("replay.notSent") }
+    else { await send() }
   }
   func cancel() { io.sendID.map(io.client.cancel) }
   func cancelImport() { io.task?.cancel() }
   func attachFile(_ u: URL) async {
     guard !io.closed, !isImportingFile else { return }
     fileError = nil
-    guard let fs = io.files else { return (fileError = ctr("body.file.noFiles")) }
+    guard let fs = io.files else {
+      fileError = ctr("body.file.noFiles")
+      return
+    }
     isImportingFile = true
     let imp = try? await io.access.withAccess(to: u) { try await fs.importFile(u, displayName: u.lastPathComponent) }
     isImportingFile = false
-    guard let imp else { return (fileError = ctr("body.file.importFailed")) }
+    guard let imp else {
+      fileError = ctr("body.file.importFailed")
+      return
+    }
     guard !io.closed else { return await fs.discard([imp.assetID]) }
     let stale = io.owned
     (io.owned, draft.body) = ([imp.assetID], .file(imp))
@@ -430,7 +436,7 @@ struct ComposeResultPresentation: Equatable, Identifiable {
     defer { importProgress = nil }
     var imp: ComposeBodyFile?
     if let fs = io.files, let acq = io.acq, let l = try? acq(cap.slice.ref) {
-      let (base, chunk, total) = (cap.slice.offset, HTTPBodyReadLease.maxReadBytes, cap.size)
+      let (base, chunk, total) = (cap.slice.offset, BodyLease.maxReadBytes, cap.size)
       imp = try? await fs.importStream(expectedSize: total, displayName: cap.displayName) { off, maxB in
         await MainActor.run { self.importProgress = (off, total) }
         return try await l.read(offset: base + Int(off), maxBytes: min(maxB, chunk))
@@ -441,7 +447,10 @@ struct ComposeResultPresentation: Equatable, Identifiable {
       draft.body = b
       if io.base.body == .pending(cap) { io.base.body = b }
     }
-    guard let imp, let fs = io.files else { return draft.body == .pending(cap) ? arrive(.omitted(.importFailed)) : () }
+    guard let imp, let fs = io.files else {
+      if draft.body == .pending(cap) { arrive(.omitted(.importFailed)) }
+      return
+    }
     guard !io.closed, draft.body == .pending(cap), !Task.isCancelled else {
       await fs.discard([imp.assetID])
       if !io.closed, draft.body == .pending(cap) { arrive(.omitted(.importFailed)) }
@@ -481,7 +490,10 @@ struct ComposeResultPresentation: Equatable, Identifiable {
   func cancelPendingClose() { pendingClose = nil }
   func requestClose(_ id: UUID) async {
     guard pendingClose == nil, !env.closing.contains(id), let m = tabs.byID(id) else { return }
-    guard m.closeAssessment == .none else { return (pendingClose = id) }
+    guard m.closeAssessment == .none else {
+      pendingClose = id
+      return
+    }
     env.closing.insert(id)
     await m.close()
     removeTab(id)
@@ -508,10 +520,7 @@ struct ComposeResultPresentation: Equatable, Identifiable {
     selectedID = e.model.id
   }
   func discardParked(_ id: UUID) async { if let i = parked.idx(id) { await parked.remove(at: i).model.close() } }
-  static func title(of m: ComposeViewModel) -> String {
-    guard let h = URLComponents(string: m.draft.url)?.host, !h.isEmpty else { return ctr("page.untitled") }
-    return ctr("tab.title", m.draft.method, h)
-  }
+  static func title(of m: ComposeViewModel) -> String { URLComponents(string: m.draft.url)?.host?.nilIfEmpty.map { ctr("tab.title", m.draft.method, $0) } ?? ctr("page.untitled") }
   func removeTab(_ id: UUID) {
     guard let i = tabs.idx(id) else { return }
     tabs.remove(at: i)
@@ -574,17 +583,12 @@ struct RepeatFailure: Equatable { var index: Int, code, message: String }
     if f == .count, v != stored.count { confirmedUnsafe = false }
     stored[keyPath: f.keyPath] = v
   }
-  func issue(of f: RepeatField) -> RepeatFieldIssue? {
-    guard let v = Self.parse(text(of: f)) else { return .notANumber }
-    return f.range.contains(v) ? nil : .outOfRange(f.range)
-  }
-  func message(of f: RepeatField) -> String? {
-    switch issue(of: f) { case nil: nil case .notANumber?: tr("repeat.sheet.error.notNumber") case .outOfRange(let r)?: tr("repeat.sheet.error.range", r.lowerBound, r.upperBound) }
-  }
+  func issue(of f: RepeatField) -> RepeatFieldIssue? { Self.parse(text(of: f)).map { f.range.contains($0) ? nil : .outOfRange(f.range) } ?? .notANumber }
+  func message(of f: RepeatField) -> String? { switch issue(of: f) { case nil: nil case .notANumber?: tr("repeat.sheet.error.notNumber") case .outOfRange(let r)?: tr("repeat.sheet.error.range", r.lowerBound, r.upperBound) } }
   var requiresConfirmation: Bool { !isSafeReplay(draft.method) }
   var canStart: Bool { phase == .ready && RepeatField.allCases.allSatisfy { issue(of: $0) == nil } && stored.isValid && (!requiresConfirmation || confirmedUnsafe) }
   static func parse(_ s: String) -> Int? {
-    let t = s.trimmed
+    let t = s.trim
     return !t.isEmpty && t.allSatisfy({ ($0.isASCII && $0.isNumber) || $0 == "-" || $0 == "+" }) ? Int(t) : nil
   }
   func syncTexts() { texts = Dictionary(uniqueKeysWithValues: RepeatField.allCases.map { ($0, "\(stored[keyPath: $0.keyPath])") }) }
@@ -593,7 +597,8 @@ struct RepeatFailure: Equatable { var index: Int, code, message: String }
     let opts = stored
     (phase, progress) = (.running, .init(total: opts.count))
     guard let tpl = draft.outgoingRequest(id: UUID()) else {
-      return ((failures, phase) = ([.init(index: 0, code: Self.invalidDraftCode, message: tr("repeat.failure.invalidDraft"))], .finished))
+      (failures, phase) = ([.init(index: 0, code: Self.invalidDraftCode, message: tr("repeat.failure.invalidDraft"))], .finished)
+      return
     }
     let t = Task { @MainActor in await withTaskGroup(of: Void.self) { g in for _ in 0..<min(opts.concurrency, opts.count) { g.addTask { await self.runLane(opts, tpl) } } } }
     run.task = t

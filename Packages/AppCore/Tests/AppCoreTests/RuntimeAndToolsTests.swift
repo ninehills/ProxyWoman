@@ -19,8 +19,12 @@ private final class MockBP: BPClient {
   func cancelTickets(forFlows ids: Set<Int>) async { st.withLock { $0.cancelled.append(ids) } }
 }
 private func ticket(_ fid: Int = 1, _ dir: MsgDir = .request, _ ph: BreakpointTicketPhase = .pausedBody, dl: Double = 9e9) -> BPSnap {
-  let h: MsgHead = dir == .request ? .request(.init(scheme: "https", host: "a.test", port: 443, method: "POST", pathAndQuery: "/i"), headers: [hdr("Content-Type", "text/plain")]) : .response(status: 200, reason: "OK", headers: [])
-  return .init(token: .init(id: UUID(), generation: 1, revision: 1), flowID: fid, direction: dir, originalHead: h, effectiveHead: h, isLocalRoute: false, isCompose: false, mode: .fullBody, phase: ph, matchedAt: ts(100), deadline: ts(dl), matchedRuleIDs: [], matchedRuleCount: 1, bodyLength: 5, bodyTooLargeToCollect: false)
+  let h: MsgHead = dir == .request
+    ? .request(.init(scheme: "https", host: "a.test", port: 443, method: "POST", pathAndQuery: "/i"), headers: [hdr("Content-Type", "text/plain")])
+    : .response(status: 200, reason: "OK", headers: [])
+  return .init(
+    token: .init(id: UUID(), generation: 1, revision: 1), flowID: fid, direction: dir, originalHead: h, effectiveHead: h, isLocalRoute: false, isCompose: false,
+    mode: .fullBody, phase: ph, matchedAt: ts(100), deadline: ts(dl), matchedRuleIDs: [], matchedRuleCount: 1, bodyLength: 5, bodyTooLargeToCollect: false)
 }
 private final class MockCompose: ComposeClient {
   let fail: Bool
@@ -34,7 +38,9 @@ private final class MockCompose: ComposeClient {
 private final class MockFiles: ComposeBodyFiles {
   let discarded = OSAllocatedUnfairLock(initialState: [UUID]())
   func importFile(_ url: URL, displayName: String) async throws -> ComposeBodyFile { .init(assetID: UUID(), displayName: displayName, size: 10) }
-  func importStream(expectedSize: Int64, displayName: String, read: @escaping @Sendable (Int64, Int) async throws -> Data) async throws -> ComposeBodyFile { .init(assetID: UUID(), displayName: displayName, size: expectedSize) }
+  func importStream(expectedSize: Int64, displayName: String, read: @escaping @Sendable (Int64, Int) async throws -> Data) async throws -> ComposeBodyFile {
+    .init(assetID: UUID(), displayName: displayName, size: expectedSize)
+  }
   func discard(_ ids: Set<UUID>) async { discarded.withLock { $0.append(contentsOf: ids) } }
 }
 
@@ -97,6 +103,10 @@ private final class MockFiles: ComposeBodyFiles {
     #expect(ComposeEntry.edit(makeFlow(method: "CONNECT", state: .tunnel)) == .tunnel)
 
     let cli = MockCompose(), files = MockFiles()
+    let blank = ComposeViewModel(draft: ComposeDraft(), client: cli, files: files, access: okAccess)
+    #expect(blank.shownIssues.isEmpty)
+    blank.setURL("")
+    #expect(blank.shownIssues.contains { $0.field == .url })
     let vm = ComposeViewModel(draft: .init(method: "GET", url: "https://a.test/a"), client: cli, files: files, access: okAccess)
     vm.setURL("https://a.test/b")
     #expect(vm.closeAssessment == .confirmDiscard)
@@ -134,7 +144,8 @@ private final class MockFiles: ComposeBodyFiles {
     guard case .finished(let sum) = run.phase else { return fail("finished") }
     let u = try #require(store.flow(id1))
     #expect(sum.modifiedFlows == 1 && sum.skippedInProgress == 1 && ExecuteRunBanner.of(phase: run.phase, canUndo: true, dismissedRunID: sum.runID) == nil)
-    #expect(ExecuteNotStartedReason.of(phase: .idle, ruleCount: 0, flowCount: 1) == .noRules && ExecuteDetailBanner.of(u)?.kind == .modified && !ExecuteDiff.compare(u).response.isEmpty && run.undoLastRun() == 1)
+    #expect(ExecuteNotStartedReason.of(phase: .idle, ruleCount: 0, flowCount: 1) == .noRules && ExecuteDetailBanner.of(u)?.kind == .modified)
+    #expect(!ExecuteDiff.compare(u).response.isEmpty && run.undoLastRun() == 1)
 
     var saved = 0
     let tm = TrafficToolsModel(provider: TrafficPolicyProvider(), initial: .init(), persist: { _ in saved += 1 })
@@ -150,7 +161,10 @@ private final class MockFiles: ComposeBodyFiles {
     (pv.blockedByEntry, pv.noCaching, pv.networkCondition) = (bl.id, true, "preset.wifi")
     var fired = 0
     let acts = ToolTableActions(new: { fired += 1 }, toggleEnabled: { fired += 10 })
-    #expect(tm.allowListIsInertHint && saved > 0 && acts.handle(.init(keyCode: 45, characters: "n", modifiers: [.command, .capsLock])) && acts.handle(.init(keyCode: 49, characters: " ", modifiers: [])) && fired == 11)
-    #expect(TrafficPresentation.provenanceLines(for: pv).count == 3 && NetworkProfileDraft(downloadText: "9999999", uploadText: "", latencyText: "-5", lossText: "150").profile?.downloadKbps == 1_000_000 && ToolListFilter(onlyEnabled: true, query: "café").includes(enabled: true, fields: ["Cafe"]))
+    #expect(tm.allowListIsInertHint && saved > 0)
+    #expect(acts.handle(.init(keyCode: 45, characters: "n", modifiers: [.command, .capsLock])) && acts.handle(.init(keyCode: 49, characters: " ", modifiers: [])) && fired == 11)
+    #expect(TrafficPresentation.provenanceLines(for: pv).count == 3)
+    #expect(NetworkProfileDraft(downloadText: "9999999", uploadText: "", latencyText: "-5", lossText: "150").profile?.downloadKbps == 1_000_000)
+    #expect(ToolListFilter(onlyEnabled: true, query: "café").includes(enabled: true, fields: ["Cafe"]))
   }
 }

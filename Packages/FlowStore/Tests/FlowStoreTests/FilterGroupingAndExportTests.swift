@@ -9,9 +9,16 @@ import Testing
     #expect(StatusClass.of(mk { $0.statusCode = 204 }) == .success && StatusClass.of(mk { ($0.statusCode, $0.state) = (nil, .failed("x")) }) == .failed)
     #expect(fp { $0.scheme = "http" } == .http && fp { $0.requestHeaders = [h("Connection", "Upgrade"), h("Upgrade", "WebSocket")] } == .websocket)
     #expect(fp { $0.requestHeaders = [h("Upgrade", "webſocket"), h("Connection", "upgrade")] } == .https && FlowProtocol.of(mk(), webSocketSummary: .init(handshake: .init())) == .websocket)
-    let f = mk(7, "POST") { ($0.responseHeaders, $0.ruleMark, $0.provenance.rulesModified, $0.comment, $0.client) = ([h("Content-Type", "application/graphql-response+json")], .init(background: "#00ff00", source: .manual), true, "T", .init(pid: 9, name: "c")) }
-    let flt = FlowFilter(text: "A.T", commentContains: " t ", methods: ["POST"], contentKinds: [.graphql], scope: .appHost(app: "c", host: "a.t"), hasMark: true, rulesModified: true, ids: [7]), hid = mk(8, "CONNECT") { $0.isHidden = true }
-    #expect(flt.matches(f) && FlowFilter(source: .hidden).matches(hid) && FlowFilter(source: .marked).matches(f) && FlowFilter(includeHidden: true, source: .undecrypted).matches(hid) && FlowGrouping.unknownApp == "未知")
+    let f = mk(7, "POST") {
+      ($0.responseHeaders, $0.ruleMark, $0.provenance.rulesModified, $0.comment, $0.client) = (
+        [h("Content-Type", "application/graphql-response+json")], .init(background: "#00ff00", source: .manual), true, "T", .init(pid: 9, name: "c"))
+    }
+    let flt = FlowFilter(
+      text: "A.T", commentContains: " t ", methods: ["POST"], contentKinds: [.graphql],
+      scope: .appHost(app: "c", host: "a.t"), hasMark: true, rulesModified: true, ids: [7])
+    let hid = mk(8, "CONNECT") { $0.isHidden = true }
+    #expect(flt.matches(f) && FlowFilter(source: .hidden).matches(hid) && FlowFilter(source: .marked).matches(f))
+    #expect(FlowFilter(includeHidden: true, source: .undecrypted).matches(hid) && FlowGrouping.unknownApp == "未知")
     var st = FlowListState(), a = mk(2) { $0.client = .init(pid: 1, name: "S") }, mp = MessageParsing.self
     st.apply(.init(cleared: false, upserted: [a, mk(1, "GET", "b.t"), hid]))
     st.setFilter(.init(scope: .appHost(app: "S", host: "a.t")))
@@ -34,7 +41,9 @@ import Testing
     let raw = try HARExporter.export(fs, creatorName: "P", creatorVersion: "1", webSocketSummaryForFlow: { _ in ws }) { $1 == "gzip" ? d("OK") : $0 }
     let es = try #require(jp(try jo(raw), "log.entries") as? [[String: Any]]), e0 = try #require(es.first), pw = e0["_proxywoman"]
     #expect(es.count == 1 && js(e0, "request.postData.comment") == "body unreadable" && js(e0, "response.content.text") == "OK" && js(pw, "mark.source") == "manual")
-    #expect((jp(pw, "provenance.ruleOutcomes") as? [[String: Any]])?.first?["actionIndex"] == nil && jp(pw, "boundaries.downstreamRequest.bodyReadFailed") as? Bool == true && jp(e0, "_proxywomanWebSocket.messagesIncluded") as? Bool == false)
+    #expect((jp(pw, "provenance.ruleOutcomes") as? [[String: Any]])?.first?["actionIndex"] == nil)
+    #expect(jp(pw, "boundaries.downstreamRequest.bodyReadFailed") as? Bool == true)
+    #expect(jp(e0, "_proxywomanWebSocket.messagesIncluded") as? Bool == false)
     s.clear()
     let hp = HARImporter.parse
     #expect(try HARImporter.add(hp(raw), to: s) == 1 && s.webSocketHARSummary(token: wt) == nil)

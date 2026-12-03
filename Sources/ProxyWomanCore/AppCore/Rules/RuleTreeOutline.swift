@@ -1,5 +1,4 @@
 import Foundation
-
 struct RuleTree: Equatable {
   var groups: [RuleGroup], rules: [Rule]
   enum MoveVerdict { case allowed, intoSelf, tooDeep, tooManyRules, unknownTarget }
@@ -178,19 +177,14 @@ struct RuleTree: Equatable {
 }
 struct RuleOutlineRow: Identifiable, Equatable {
   enum Item: Equatable { case group(RuleGroup), rule(Rule) }
-  var item: Item, depth: Int
-  var parentID: UUID?
-  var isExpandable: Bool
-  var counts: (enabled: Int, total: Int)?
+  var item: Item, depth: Int, parentID: UUID?, isExpandable: Bool, counts: (enabled: Int, total: Int)?
   var id: UUID { switch item { case .group(let g): g.id case .rule(let r): r.id } }
-  static func == (l: Self, r: Self) -> Bool {
-    l.item == r.item && l.depth == r.depth && l.parentID == r.parentID && l.isExpandable == r.isExpandable && l.counts?.enabled == r.counts?.enabled && l.counts?.total == r.counts?.total
-  }
+  static func == (l: Self, r: Self) -> Bool { l.item == r.item && l.depth == r.depth && l.parentID == r.parentID && l.isExpandable == r.isExpandable && l.counts?.enabled == r.counts?.enabled && l.counts?.total == r.counts?.total }
 }
 struct RuleOutline: Equatable {
   var rows: [RuleOutlineRow], isFiltered: Bool
   init(tree: RuleTree, expanded: Set<UUID>, onlyEnabled: Bool, query: String, searchFields: (Rule) -> [String]) {
-    let q = query.trimmedLines, filt = onlyEnabled || !q.isEmpty
+    let q = query.trimNL, filt = onlyEnabled || !q.isEmpty
     isFiltered = filt
     func rShown(_ r: Rule) -> Bool { (!onlyEnabled || r.enabled) && (q.isEmpty || searchFields(r).contains { $0.localizedCaseInsensitiveContains(q) }) }
     let byID = Dictionary(tree.groups.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -314,9 +308,7 @@ enum RuleRowMenu {
   static func newItemParent(for id: UUID, tree t: RuleTree) -> UUID? { t.rule(id)?.groupID ?? (t.group(id) != nil ? id : nil) }
 }
 struct RuleCard: Equatable {
-  var title, summary: String
-  var hitBadge: String?
-  var isEnabled, isReadOnly: Bool
+  var title, summary: String, hitBadge: String?, isEnabled, isReadOnly: Bool
   var helpText: String { [summary, hitBadge].compactMap { $0 }.joined(separator: "\n") }
 }
 struct GroupCard: Equatable { var title, countText: String, isEnabled: Bool }
@@ -325,7 +317,5 @@ enum RuleCardPresentation {
     .init(title: RulePresentation.displayName(r.name), summary: rtr("card.summary", RulePresentation.matchSummary(of: r), RuleOutlinePresentation.actionText(of: r, assetName: assetName)),
       hitBadge: hits > 0 ? rtr("card.hits", hits) : nil, isEnabled: r.enabled, isReadOnly: isReadOnly)
   }
-  static func group(_ g: RuleGroup, counts: (enabled: Int, total: Int)) -> GroupCard {
-    .init(title: RulePresentation.displayName(g.name), countText: rtr("card.groupCount", counts.enabled, counts.total), isEnabled: g.enabled)
-  }
+  static func group(_ g: RuleGroup, counts: (enabled: Int, total: Int)) -> GroupCard { .init(title: RulePresentation.displayName(g.name), countText: rtr("card.groupCount", counts.enabled, counts.total), isEnabled: g.enabled) }
 }

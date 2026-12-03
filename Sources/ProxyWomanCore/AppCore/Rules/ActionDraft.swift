@@ -1,5 +1,4 @@
 import Foundation
-
 enum ActionType: String, CaseIterable, Identifiable {
   case modifyURL, modifyQuery, editRequestHeaders, editRequestCookies, rewriteRequestBody, mapRemote, requestBreakpoint, delay
   case rewriteStatus, editResponseHeaders, editResponseCookies, rewriteResponseBody, responseBreakpoint, returnFile, returnDirectory, returnHandwritten, returnPreset
@@ -115,9 +114,7 @@ struct KeyedRow: Identifiable, Equatable {
   var isPristine: Bool { op == .set && key.isEmpty && val.isEmpty && rep.isEmpty && !cs && keyCS == nil }
 }
 extension KeyedRow {
-  init(_ m: KeyedMethod, _ n: String, _ f: Bool?, _ v: String = "", _ r: String = "", _ c: Bool = false) {
-    self.init(op: m, key: n, val: v, rep: r, cs: c, keyCS: f)
-  }
+  init(_ m: KeyedMethod, _ n: String, _ f: Bool?, _ v: String = "", _ r: String = "", _ c: Bool = false) { self.init(op: m, key: n, val: v, rep: r, cs: c, keyCS: f) }
   init(_ e: HeaderEdit) {
     switch e {
     case .set(let n, let v, let f): self.init(.set, n, f, v) case .addIfMissing(let n, let v, let f): self.init(.addIfMissing, n, f, v)
@@ -209,7 +206,7 @@ struct ActionDraft: Identifiable, Equatable {
         streamJSONPath: r.streamJSONPath ?? "", caseSensitive: r.caseSensitive, scope: r.scope, editorLanguage: r.editorLanguage)
     case .mapRemote(let t):
       let p: String? = if case .replace(let x) = t.path { x } else { nil }
-      remote = .init(targetScheme: RuleTargetScheme(rawValue: t.targetScheme.low) ?? .https, targetHost: t.targetHost,
+      remote = .init(targetScheme: RuleTargetScheme(rawValue: t.targetScheme.lc) ?? .https, targetHost: t.targetHost,
         targetPort: String(t.targetPort), replacementPath: p ?? "", pathChoice: p == nil ? .preserve : .replace, preserveCredentials: t.preserveCredentials)
     case .breakpoint(_, let m): breakpointMode = m case .delay(let ms): delayText = String(ms)
     case .rewriteStatus(let r): status = .init(status: r.text, includeLocalResponses: r.includeLocalResponses)
@@ -296,13 +293,17 @@ struct ActionDraft: Identifiable, Equatable {
     var kind: ActKind?, iss: [ActField: DraftIss] = [:], ws: [ActionWarning] = []
     let dir: MsgDir = type.side == .request ? .request : .response
     func chk(_ f: ActField, _ k: ActKind) { if iss[f] == nil, let e = Self.issue(k, l) { iss[f] = e } }
+    func setChk(_ f: ActField, _ k: ActKind) {
+      kind = k
+      chk(f, k)
+    }
     func num(_ s: String, _ f: ActField) -> Int? {
-      let t = s.trimmed
+      let t = s.trim
       if let v = Int(t) { return v }
       iss[f] = t.isEmpty ? .required : .notANumber
       return nil
     }
-    func hdrs(_ rs: [HdrRow], _ p: (HdrField) -> ActKind) { rs.forEach { chk(.headerRow($0.id), p(.init(name: $0.name, value: $0.value))) } }
+    func hdrs(_ rs: [HdrRow], _ p: (Hdr) -> ActKind) { rs.forEach { chk(.headerRow($0.id), p(.init(name: $0.name, value: $0.value))) } }
     func chkK(_ f: (UUID) -> ActField, _ blank: DraftIss, _ k: ActKind) {
       kind = k
       if keyed.key.isEmpty, !keyed.op.allowsEmptyName { iss[f(keyed.id)] = blank } else { chk(f(keyed.id), k) }
@@ -332,7 +333,7 @@ struct ActionDraft: Identifiable, Equatable {
         chk(.bodyFind, rw(bw(b.find, "")))
         chk(.bodyReplacement, rw(.init(find: "x", replacement: b.replacement)))
       case .streamReplace:
-        let path = b.streamJSONPath.trimmedLines
+        let path = b.streamJSONPath.trimNL
         r = bw(sy: .regex, jp: path)
         if path.isEmpty { iss[.bodyStreamJSONPath] = .required } else { chk(.bodyStreamJSONPath, rw(bw("x", "", sy: .regex, jp: path))) }
         chk(.bodyFind, rw(bw(b.find, "", sy: .regex, jp: "text")))
@@ -340,18 +341,18 @@ struct ActionDraft: Identifiable, Equatable {
       }
       kind = rw(r)
     case .mapRemote:
-      let rm = remote, h = rm.targetHost.trimmed, port = num(rm.targetPort, .targetPort), pa: RemotePathPolicy = rm.pathChoice == .preserve ? .preserve : .replace(rm.replacementPath)
+      let rm = remote, h = rm.targetHost.trim, port = num(rm.targetPort, .targetPort), pa: RemotePathPolicy = rm.pathChoice == .preserve ? .preserve : .replace(rm.replacementPath)
       func mr(_ h: String = "a.invalid", p: Int = 443, pa: RemotePathPolicy = .preserve) -> ActKind { .mapRemote(.init(targetScheme: "https", targetHost: h, targetPort: p, path: pa)) }
       chk(.targetHost, mr(h))
       if let port { chk(.targetPort, mr(p: port)) }
       chk(.targetPath, mr(pa: pa))
       kind = .mapRemote(.init(targetScheme: rm.targetScheme.rawValue, targetHost: h, targetPort: port ?? 443, path: pa, preserveCredentials: rm.preserveCredentials))
     case .requestBreakpoint, .responseBreakpoint: kind = .breakpoint(direction: dir, mode: breakpointMode)
-    case .delay: if let v = num(delayText, .delay) { (kind, _) = (.delay(milliseconds: v), chk(.delay, .delay(milliseconds: v))) }
+    case .delay: if let v = num(delayText, .delay) { setChk(.delay, .delay(milliseconds: v)) }
     case .rewriteStatus:
-      let t = status.status.trimmed
+      let t = status.status.trim
       if t.isEmpty { iss[.status] = .required }
-      else if let p = RewriteStatusAction.parse(t, includeLocalResponses: status.includeLocalResponses) { (kind, _) = (.rewriteStatus(p), chk(.status, .rewriteStatus(p))) }
+      else if let p = RewriteStatusAction.parse(t, includeLocalResponses: status.includeLocalResponses) { setChk(.status, .rewriteStatus(p)) }
       else { iss[.status] = t.utf8.first.map { (48...57).contains($0) } == true ? .invalidStatus : .notANumber }
     case .returnFile:
       let (st, ph) = (num(file.status, .status), UUID())
@@ -360,7 +361,7 @@ struct ActionDraft: Identifiable, Equatable {
       if let a = file.asset { kind = .returnFile(.init(assetID: a.id, status: st ?? 200, headers: file.headers.fields)) } else { iss[.file] = .assetRequired }
     case .returnDirectory:
       let dr = directory, bm = dr.bookmark ?? Data([0])
-      func d(_ n: String = "", hs: [HdrField] = []) -> MapLocalDirectoryAction { .init(bookmark: bm, displayName: n, headers: hs) }
+      func d(_ n: String = "", hs: [Hdr] = []) -> MapLocalDirectoryAction { .init(bookmark: bm, displayName: n, headers: hs) }
       if Self.issue(.returnDirectory(d(), pathPrefix: directoryPrefix), l) == .directoryNeedsPrefix { iss[.directoryPrefix] = .directoryNeedsPrefix }
       chk(.directory, .returnDirectory(d(dr.displayName), pathPrefix: "/"))
       hdrs(dr.headers) { .returnDirectory(d(hs: [$0]), pathPrefix: "/") }
@@ -388,7 +389,7 @@ struct ActionDraft: Identifiable, Equatable {
     case .closeConnectionGraceful, .closeConnectionReset: kind = .closeConnection(type == .closeConnectionGraceful ? .graceful : .reset)
     case .returnConnectTunnel: kind = .returnConnectTunnel case .noDecrypt: kind = .noDecrypt case .hide: (kind, ws) = (.hide, [.hideCutsLowerRules])
     case .mark:
-      let (bg, fg, txt, v) = (mark.background.trimmed, mark.foreground?.trimmed.nilIfEmpty, mark.text.nilIfEmpty, MarkPalette.presets[0].lightHex)
+      let (bg, fg, txt, v) = (mark.background.trim, mark.foreground?.trim.nilIfEmpty, mark.text.nilIfEmpty, MarkPalette.presets[0].lightHex)
       chk(.markColor, .mark(.init(background: bg)))
       if let fg { chk(.markForeground, .mark(.init(background: v, foreground: fg))) }
       if let txt { chk(.markText, .mark(.init(background: v, text: txt))) }

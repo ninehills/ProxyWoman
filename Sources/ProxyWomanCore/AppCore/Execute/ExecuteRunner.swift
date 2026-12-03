@@ -1,7 +1,5 @@
 import Foundation
 import Observation
-import os
-
 struct ExecuteRequest: Equatable { var rules: ExecuteRuleScope, selectedIDs: [Int] = [], filteredIDs: [Int] = [] }
 enum ExecuteFlowScope { case selected, filtered, all }
 struct ExecuteSummary: Equatable {
@@ -48,14 +46,11 @@ enum ExecuteNotStartedReason {
 }
 enum ExecuteSummaryPresentation {
   static func lines(_ s: ExecuteSummary, ruleName: (UUID) -> String?) -> [String] {
-    (s.wasCancelled ? [rtr("execute.summary.cancelled")] : [])
-      + s.rules.map { rtr("execute.summary.rule", RulePresentation.resolvedRuleName($0.ruleID, ruleName: ruleName), $0.flows) }
+    (s.wasCancelled ? [rtr("execute.summary.cancelled")] : []) + s.rules.map { rtr("execute.summary.rule", RulePresentation.resolvedRuleName($0.ruleID, ruleName: ruleName), $0.flows) }
       + [(s.modifiedFlows, "modified"), (s.hiddenFlows, "hidden"), (s.annotatedFlows, "annotated"), (s.skippedInProgress, "skippedInProgress"), (s.notApplicableActions, "notApplicable"), (s.vanished, "vanished")]
         .compactMap { $0.0 > 0 ? rtr("execute.summary.\($0.1)", $0.0) : nil }
   }
-  static func resultLines(of f: Flow, ruleName: (UUID) -> String?, cardIndex: OutcomeCardIndex? = nil) -> [RuleResultLine] {
-    f.execute.map { RulePresentation.resultLines($0.matches, ruleName: ruleName, cardIndex: cardIndex) } ?? []
-  }
+  static func resultLines(of f: Flow, ruleName: (UUID) -> String?, cardIndex: OutcomeCardIndex? = nil) -> [RuleResultLine] { f.execute.map { RulePresentation.resultLines($0.matches, ruleName: ruleName, cardIndex: cardIndex) } ?? [] }
 }
 struct ExecuteDiffReport: Equatable {
   struct Line: Equatable { var text: String }
@@ -68,7 +63,7 @@ enum ExecuteDiff {
     let lead: [ExecuteDiffReport.Line] = ov.responseIsLocal && orig.response != nil ? [.init(text: tr("executeDiff.response.replaced"))] : []
     return .init(request: ov.request.map { lines(orig.request, $0) } ?? [], response: ov.response.map { lead + lines(orig.response, $0) } ?? [])
   }
-  static func lines(_ before: FlowOriginals.Message?, _ after: HTTPMessageSnapshot) -> [ExecuteDiffReport.Line] {
+  static func lines(_ before: FlowOriginals.Message?, _ after: MsgSnap) -> [ExecuteDiffReport.Line] {
     var out: [String] = []
     if let w = before?.target, let n = after.target, w.url != n.url || w.method != n.method { out.append(tr("executeDiff.target", w.url, n.url)) }
     if let w = before?.status, let n = after.status, w != n { out.append(tr("executeDiff.status", w, n)) }
@@ -80,10 +75,10 @@ enum ExecuteDiff {
     }
     return out.map(ExecuteDiffReport.Line.init)
   }
-  static func grouped(_ hs: [HdrField]) -> ([String], [String: (String, [String])]) {
+  static func grouped(_ hs: [Hdr]) -> ([String], [String: (String, [String])]) {
     var ord: [String] = [], map: [String: (String, [String])] = [:]
     for h in hs {
-      let k = h.name.low
+      let k = h.name.lc
       if map[k] == nil {
         ord.append(k)
         map[k] = (h.name, [h.value])
@@ -91,7 +86,7 @@ enum ExecuteDiff {
     }
     return (ord, map)
   }
-  static func headerLines(_ before: [HdrField], _ after: [HdrField]) -> [String] {
+  static func headerLines(_ before: [Hdr], _ after: [Hdr]) -> [String] {
     let (was, now) = (grouped(before), grouped(after)), short: ([String]) -> String = { String($0.joined(separator: ", ").prefix(200)) }
     var (rem, chg, add): ([String], [String], [String]) = ([], [], [])
     for k in was.0 {
@@ -110,7 +105,7 @@ enum ExecuteDiff {
   enum Phase: Equatable { case idle, running(done: Int, total: Int), finished(ExecuteSummary) }
   struct IO {
     let store: FlowStore, snapshot: @Sendable () -> RuleSnapshot, env: @Sendable () -> ExecuteEnvironment, batchSize: Int, afterFlow: (@Sendable (Int) async -> Void)?
-    var prep: RuleSnapshot? = nil, frozen: Frozen? = nil, flag = OSAllocatedUnfairLock(initialState: false), worker: Task<Tally, Never>? = nil
+    var prep: RuleSnapshot? = nil, frozen: Frozen? = nil, flag = Lock(initialState: false), worker: Task<Tally, Never>? = nil
   }
   private(set) var phase: Phase = .idle
   private(set) var request: ExecuteRequest?
@@ -167,7 +162,7 @@ enum ExecuteDiff {
     let rules = ExecuteRuleSet.snapshot(from: io.snapshot(), scope: r.rules)
     let ids = flowScope == .selected ? r.selectedIDs : flowScope == .filtered ? r.filteredIDs : io.store.visibleFlowIDs()
     guard !rules.evaluationOrder.isEmpty, !ids.isEmpty else { return false }
-    io.flag = OSAllocatedUnfairLock(initialState: false)
+    io.flag = Lock(initialState: false)
     io.frozen = .init(runID: UUID(), snap: rules, env: io.env(), ids: ids, flag: io.flag)
     phase = .running(done: 0, total: ids.count)
     return true
@@ -194,7 +189,7 @@ enum ExecuteDiff {
     }
     return ch
   }
-  struct Frozen { var runID: UUID, snap: RuleSnapshot, env: ExecuteEnvironment, ids: [Int], flag: OSAllocatedUnfairLock<Bool> }
+  struct Frozen { var runID: UUID, snap: RuleSnapshot, env: ExecuteEnvironment, ids: [Int], flag: Lock<Bool> }
   struct Tally { var sum: ExecuteSummary, lines: [UUID: Int] = [:], written: [Int] = [] }
   nonisolated static func exec(_ r: Frozen, _ st: FlowStore, _ bs: Int, _ af: (@Sendable (Int) async -> Void)?, _ bw: (@Sendable (Int) async -> Void)?, _ prog: @escaping @Sendable @MainActor (Int) -> Void) async -> Tally {
     var t = Tally(sum: .init(runID: r.runID)), done = 0
@@ -212,19 +207,34 @@ enum ExecuteDiff {
     return t
   }
   nonisolated static func proc(_ id: Int, _ r: Frozen, _ st: FlowStore, _ bw: (@Sendable (Int) async -> Void)?, _ t: inout Tally) async -> Bool {
-    guard let f = st.flow(id) else { return (t.sum.vanished += 1, true).1 }
+    guard let f = st.flow(id) else {
+      t.sum.vanished += 1
+      return true
+    }
     let res: ExecuteFlowResult
-    do { res = try await ExecuteEngine.run(f, snapshot: r.snap, environment: r.env) } catch { return (t.sum.wasCancelled = true, false).1 }
+    do { res = try await ExecuteEngine.run(f, snapshot: r.snap, environment: r.env) } catch {
+      t.sum.wasCancelled = true
+      return false
+    }
     t.sum.considered += 1
-    if case .inProgress = res.skipped { return (t.sum.skippedInProgress += 1, true).1 }
-    if case .hidden = res.skipped { return (t.sum.skippedHidden += 1, true).1 }
+    if case .inProgress = res.skipped {
+      t.sum.skippedInProgress += 1
+      return true
+    }
+    if case .hidden = res.skipped {
+      t.sum.skippedHidden += 1
+      return true
+    }
     await bw?(id)
     var rec: ExecuteRecord?
     let updated = st.update(id) {
       ExecuteWriter.apply(res, runID: r.runID, to: &$0)
       rec = $0.execute
     }
-    guard updated else { return (t.sum.vanished += 1, true).1 }
+    guard updated else {
+      t.sum.vanished += 1
+      return true
+    }
     if let ids = res.matches?.ruleIDs, !ids.isEmpty {
       t.sum.matchedFlows += 1
       for rid in Set(ids) { t.lines[rid, default: 0] += 1 }

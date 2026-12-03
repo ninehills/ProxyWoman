@@ -1,7 +1,5 @@
 import Foundation
 import Localization
-import os
-
 struct FlowAnnotationCommands {
   let store: FlowStore
   func mark(_ p: MarkPreset, flowID id: Int) { _ = markCustom(hex: p.lightHex, flowID: id) }
@@ -29,13 +27,13 @@ enum FlowAnnotationPresentation {
   }
 }
 struct FlowDiagnostics: Equatable {
-  let failure, note: String?, incompleteBoundaries: [HTTPBound], provenanceKnown: Bool
+  let failure, note: String?, incompleteBoundaries: [MsgBound], provenanceKnown: Bool
   init(flow f: Flow) {
     failure = if case .failed(let r) = f.state { r } else { nil }
     provenanceKnown = f.provenance.isKnown
-    incompleteBoundaries = HTTPBound.allCases.filter { f.messages[$0].map { [.partiallySent, .failed].contains($0.transferState) || [.truncated, .incomplete, .unavailable].contains($0.bodyState) } ?? false }
-    let t = f.note?.trimmedLines
-    note = t?.isEmpty == false && t != failure?.trimmedLines ? t : nil
+    incompleteBoundaries = MsgBound.allCases.filter { f.messages[$0].map { [.partiallySent, .failed].contains($0.transferState) || [.truncated, .incomplete, .unavailable].contains($0.bodyState) } ?? false }
+    let t = f.note?.trimNL
+    note = t?.isEmpty == false && t != failure?.trimNL ? t : nil
   }
 }
 enum SSLIndicator {
@@ -51,8 +49,8 @@ enum FlowIndicators {
 enum FlowTableLayout { static func urlWidth(viewport v: Double, fixedColumns f: Double, spacing s: Double) -> Double { max(120, floor(v - f - s)) } }
 enum Formatting {
   struct TimeKey: Hashable { var u24, full: Bool, tz: TimeZone, loc: Locale }
-  static let timeCache = OSAllocatedUnfairLock(uncheckedState: [TimeKey: DateFormatter]())
-  static let sizeBox = OSAllocatedUnfairLock<ByteCountFormatter>(uncheckedState: {
+  static let timeCache = Lock(uncheckedState: [TimeKey: DateFormatter]())
+  static let sizeBox = Lock<ByteCountFormatter>(uncheckedState: {
     let f = ByteCountFormatter()
     (f.countStyle, f.isAdaptive) = (.memory, false)
     return f
@@ -73,8 +71,8 @@ enum Formatting {
   static func size(_ bytes: Int?) -> String { bytes.flatMap { n in n > 0 ? sizeBox.withLockUnchecked { $0.string(fromByteCount: Int64(n)) } : nil } ?? "–" }
   static func rate(_ bps: Double, locale loc: Locale = L10n.locale) -> String {
     let kb = max(bps, 0) / 1024, rnd: (Double) -> Double = { $0 < 10 ? ($0 * 10).rounded() / 10 : $0.rounded() }
-    let fmt: (Double) -> String = {
-      let r = rnd($0)
+    func fmt(_ x: Double) -> String {
+      let r = rnd(x)
       return r == r.rounded() ? String(Int(r)) : String(format: "%.1f", locale: loc, r)
     }
     return rnd(kb) < 1024 ? fmt(kb) + " KB/s" : fmt(kb / 1024) + " MB/s"
@@ -116,9 +114,7 @@ enum QuickFilter {
   static func clearRuleMatches(_ f: inout FlowFilter) { f.ids = nil }
   static func ruleMatchesTitle(_ f: FlowFilter) -> String? { f.ids.map { tr("quickFilterBar.ruleMatches", $0.count) } }
   static func clearAnnotationFilters(_ f: inout FlowFilter) { (f.hasMark, f.rulesModified, f.commentContains) = (false, false, "") }
-  static func apply(_ sel: Set<QuickFilterChip>, to f: inout FlowFilter) {
-    (f.protocols, f.contentKinds) = sel.contains(.all) ? ([], []) : (Set(sel.compactMap(\.flowProtocol)), sel.reduce(into: []) { $0.formUnion($1.contentKinds) })
-  }
+  static func apply(_ sel: Set<QuickFilterChip>, to f: inout FlowFilter) { (f.protocols, f.contentKinds) = sel.contains(.all) ? ([], []) : (Set(sel.compactMap(\.flowProtocol)), sel.reduce(into: []) { $0.formUnion($1.contentKinds) }) }
   static func toggling(_ chip: QuickFilterChip, in sel: Set<QuickFilterChip>) -> Set<QuickFilterChip> {
     guard chip != .all else { return [.all] }
     var r = sel.subtracting([.all])
@@ -134,7 +130,7 @@ enum QuickFilter {
 enum RawMessage {
   static let textLimit = 2 * 1024 * 1024
   static func rm(_ k: String) -> String { tr("rawMessage.\(k)") }
-  static func request(_ f: Flow, boundary b: HTTPBound? = nil) -> String {
+  static func request(_ f: Flow, boundary b: MsgBound? = nil) -> String {
     if let b {
       guard let s = f.messages[b], let t = s.target else { return rm("boundaryUnavailable") }
       return render(s, "\(t.method) \(t.pathAndQuery) \(s.wireVersion?.rawValue ?? "HTTP/?")")
@@ -142,7 +138,7 @@ enum RawMessage {
     return fmt("\(f.method) \(f.path) \(f.transport.downstreamRequest?.rawValue ?? "HTTP/?")", f.requestHeaders,
       f.requestBody.map { b in (b.size, { try b.load(maxBytes: $0) }) }, f.requestBodyTruncated ? rm("captureTruncated") : nil, f.transport.downstreamRequest, f.requestTrailers)
   }
-  static func response(_ f: Flow, boundary b: HTTPBound? = nil) -> String {
+  static func response(_ f: Flow, boundary b: MsgBound? = nil) -> String {
     if let b {
       guard let s = f.messages[b], let st = s.status else { return rm("boundaryUnavailable") }
       return render(s, "\(s.wireVersion?.rawValue ?? "HTTP/?") \(st)\(s.reason?.nilIfEmpty.map { " " + $0 } ?? "")")
@@ -151,13 +147,13 @@ enum RawMessage {
     return fmt("\(f.transport.upstreamResponse?.rawValue ?? "HTTP/?") \(st)\(f.statusReason?.nilIfEmpty.map { " " + $0 } ?? "")", f.responseHeaders,
       f.responseBody.map { b in (b.size, { try b.load(maxBytes: $0) }) }, f.responseBodyTruncated ? rm("captureTruncated") : nil, f.transport.upstreamResponse, f.responseTrailers)
   }
-  static func render(_ s: HTTPMessageSnapshot, _ start: String) -> String {
+  static func render(_ s: MsgSnap, _ start: String) -> String {
     let note: String? = switch s.bodyState {
     case .complete: nil case .pending: rm("bodyPending") case .truncated: rm("captureTruncated") case .incomplete: rm("bodyIncomplete") case .unavailable: rm("bodyUnavailable")
     }
     return fmt(start, s.headers, s.body.map { b in (b.count, { try b.load(maxBytes: $0) }) }, note, s.wireVersion, s.trailers)
   }
-  static func fmt(_ start: String, _ hs: [HdrField], _ body: (size: Int, load: (Int) throws -> (data: Data, isTruncated: Bool))?, _ note: String?, _ ver: HTTPWireVersion?, _ trls: [HdrField]) -> String {
+  static func fmt(_ start: String, _ hs: [Hdr], _ body: (size: Int, load: (Int) throws -> (data: Data, isTruncated: Bool))?, _ note: String?, _ ver: HTTPWireVersion?, _ trls: [Hdr]) -> String {
     var r = ([start] + hs.map { "\($0.name): \($0.value)" }).joined(separator: "\r\n") + "\r\n\r\n"
     if let body {
       do {
@@ -176,8 +172,8 @@ enum RawMessage {
   }
 }
 struct RawMessagePresentationKey: Equatable {
-  let id: Int, flags: [Bool], boundary: HTTPBound?, ver: HTTPWireVersion?, bState: HTTPBodyState?, tState: HTTPTransferState?, strs: [String?], hdrs: [[HdrField]], ints: [UInt64?]
-  init(flow f: Flow, isRequest rq: Bool, boundary b: HTTPBound? = nil) {
+  let id: Int, flags: [Bool], boundary: MsgBound?, ver: HTTPWireVersion?, bState: HTTPBodyState?, tState: HTTPTransferState?, strs: [String?], hdrs: [[Hdr]], ints: [UInt64?]
+  init(flow f: Flow, isRequest rq: Bool, boundary b: MsgBound? = nil) {
     (id, boundary) = (f.id, b)
     if let b {
       let s = f.messages[b]
@@ -202,7 +198,7 @@ enum ReplayEligibility {
     return isOnDisk(f.requestBody) ? .failure(.bodyOnDisk) : checkLegacy(f, limit: inlineLimit).map { _ in () }
   }
   static func isOnDisk(_ b: BodyRef?) -> Bool { switch b { case .file: true case .managed(let h): h.isOnDisk case .memory, nil: false } }
-  static func checkBoundary(_ m: HTTPMessageSnapshot, limit: Int) -> Result<HTTPBodySlice?, ReplayBlockReason> {
+  static func checkBoundary(_ m: MsgSnap, limit: Int) -> Result<HTTPBodySlice?, ReplayBlockReason> {
     if m.bodyState == .truncated { return .failure(.bodyTruncated) }
     if m.observedBytes > UInt64(limit) || (m.body?.count ?? 0) > limit { return .failure(.bodyTooLarge) }
     guard m.bodyState == .complete, m.transferState == .finished else { return .failure(.bodyIncomplete) }

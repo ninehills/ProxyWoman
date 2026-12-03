@@ -2,11 +2,9 @@ import AppKit
 import Foundation
 import Localization
 import Observation
-
 typealias TPErr = TrafficPolicyError
 private func ttr(_ k: String) -> String { tr("traffic.\(k)") }
 private func ttr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format("traffic.\(k)", arguments: a) }
-
 @MainActor @Observable final class TrafficToolsModel {
   private(set) var policy: TrafficPolicy
   @ObservationIgnored let io: (p: TrafficPolicyProvider, persist: @MainActor (TrafficPolicy) -> Void)
@@ -23,11 +21,9 @@ private func ttr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format
   func setConditionsEnabled(_ on: Bool) { apply { $0.conditions.enabled = on } }
   func setGlobalCondition(_ s: NetworkSelection?) { apply { $0.conditions.global = s } }
   static func kp(_ l: TPErr.List) -> WritableKeyPath<TrafficPolicy, [TrafficFilterEntry]>? { l == .allow ? \.allowEntries : l == .block ? \.blockEntries : nil }
-  @discardableResult func addAllow(host: String, port: Int?, syntax: PatternSyntax = .literal) -> Result<TrafficFilterEntry, TPErr> {
-    addEntry(.allow, host, .init(port: port), syntax)
-  }
+  @discardableResult func addAllow(host: String, port: Int?, syntax: PatternSyntax = .literal) -> Result<TrafficFilterEntry, TPErr> { addEntry(.allow, host, .init(port: port), syntax) }
   @discardableResult func addBlock(host: String, port: Int?, scheme: String?, method: String?, pathPrefix: String?, syntax: PatternSyntax = .literal) -> Result<TrafficFilterEntry, TPErr> {
-    addEntry(.block, host, .init(scheme: scheme?.trimmedLines.nilIfEmpty, port: port, method: method?.trimmedLines.nilIfEmpty, path: pathPrefix?.trimmedLines.nilIfEmpty.map(PathMatch.prefix) ?? .any), syntax)
+    addEntry(.block, host, .init(scheme: scheme?.trimNL.nilIfEmpty, port: port, method: method?.trimNL.nilIfEmpty, path: pathPrefix?.trimNL.nilIfEmpty.map(PathMatch.prefix) ?? .any), syntax)
   }
   func setEntrySyntax(_ id: UUID, list: TPErr.List, to syntax: PatternSyntax) -> TPErr? {
     guard let kp = Self.kp(list), let i = policy[keyPath: kp].idx(id) else { return .init(list: list, index: nil, code: .unsupportedField) }
@@ -60,21 +56,16 @@ private func ttr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format
   func removeHostCondition(_ id: UUID) { removeHostConditions([id]) }
   func removeHostConditions(_ ids: Set<UUID>) { apply { $0.conditions.hostRules.removeAll { ids.contains($0.id) } } }
   func clearHostConditions() { apply { $0.conditions.hostRules = [] } }
-  func setHostConditions(_ ids: Set<UUID>, enabled: Bool) {
-    apply { p in for i in p.conditions.hostRules.indices where ids.contains(p.conditions.hostRules[i].id) { p.conditions.hostRules[i].enabled = enabled } }
-  }
+  func setHostConditions(_ ids: Set<UUID>, enabled: Bool) { apply { p in for i in p.conditions.hostRules.indices where ids.contains(p.conditions.hostRules[i].id) { p.conditions.hostRules[i].enabled = enabled } } }
   var badges: [TrafficBadge] {
-    [
-      policy.noCaching ? .noCaching : nil,
-      policy.allowActive ? .allowList(policy.allowEntries.filter(\.enabled).count) : nil,
-      policy.blockActive ? .blockList(policy.blockEntries.filter(\.enabled).count) : nil,
-      policy.conditions.isActive ? .conditions(policy.conditions.global.map(TrafficPresentation.label(of:)) ?? TrafficPresentation.hostRulesLabel) : nil,
-    ].compactMap { $0 }
+    [policy.noCaching ? .noCaching : nil, policy.allowActive ? .allowList(policy.allowEntries.filter(\.enabled).count) : nil,
+     policy.blockActive ? .blockList(policy.blockEntries.filter(\.enabled).count) : nil,
+     policy.conditions.isActive ? .conditions(policy.conditions.global.map(TrafficPresentation.label(of:)) ?? TrafficPresentation.hostRulesLabel) : nil].compactMap { $0 }
   }
   var allowListIsInertHint: Bool { policy.allowEnabled && !policy.allowActive }
   func addEntry(_ list: TPErr.List, _ host: String, _ matcher: RuleMatcher, _ syntax: PatternSyntax) -> Result<TrafficFilterEntry, TPErr> {
     guard let kp = Self.kp(list) else { return .failure(.init(list: list, index: nil, code: .unsupportedField)) }
-    guard let pat = syntax == .literal ? HostPattern.normalizedUserPattern(host) : host.trimmedLines.nilIfEmpty else { return .failure(.init(list: list, index: policy[keyPath: kp].count, code: .invalidHostPattern)) }
+    guard let pat = syntax == .literal ? HostPattern.normalizedUserPattern(host) : host.trimNL.nilIfEmpty else { return .failure(.init(list: list, index: policy[keyPath: kp].count, code: .invalidHostPattern)) }
     var m = matcher
     (m.hostPattern, m.hostSyntax) = (pat, syntax)
     let e = TrafficFilterEntry(matcher: m)
@@ -101,19 +92,14 @@ enum TrafficPresentation {
     return ttr(k, p.downloadKbps ?? 0, p.uploadKbps ?? 0, p.latencyMs, p.lossPercent)
   }
   static func hostTitle(of m: RuleMatcher) -> String { tagged(m.hostPattern ?? "*", m.hostSyntax) }
-  static func pathTitle(of p: PathMatch) -> String {
-    switch p { case .any: ttr("field.any") case .prefix(let t), .exact(let t): t case .wildcard(let t): tagged(t, .wildcard) case .regex(let t): tagged(t, .regex) }
-  }
+  static func pathTitle(of p: PathMatch) -> String { switch p { case .any: ttr("field.any") case .prefix(let t), .exact(let t): t case .wildcard(let t): tagged(t, .wildcard) case .regex(let t): tagged(t, .regex) } }
   static func tagged(_ t: String, _ s: PatternSyntax) -> String { s == .literal ? t : rtr("summary.withSyntax", t, rtr(s == .wildcard ? "summary.syntaxWildcard" : "summary.syntaxRegex")) }
   static func provenanceLines(for t: TrafficToolsProvenance) -> [String] {
-    [
-      t.blockedByEntry != nil ? ttr("provenance.blocked") : nil,
-      t.noCaching ? ttr("provenance.noCaching") : nil,
-      t.networkCondition.map { tag in
-        let n = tag == "custom" ? ttr("provenance.customProfile") : tag.hasPrefix("preset.") ? (NetworkPreset(rawValue: String(tag.dropFirst(7))).map(title(of:)) ?? tag) : tag
-        return ttr("provenance.throttled", n)
-      },
-    ].compactMap { $0 }
+    let net = t.networkCondition.map { tag in
+      let n = tag == "custom" ? ttr("provenance.customProfile") : tag.hasPrefix("preset.") ? (NetworkPreset(rawValue: String(tag.dropFirst(7))).map(title(of:)) ?? tag) : tag
+      return ttr("provenance.throttled", n)
+    }
+    return [t.blockedByEntry != nil ? ttr("provenance.blocked") : nil, t.noCaching ? ttr("provenance.noCaching") : nil, net].compactMap { $0 }
   }
   static func label(of s: NetworkSelection) -> String { switch s { case .preset(let p): title(of: p) case .custom(let p): summary(of: p) } }
 }
@@ -138,20 +124,18 @@ enum TrafficToolsTab: String, CaseIterable, Identifiable {
 struct NetworkProfileDraft: Equatable {
   static let bandwidthRange = 1...1_000_000, latencyRange = 0...10_000, lossRange = 0.0...100.0
   var downloadText = "", uploadText = "", latencyText = "0", lossText = "0"
-  init(downloadText: String = "", uploadText: String = "", latencyText: String = "0", lossText: String = "0") {
-    (self.downloadText, self.uploadText, self.latencyText, self.lossText) = (downloadText, uploadText, latencyText, lossText)
-  }
+  init(downloadText: String = "", uploadText: String = "", latencyText: String = "0", lossText: String = "0") { (self.downloadText, self.uploadText, self.latencyText, self.lossText) = (downloadText, uploadText, latencyText, lossText) }
   init(_ p: NetworkProfile) {
     (downloadText, uploadText, latencyText) = (p.downloadKbps.map(String.init) ?? "", p.uploadKbps.map(String.init) ?? "", String(p.latencyMs))
     lossText = p.lossPercent == p.lossPercent.rounded() ? String(Int(p.lossPercent)) : String(p.lossPercent)
   }
   var profile: NetworkProfile? {
-    guard let dn = bw(downloadText), let up = bw(uploadText), let lat = Int(latencyText.trimmedLines), let lo = Double(lossText.trimmedLines.replacingOccurrences(of: ",", with: ".")), lo.isFinite else { return nil }
+    guard let dn = bw(downloadText), let up = bw(uploadText), let lat = Int(latencyText.trimNL), let lo = Double(lossText.trimNL.replacingOccurrences(of: ",", with: ".")), lo.isFinite else { return nil }
     return .init(downloadKbps: dn, uploadKbps: up, latencyMs: min(max(lat, 0), 10_000), lossPercent: min(max(lo, 0), 100))
   }
   var clamped: Self { profile.map(Self.init) ?? self }
   func bw(_ t: String) -> Int?? {
-    let s = t.trimmedLines
+    let s = t.trimNL
     return s.isEmpty ? .some(nil) : Int(s).map { .some(min(max($0, 1), 1_000_000)) }
   }
 }
@@ -166,7 +150,7 @@ struct ToolKeyPress: Equatable { var keyCode: UInt16, characters: String, modifi
   @discardableResult func handle(_ k: ToolKeyPress) -> Bool {
     let mods = k.modifiers.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
     let cmd: ToolTableCommand? = mods == .command
-      ? ((k.keyCode == 36 || k.keyCode == 76) ? .edit : (k.keyCode == 51 || k.keyCode == 117) ? .delete : k.characters.low == "n" ? .new : k.characters.low == "d" ? .duplicate : nil)
+      ? ((k.keyCode == 36 || k.keyCode == 76) ? .edit : (k.keyCode == 51 || k.keyCode == 117) ? .delete : k.characters.lc == "n" ? .new : k.characters.lc == "d" ? .duplicate : nil)
       : (mods.isEmpty && k.keyCode == 49 ? .toggleEnabled : nil)
     let act: (@MainActor () -> Void)? = switch cmd { case .new: new case .edit: edit case .delete: delete case .duplicate: duplicate case .toggleEnabled: toggleEnabled case nil: nil }
     guard let act else { return false }
@@ -175,15 +159,11 @@ struct ToolKeyPress: Equatable { var keyCode: UInt16, characters: String, modifi
   }
 }
 enum ToolShortcutLegend {
-  static func text(for cmds: [ToolTableCommand]) -> String {
-    ToolTableCommand.allCases.filter(cmds.contains).map { tr("toolWindow.legend.entry", $0.title, $0.shortcutText) }.joined(separator: tr("toolWindow.legend.separator"))
-  }
+  static func text(for cmds: [ToolTableCommand]) -> String { ToolTableCommand.allCases.filter(cmds.contains).map { tr("toolWindow.legend.entry", $0.title, $0.shortcutText) }.joined(separator: tr("toolWindow.legend.separator")) }
 }
 enum ToolSelectionToggle { static func targetEnabled(for s: [Bool]) -> Bool? { s.isEmpty ? nil : !s.allSatisfy { $0 } } }
 struct ToolListFilter: Equatable {
   var onlyEnabled = false, query = ""
-  var isActive: Bool { onlyEnabled || !query.trimmedLines.isEmpty }
-  func includes(enabled: Bool, fields: [String]) -> Bool {
-    (!onlyEnabled || enabled) && (query.trimmedLines.isEmpty || fields.contains { $0.range(of: query.trimmedLines, options: [.caseInsensitive, .diacriticInsensitive]) != nil })
-  }
+  var isActive: Bool { onlyEnabled || !query.trimNL.isEmpty }
+  func includes(enabled: Bool, fields: [String]) -> Bool { (!onlyEnabled || enabled) && (query.trimNL.isEmpty || fields.contains { $0.range(of: query.trimNL, options: [.caseInsensitive, .diacriticInsensitive]) != nil }) }
 }

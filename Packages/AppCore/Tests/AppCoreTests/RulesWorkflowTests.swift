@@ -90,12 +90,14 @@ import Testing
     ses.discard()
 
     let mcpEd = makeModel(), ad = MCPRulesAdapter(editor: mcpEd, globalSwitchOn: { true })
-    guard case .saved(let id, let en, _) = await ad.create(.init(name: "Mark", match: ["host": .string("a.test")], action: ["type": .string("mark"), "color": .string("#FFEC1A4D")]), enable: false) else { return fail("create") }
+    let cSpec = MCPRuleSpec(name: "Mark", match: ["host": .string("a.test")], action: ["type": .string("mark"), "color": .string("#FFEC1A4D")])
+    guard case .saved(let id, let en, _) = await ad.create(cSpec, enable: false) else { return fail("create") }
     let mActs: [[String: MCPVal]] = [
       ["type": .string("modify_url"), "mode": .string("append"), "replacement": .string("?x=1")],
       ["type": .string("edit_headers"), "direction": .string("request"), "operations": .array([.object(["op": .string("set"), "name": .string("X-M"), "value": .string("1")])])],
     ]
-    guard case .saved(let mid, _, _) = await ad.create(.init(name: "Multi", match: nil, action: nil, actions: mActs, conditions: .init(mode: "all", rows: [.init(field: "host", name: nil, op: "equals", value: "b.test", caseSensitive: false)])), enable: true) else { return fail("multi") }
+    let mCond = MCPConditionsSpec(mode: "all", rows: [.init(field: "host", name: nil, op: "equals", value: "b.test", caseSensitive: false)])
+    guard case .saved(let mid, _, _) = await ad.create(.init(name: "Multi", match: nil, action: nil, actions: mActs, conditions: mCond), enable: true) else { return fail("multi") }
     let lOn = await ad.list(includeDisabled: false).rules.count, lAll = await ad.list(includeDisabled: true).rules.count
     guard case .saved(_, let nowOn, _) = await ad.update(id: id, .init(name: "Ren", match: nil, action: nil), enable: true, allowEnabledRule: false) else { return fail("upd") }
     let refEn = await ad.update(id: id, .init(name: "X", match: nil, action: nil), enable: nil, allowEnabledRule: false)

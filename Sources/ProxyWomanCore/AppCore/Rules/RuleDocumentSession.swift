@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-
 enum RuleDocumentField: Hashable { case name, group, conditions, conditionRow(UUID), occurrence, actions, action(UUID, ActField) }
 enum RuleDocumentConfirmation {
   case everySessionFinal
@@ -178,18 +177,13 @@ struct RuleDocument: Equatable, Identifiable {
     (x.enabled, x.order, x.groupID) = (true, 0, nil)
     return x
   }
-  func openRule(_ id: UUID) {
+  func rec(_ f: () -> Void) {
     reconcile()
-    if document?.id != id, m.rule(id) != nil { req(.rule(id)) }
+    f()
   }
-  func openNew(inGroup g: UUID?) {
-    reconcile()
-    req(.new(inGroup: g))
-  }
-  func openSeed(_ d: RuleEditorDraft) {
-    reconcile()
-    req(.seed(d))
-  }
+  func openRule(_ id: UUID) { rec { if document?.id != id, m.rule(id) != nil { req(.rule(id)) } } }
+  func openNew(inGroup g: UUID?) { rec { req(.new(inGroup: g)) } }
+  func openSeed(_ d: RuleEditorDraft) { rec { req(.seed(d)) } }
   func req(_ t: PendingSwitch) {
     guard !isBusy else { return discardSeed(t) }
     if document != nil, isDirty {
@@ -210,7 +204,10 @@ struct RuleDocument: Equatable, Identifiable {
   }
   func perform(_ t: PendingSwitch) {
     guard !isBusy else { return }
-    if case .rule(let id) = t, m.rule(id) == nil { return (pendingSwitch = nil) }
+    if case .rule(let id) = t, m.rule(id) == nil {
+      pendingSwitch = nil
+      return
+    }
     close()
     switch t {
     case .rule(let id): if let r = m.rule(id) { loadRule(r) }
@@ -240,14 +237,13 @@ struct RuleDocument: Equatable, Identifiable {
     }
   }
   func discardSeed(_ t: PendingSwitch) {
-    guard case .seed(let d) = t, let a = d.mockAsset, !io.imports.contains(a.id),
-      !m.rules.referencedAssetIDs.contains(a.id), document?.actions.contains(where: { $0.file.asset?.id == a.id }) != true else { return }
+    guard case .seed(let d) = t, let a = d.mockAsset, !io.imports.contains(a.id), !m.rules.referencedAssetIDs.contains(a.id), document?.actions.contains(where: { $0.file.asset?.id == a.id }) != true else { return }
     scheduleDiscard([a.id])
   }
   func closeDecision() -> CloseDecision {
     reconcile()
     guard var cur = document, isDirty else { return .closeNow }
-    if cur.name.trimmedLines.isEmpty { cur.name = RuleEditorWindowPresentation.autoName() }
+    if cur.name.trimNL.isEmpty { cur.name = RuleEditorWindowPresentation.autoName() }
     return cur.validate(limits: m.limits).rule == nil ? .askDiscardOnly : .askSave(name: cur.name)
   }
   func discard() { if !isBusy { close() } }
@@ -266,7 +262,8 @@ struct RuleDocument: Equatable, Identifiable {
     }
     guard let saved = m.rule(cur.id) else {
       if !m.hasGroup(cur.groupID) { cur.groupID = nil }
-      return ((isNew, baseline, io.baseRule, document) = (true, nil, nil, cur))
+      (isNew, baseline, io.baseRule, document) = (true, nil, nil, cur)
+      return
     }
     guard var base = baseline, var old = io.baseRule else { return }
     if saved.enabled != old.enabled { (cur.enabled, base.enabled, old.enabled) = (saved.enabled, saved.enabled, saved.enabled) }
@@ -278,14 +275,8 @@ struct RuleDocument: Equatable, Identifiable {
     if !m.hasGroup(cur.groupID) { cur.groupID = saved.groupID }
     (document, baseline, io.baseRule) = (cur, base, old)
   }
-  func keepMyVersion() {
-    reconcile()
-    if let id = document?.id, let s = m.rule(id) { io.baseRule = s }
-  }
-  func reloadSaved() {
-    reconcile()
-    if let id = document?.id, let s = m.rule(id) { loadRule(s) }
-  }
+  func keepMyVersion() { rec { if let id = document?.id, let s = m.rule(id) { io.baseRule = s } } }
+  func reloadSaved() { rec { if let id = document?.id, let s = m.rule(id) { loadRule(s) } } }
   func update(_ edit: (inout RuleDocument) -> Void) {
     reconcile()
     guard !isBusy, var ch = document else { return }
@@ -300,9 +291,12 @@ struct RuleDocument: Equatable, Identifiable {
     guard !isBusy, importState != .importing else { return .busy }
     guard var sv = document else { return .invalid }
     if hasExternalChange { return .failed(.conflict) }
-    if sv.name.trimmedLines.isEmpty { sv.name = RuleEditorWindowPresentation.autoName() }
+    if sv.name.trimNL.isEmpty { sv.name = RuleEditorWindowPresentation.autoName() }
     let v = sv.validate(limits: m.limits)
-    guard var r = v.rule else { return (validation = v, .invalid).1 }
+    guard var r = v.rule else {
+      validation = v
+      return .invalid
+    }
     if validation != nil { validation = v }
     if !confirmed, !v.confirmations.isEmpty { return .needsConfirmation(v.confirmations) }
     if isNew {
@@ -326,15 +320,15 @@ struct RuleDocument: Equatable, Identifiable {
     scheduleDiscard(unused)
     return .saved
   }
-  @discardableResult func runImp<T>(
-    _ id: UUID, work: () async throws -> T, onErr: (any Error) -> RulesEditorModel.ImportState,
-    onStale: (T) -> Void = { _ in }, apply: (T, inout ActDraft, inout RuleDocument) -> Void
-  ) async -> Bool {
+  @discardableResult func runImp<T>(_ id: UUID, work: () async throws -> T, onErr: (any Error) -> RulesEditorModel.ImportState, onStale: (T) -> Void = { _ in }, apply: (T, inout ActDraft, inout RuleDocument) -> Void) async -> Bool {
     reconcile()
     guard let docID = document?.id, document?.actions.idx(id) != nil, !isBusy, importState != .importing else { return false }
     importState = .importing
     let val: T
-    do { val = try await work() } catch { return (importState = onErr(error), false).1 }
+    do { val = try await work() } catch {
+      importState = onErr(error)
+      return false
+    }
     guard document?.id == docID, var ch = document, let i = ch.actions.idx(id) else {
       importState = .idle
       onStale(val)

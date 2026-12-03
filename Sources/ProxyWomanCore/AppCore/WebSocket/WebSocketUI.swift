@@ -1,15 +1,14 @@
 import Foundation
 import Observation
-
 @MainActor @Observable final class WebSocketViewModel {
   struct IO {
     var loads = 0, followScan = false, cancelled = false, loadSer: UInt64 = 0, selSer: UInt64 = 0
     var pageStart: UInt64? = nil, updTask: Task<Void, Never>? = nil, pageTask: Task<Void, Never>? = nil, prepTask: Task<Void, Never>? = nil
   }
-  let token: WebSocketSessionToken
+  let token: WSToken
   let store: FlowStore
-  private(set) var page: [WebSocketEventMetadata] = []
-  private(set) var summary: WebSocketSummary?
+  private(set) var page: [WSMeta] = []
+  private(set) var summary: WSSum?
   private(set) var selectedID: UInt64?
   private(set) var prepared: WebSocketPreparedPayload?
   private(set) var unavailable = false
@@ -29,17 +28,17 @@ import Observation
   private(set) var generation: UInt64 = 0
   private(set) var revision: UInt64 = 0
   private(set) var nextCursor: UInt64?
-  private(set) var directions: Set<WebSocketDirection> = [.clientToServer, .serverToClient]
+  private(set) var directions: Set<WSDir> = [.clientToServer, .serverToClient]
   private(set) var kinds: Set<WebSocketEventKind> = [.text, .binary, .ping, .pong, .close, .opaqueFrame, .diagnostic]
-  private(set) var payloadKind: WebSocketPayloadKind = .application
+  private(set) var payloadKind: WSKind = .application
   private(set) var attemptBinaryUTF8 = false
-  var selectedEvent: WebSocketEventMetadata? { page.first { $0.id == selectedID } }
+  var selectedEvent: WSMeta? { page.first { $0.id == selectedID } }
   var isCancelled: Bool { io.cancelled }
   var performedLoads: Int { io.loads }
   @ObservationIgnored var beforePreparation: (@Sendable () async -> Void)?
   @ObservationIgnored var beforeFollowYield: (@Sendable () async -> Void)?
   @ObservationIgnored var io = IO()
-  init(store: FlowStore, hub: WebSocketInvalidationHub, token: WebSocketSessionToken) {
+  init(store: FlowStore, hub: WebSocketInvalidationHub, token: WSToken) {
     (self.store, self.token) = (store, token)
     let upds = hub.updates()
     io.updTask = Task { [weak self] in
@@ -73,7 +72,7 @@ import Observation
     let flw = autoFollow && after == nil
     if flw { io.followScan = true }
     defer { if flw, ser == io.loadSer { io.followScan = false } }
-    var (rs, cur, anchor, atStart): ([WebSocketEventMetadata], UInt64?, WebSocketPage?, Bool) = ([], flw ? nil : after, nil, false)
+    var (rs, cur, anchor, atStart): ([WSMeta], UInt64?, WebSocketPage?, Bool) = ([], flw ? nil : after, nil, false)
     while true {
       guard !io.cancelled, !Task.isCancelled, ser == io.loadSer else { return }
       let snap = flw ? store.webSocketPage(token: token, before: cur, limit: 200) : store.webSocketPage(token: token, after: cur, limit: 200 - rs.count)
@@ -105,8 +104,14 @@ import Observation
       }
     }
   }
-  func select(eventID id: UInt64?) { (selectedID = id, prepSel()).1 }
-  func setPayload(kind k: WebSocketPayloadKind, attemptBinaryUTF8 a: Bool) { ((payloadKind, attemptBinaryUTF8) = (k, a), prepSel()).1 }
+  func select(eventID id: UInt64?) {
+    selectedID = id
+    prepSel()
+  }
+  func setPayload(kind k: WSKind, attemptBinaryUTF8 a: Bool) {
+    (payloadKind, attemptBinaryUTF8) = (k, a)
+    prepSel()
+  }
   func prepSel() {
     io.selSer &+= 1
     let ser = io.selSer
@@ -115,20 +120,24 @@ import Observation
     guard let row = selectedEvent else { return }
     let kind = payloadKind
     guard let snap = store.webSocketPayloadChunk(token: token, eventID: row.id, kind: kind, offset: 0, maxBytes: 262_144, expectedRevision: row.revision) else {
-      return ((pending, unavailable) = (!row.isCaptureTerminal, row.isCaptureTerminal))
+      (pending, unavailable) = (!row.isCaptureTerminal, row.isCaptureTerminal)
+      return
     }
     let (att, hook) = (attemptBinaryUTF8, beforePreparation)
     io.prepTask = Task { [weak self] in
       await hook?()
       let v = await WebSocketPreparedPayload.prepare(snapshot: snap, event: row, kind: kind, attemptBinaryUTF8: att)
       guard !Task.isCancelled, let self, !self.io.cancelled, self.io.selSer == ser, self.selectedID == row.id, self.payloadKind == kind else { return }
-      guard self.store.webSocketPayloadChunk(token: self.token, eventID: row.id, kind: kind, offset: 0, maxBytes: 0, expectedRevision: row.revision) != nil else { return (self.unavailable = true) }
+      guard self.store.webSocketPayloadChunk(token: self.token, eventID: row.id, kind: kind, offset: 0, maxBytes: 0, expectedRevision: row.revision) != nil else {
+        self.unavailable = true
+        return
+      }
       self.prepared = v
     }
   }
   func waitForPreparation() async { await io.prepTask?.value }
   func userDidScroll() { autoFollow = false }
-  func setFilters(directions d: Set<WebSocketDirection>, kinds k: Set<WebSocketEventKind>) {
+  func setFilters(directions d: Set<WSDir>, kinds k: Set<WebSocketEventKind>) {
     io.prepTask?.cancel()
     (directions, kinds, io.pageStart, prepared) = (d, k, nil, nil)
   }
@@ -190,7 +199,7 @@ import Observation
 }
 @MainActor @Observable final class WebSocketDetailModelSlot {
   private(set) var model: WebSocketViewModel?
-  @discardableResult func activate(store: FlowStore, hub: WebSocketInvalidationHub, token: WebSocketSessionToken) -> WebSocketViewModel {
+  @discardableResult func activate(store: FlowStore, hub: WebSocketInvalidationHub, token: WSToken) -> WebSocketViewModel {
     if let model, !model.isCancelled, model.token == token { return model }
     model?.cancel()
     let fresh = WebSocketViewModel(store: store, hub: hub, token: token)

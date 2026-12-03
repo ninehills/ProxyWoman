@@ -1,12 +1,10 @@
 import Foundation
 import MCPWire
 import Observation
-
 typealias MCPVal = JSONValue
 typealias MCPIss = MCPRuleIssue
 typealias MCPOut = MCPRuleWriteOutcome
 typealias MCPSum = MCPRuleActionSummary
-
 @MainActor @Observable final class MCPActivityModel {
   private(set) var entries: [MCPAuditEntry]
   @ObservationIgnored let log: MCPAuditLog
@@ -16,7 +14,10 @@ typealias MCPSum = MCPRuleActionSummary
     entries = log.snapshot()
     for await _ in ch { entries = log.snapshot() }
   }
-  func clear() { (log.clear(), entries = log.snapshot()).1 }
+  func clear() {
+    log.clear()
+    entries = log.snapshot()
+  }
 }
 enum MCPConfigSnippets {
   enum Client: String, CaseIterable { case claudeDesktop, claudeCode, cursor }
@@ -80,9 +81,7 @@ enum MCPPresentation {
     return Self.map(await editor.setEnabledExternal(id: id, enabled: on))
   }
   static func inv(_ f: String, _ i: String) -> MCPOut { .invalid([.init(field: f, issue: i)]) }
-  static func conflict(_ s: MCPRuleSpec) -> MCPOut? {
-    s.conditions != nil && s.match != nil ? inv("conditions", "conflicts_with_match") : s.actions != nil && s.action != nil ? inv("actions", "conflicts_with_action") : nil
-  }
+  static func conflict(_ s: MCPRuleSpec) -> MCPOut? { s.conditions != nil && s.match != nil ? inv("conditions", "conflicts_with_match") : s.actions != nil && s.action != nil ? inv("actions", "conflicts_with_action") : nil }
   static func jo(_ ps: (String, Any?)...) -> MCPVal {
     .object(Dictionary(uniqueKeysWithValues: ps.compactMap { k, v in
       let j: MCPVal? = switch v { case let s as String: .string(s) case let b as Bool: .bool(b) case let i as Int: .int(i) case let a as [MCPVal]: .array(a) case let x as MCPVal: x default: nil }
@@ -99,7 +98,7 @@ enum MCPPresentation {
     let lim = editor.limits
     var iss: [MCPIss] = []
     if let els, els.isEmpty || els.count > lim.ruleActions { return Self.inv("actions", els.isEmpty ? "no_actions" : "too_many_actions") }
-    if name.trimmed.isEmpty { iss.append(.init(field: "name", issue: "required")) }
+    if name.trim.isEmpty { iss.append(.init(field: "name", issue: "required")) }
     else if Self.probeErr(Rule(id: id, name: name, enabled: false, order: 0, matcher: .init(), annotation: .hide), lim) != nil { iss.append(.init(field: "name", issue: "fieldTooLong")) }
     let (occ, dm) = (ex?.conditions.occurrence ?? .any, ex?.conditions.mode ?? .all)
     let exp = s.conditions.flatMap { Self.group(of: $0, occ: occ, defMode: dm, lim: lim, issues: &iss) }
@@ -153,9 +152,7 @@ enum MCPPresentation {
   static func rejectsStatus(_ k: ActKind) -> Bool {
     switch k { case .mark, .comment, .hide, .rewriteStatus: false case .editHeaders(let d, _), .rewriteBody(let d, _), .breakpoint(let d, _), .editCookies(let d, _): d == .request default: true }
   }
-  static func isRO(_ k: ActKind) -> Bool {
-    switch k { case .delay, .returnHandwritten, .returnPreset, .closeConnection, .returnConnectTunnel, .noDecrypt, .magicString: true default: false }
-  }
+  static func isRO(_ k: ActKind) -> Bool { switch k { case .delay, .returnHandwritten, .returnPreset, .closeConnection, .returnConnectTunnel, .noDecrypt, .magicString: true default: false } }
   static func member(of c: RuleValidationError.Code) -> String { [.conditionNameRequired, .unexpectedConditionName, .invalidConditionName].contains(c) ? "name" : c == .invalidOperator ? "op" : "value" }
   static func issues(of e: RuleValidationError, single: Bool = false) -> [MCPIss] {
     let f = switch e.field {
@@ -218,8 +215,8 @@ enum MCPPresentation {
     switch type {
     case "map_remote":
       var (d, same) = dr(.mapRemote)
-      pick("target_scheme", { RuleTargetScheme(rawValue: $0.low) }) { d.remote.targetScheme = $0 }
-      ss("target_host") { d.remote.targetHost = $0.trimmed }
+      pick("target_scheme", { RuleTargetScheme(rawValue: $0.lc) }) { d.remote.targetScheme = $0 }
+      ss("target_host") { d.remote.targetHost = $0.trim }
       if let v = act["target_port"]?.intValue { d.remote.targetPort = String(v) } else if !same { d.remote.targetPort = String(HTTPAuthority.defaultPort(scheme: d.remote.targetScheme.rawValue)) }
       ss("path") { (d.remote.pathChoice, d.remote.replacementPath) = $0.isEmpty ? (.preserve, "") : (.replace, $0) }
       bb("preserve_credentials") { d.remote.preserveCredentials = $0 }
@@ -253,15 +250,15 @@ enum MCPPresentation {
       bb("include_local_responses") { d.status.includeLocalResponses = $0 }
       return fin(d) { _ in "status" }
     case "mark":
-      var (d, _) = dr(.mark)
-      if ex == nil { d.mark.background = MarkPalette.presets[0].lightHex }
-      ss("color") { v in d.mark.background = MarkPalette.presets.first { $0.name.rawValue == v.low }?.lightHex ?? v }
+      var (d, same) = dr(.mark)
+      if !same { d.mark.background = MarkPalette.presets[0].lightHex }
+      ss("color") { v in d.mark.background = MarkPalette.presets.first { $0.name.rawValue == v.lc }?.lightHex ?? v }
       ss("text") { d.mark.text = $0 }
       ss("text_color") { d.mark.foreground = $0.nilIfEmpty }
       return fin(d) { $0 == .markColor ? "color" : $0 == .markForeground ? "text_color" : "text" }
     case "comment":
-      var (d, _) = dr(.comment)
-      if ex == nil { d.comment.caseSensitive = true }
+      var (d, same) = dr(.comment)
+      if !same { d.comment.caseSensitive = true }
       pick("mode", { cModes[$0] }) { d.comment.mode = $0 }
       ss("text") { d.comment.text = $0 }
       ss("replace") { d.comment.replacement = $0 }
@@ -295,7 +292,7 @@ enum MCPPresentation {
   static func unpackMatch(_ r: Rule?) -> MatchState {
     let ld: (RuleMatcher, CMode)? = switch r?.oldEditorForm { case .legacy(let s): (s.matcher, s.mode) case .annotation(let a): (a.matcher, a.mode) case nil: nil }
     guard let (m, mode) = ld else { return MatchState() }
-    let sc = m.scheme?.low
+    let sc = m.scheme?.lc
     var st = MatchState(
       scheme: sc == "http" || sc == "https" ? sc : nil, syntax: m.hostSyntax, host: m.hostPattern ?? "",
       method: m.method ?? "", port: m.port, low: m.statusRange?.lowerBound, high: m.statusRange?.upperBound, mode: mode)
@@ -320,7 +317,7 @@ enum MCPPresentation {
     if let raw {
       func s(_ k: String) -> String? { raw[k]?.stringValue }
       func pick<T>(_ k: String, _ f: (String) -> T?, _ set: (T) -> Void) { if let v = s(k) { if let x = f(v) { set(x) } else { bad(k) } } }
-      pick("scheme", { (v: String) -> String?? in v.low == "any" ? .some(nil) : (v.low == "http" || v.low == "https" ? .some(v.low) : nil) }) { st.scheme = $0 }
+      pick("scheme", { (v: String) -> String?? in v.lc == "any" ? .some(nil) : (v.lc == "http" || v.lc == "https" ? .some(v.lc) : nil) }) { st.scheme = $0 }
       if let v = s("host") { st.host = v }
       if let v = raw["port"]?.intValue { st.port = v }
       if let v = s("method") { st.method = v }
@@ -333,18 +330,19 @@ enum MCPPresentation {
       if let v = raw["status_max"]?.intValue { st.high = v }
       pick("mode", CMode.init) { st.mode = $0 }
     }
-    func chk(_ f: String, _ m: RuleMatcher) {
-      do { try m.validate(limits: lim) } catch let e as RuleValidationError { bad(f, DraftIss(e).rawValue) } catch { bad(f, "headerInvalid") }
-    }
-    let th = st.host.trimmed
-    var m = RuleMatcher(scheme: st.scheme, hostPattern: th.nilIfEmpty, port: st.port, method: st.method.trimmed.nilIfEmpty, hostSyntax: th.isEmpty ? .literal : st.syntax)
+    func chk(_ f: String, _ m: RuleMatcher) { do { try m.validate(limits: lim) } catch let e as RuleValidationError { bad(f, DraftIss(e).rawValue) } catch { bad(f, "headerInvalid") } }
+    let th = st.host.trim
+    var m = RuleMatcher(scheme: st.scheme, hostPattern: th.nilIfEmpty, port: st.port, method: st.method.trim.nilIfEmpty, hostSyntax: th.isEmpty ? .literal : st.syntax)
     chk("host", .init(hostPattern: m.hostPattern, hostSyntax: m.hostSyntax))
     if let p = st.port { chk("port", .init(port: p)) }
     chk("method", .init(method: m.method))
     m.path = st.path.isEmpty ? .any : st.syntax == .wildcard ? .wildcard(st.path) : st.syntax == .regex ? .regex(st.path) : st.pathPre ? .prefix(st.path) : .exact(st.path)
     chk("path", .init(path: m.path))
     if let lo = st.low, let hi = st.high {
-      if lo > hi { bad("status_range", "invalidStatusRange") } else { (m.statusRange, _) = (lo...hi, chk("status_range", .init(statusRange: lo...hi))) }
+      if lo > hi { bad("status_range", "invalidStatusRange") } else {
+        m.statusRange = lo...hi
+        chk("status_range", .init(statusRange: lo...hi))
+      }
     } else if st.low != nil || st.high != nil { bad("status_range", "required") }
     if st.mixed { bad("path", "mixedSyntax") }
     return issues.count == b0 ? (m, st.mode) : nil

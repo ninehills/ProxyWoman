@@ -1,5 +1,4 @@
 import Foundation
-
 enum HandwrittenCounter {
   static func bytes(_ t: String) -> Int { t.utf8.count }
   static func isOver(_ t: String, limit l: Int) -> Bool { t.utf8.count > l }
@@ -18,15 +17,11 @@ struct ActionMenuSection: Equatable, Identifiable {
 enum ActionMenuPresentation {
   static let defaultNewType = ActType.mark
   static let rawGroups: [[ActType]] = [
-    [.mark], [.modifyURL, .modifyQuery, .rewriteStatus], [.rewriteRequestBody, .rewriteResponseBody],
-    [.editRequestHeaders, .editResponseHeaders], [.editRequestCookies, .editResponseCookies],
-    [.requestBreakpoint, .responseBreakpoint], [.returnFile, .returnHandwritten, .returnPreset, .returnConnectTunnel],
-    [.hide, .noDecrypt], [.closeConnectionGraceful, .closeConnectionReset], [.delay], [.comment], [.magicString],
+    [.mark], [.modifyURL, .modifyQuery, .rewriteStatus], [.rewriteRequestBody, .rewriteResponseBody], [.editRequestHeaders, .editResponseHeaders], [.editRequestCookies, .editResponseCookies],
+    [.requestBreakpoint, .responseBreakpoint], [.returnFile, .returnHandwritten, .returnPreset, .returnConnectTunnel], [.hide, .noDecrypt], [.closeConnectionGraceful, .closeConnectionReset], [.delay], [.comment], [.magicString],
   ]
   static func sections(availability av: (ActType) -> ActType.Availability) -> [ActionMenuSection] {
-    rawGroups.enumerated().map { i, g in
-      .init(index: i, items: g.map { t in .init(type: t, direction: t.direction, reason: { if case .unavailable(let x) = av(t) { x } else { nil } }()) })
-    }
+    rawGroups.enumerated().map { i, g in .init(index: i, items: g.map { t in .init(type: t, direction: t.direction, reason: { if case .unavailable(let x) = av(t) { x } else { nil } }()) }) }
   }
 }
 enum RuleBuilderPresentation {
@@ -54,11 +49,9 @@ struct ActionEditorDescriptor: Equatable {
   var modes: [ActionModeItem], selectedMode, selectedLanguage, legacyNoteKey: String?
   var find: ActionFindControl, value: ActionValueControl, languages: [BodyEditorLanguage], maxValueCharacters: Int?
   var presetGroups: [[PredefinedResponseItem]], showsPresetLocation, showsPresetChallenge, showsPresetBody, showsMarkText: Bool
-  var backgroundChoices, foregroundChoices: [MarkColorChoice]
-  var showsBodyScope, showsStreamJSONPath, showsIncludeLocalResponses, showsURLPreserveCredentials: Bool
-  let magicPath: String?
+  var backgroundChoices, foregroundChoices: [MarkColorChoice], showsBodyScope, showsStreamJSONPath, showsIncludeLocalResponses, showsURLPreserveCredentials: Bool
+  let magicPath: String?, hint: String
   var offersReturnFile: Bool { magicPath.map { ActDraft.isExistingRegularFile(atPath: $0) } ?? false }
-  var hint: String
   var showsValue: Bool { value != .none }
   static let presets: [PresetResponse.Preset] = [
     .emptyHTML200, .gif200, .transparentPixel200, .noContent204, .found302, .seeOther303, .notModified304, .temporaryRedirect307,
@@ -160,12 +153,12 @@ extension ActionDraft {
     return if case .success(let k) = MagicStringAction.resolve(magicText) { k.isIntrinsicallyFinal } else { false }
   }
   mutating func setEditorLanguage(_ id: String) { body.editorLanguage = id == "plaintext" ? nil : id }
-  var isLocalFilePathText: Bool { if type == .magicString, case .failure(.localFilePath) = MagicStringAction.resolve(magicText.trimmedLines) { true } else { false } }
+  var isLocalFilePathText: Bool { if type == .magicString, case .failure(.localFilePath) = MagicStringAction.resolve(magicText.trimNL) { true } else { false } }
   func magicStringFileURL(fileManager fm: FileManager = .default) -> URL? {
     guard isLocalFilePathText, let p = magicStringExpandedPath, Self.isExistingRegularFile(atPath: p, fileManager: fm) else { return nil }
     return URL(fileURLWithPath: p)
   }
-  var magicStringExpandedPath: String? { type == .magicString ? (magicText.trimmedLines as NSString).expandingTildeInPath : nil }
+  var magicStringExpandedPath: String? { type == .magicString ? (magicText.trimNL as NSString).expandingTildeInPath : nil }
   static func isExistingRegularFile(atPath p: String, fileManager fm: FileManager = .default) -> Bool {
     var isDir: ObjCBool = false
     return fm.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue

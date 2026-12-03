@@ -1,16 +1,11 @@
 import Foundation
 import Observation
-
 struct BreakpointTicketToken: Hashable { var id: UUID, generation, revision: UInt64 }
 enum BreakpointTicketPhase: String { case pausedHeaders, collectingBody, pausedBody, forwarding, ended }
 struct BreakpointTicketSnapshot: Identifiable, Equatable {
-  var token: BPTok
-  var flowID: Int?
-  var direction: MsgDir, originalHead, effectiveHead: MsgHead, isLocalRoute, isCompose: Bool
+  var token: BPTok, flowID: Int?, direction: MsgDir, originalHead, effectiveHead: MsgHead, isLocalRoute, isCompose: Bool
   var mode: BreakpointPauseMode, phase: BreakpointTicketPhase, matchedAt, deadline: Date
-  var matchedRuleIDs: [UUID], matchedRuleCount: Int
-  var bodyLength: Int64?
-  var bodyTooLargeToCollect: Bool
+  var matchedRuleIDs: [UUID], matchedRuleCount: Int, bodyLength: Int64?, bodyTooLargeToCollect: Bool
   var id: UUID { token.id }
   var requestTarget: MsgTarget? { if case .request(let t, _) = effectiveHead { t } else { nil } }
   var status: Int? { if case .response(let s, _, _) = effectiveHead { s } else { nil } }
@@ -70,9 +65,7 @@ enum HTTPBoundarySelection: String, CaseIterable, Identifiable {
 }
 enum BreakpointBodyContent: Equatable {
   case streaming, collecting, tooLargeToCollect, loading, text, readOnlyText(truncated: Bool), hex(Data, truncated: Bool), budgetExhausted, loadFailed
-  var messageKey: String? {
-    switch self { case .text: nil case .readOnlyText: "breakpoints.body.readOnlyTooLarge" case .hex: "breakpoints.body.hexReadOnly" default: "breakpoints.body.\(self)" }
-  }
+  var messageKey: String? { switch self { case .text: nil case .readOnlyText: "breakpoints.body.readOnlyTooLarge" case .hex: "breakpoints.body.hexReadOnly" default: "breakpoints.body.\(self)" } }
 }
 enum BreakpointEditorField: Hashable { case method, url, status, reason, headers, body, message, header(UUID) }
 enum BreakpointEditIssue: String, CaseIterable {
@@ -160,14 +153,17 @@ enum BreakpointEditIssue: String, CaseIterable {
   }
   func continueCommand() -> BreakpointClientCommand? {
     fieldErrors = [:]
-    func fail(_ f: BreakpointEditorField, _ i: BreakpointEditIssue) -> BreakpointClientCommand? { (fieldErrors[f] = i, nil).1 }
+    func fail(_ f: BreakpointEditorField, _ i: BreakpointEditIssue) -> BreakpointClientCommand? {
+      fieldErrors[f] = i
+      return nil
+    }
     let fs = headFields(), head: MsgHead
     switch ticket.effectiveHead {
     case .request(let p, _):
-      guard let t = canEditTarget ? BreakpointURL.parse(url, method: method.trimmed) : p else { return fail(.url, .invalidURL) }
+      guard let t = canEditTarget ? BreakpointURL.parse(url, method: method.trim) : p else { return fail(.url, .invalidURL) }
       head = .request(t, headers: fs)
     case .response:
-      guard let c = Int(status.trimmed) else { return fail(.status, .invalidStatus) }
+      guard let c = Int(status.trim) else { return fail(.status, .invalidStatus) }
       head = .response(status: c, reason: reason.nilIfEmpty, headers: fs)
     }
     var (repl, ch) = (BreakpointBodyReplacement.unchanged, BodyEncodingChoice.unchanged)
@@ -195,7 +191,10 @@ enum BreakpointEditIssue: String, CaseIterable {
   func markRejected() { fieldErrors = [.message: .rejected] }
   func performLoad() async {
     let want = Int(min(max(0, ticket.bodyLength ?? 0), Int64(st.budget.perEditorBytes)))
-    guard let res = st.budget.reserve(bytes: want) else { return (body = .budgetExhausted) }
+    guard let res = st.budget.reserve(bytes: want) else {
+      body = .budgetExhausted
+      return
+    }
     (st.res, body) = (res, .loading)
     guard let prev = try? await st.client.loadBody(ticket.token, maxBytes: want) else {
       releaseRes()
@@ -226,7 +225,7 @@ enum BreakpointEditIssue: String, CaseIterable {
     st.res?.release()
     st.res = nil
   }
-  func headFields() -> [HdrField] { headers.filter { !($0.name.isEmpty && $0.value.isEmpty) }.fields }
+  func headFields() -> [Hdr] { headers.filter { !($0.name.isEmpty && $0.value.isEmpty) }.fields }
   func field(for f: HTTPMutationError.Field) -> BreakpointEditorField {
     switch f {
     case .method: canEditTarget ? .method : .message case .scheme, .host, .port, .path: canEditTarget ? .url : .message
@@ -236,33 +235,32 @@ enum BreakpointEditIssue: String, CaseIterable {
     }
   }
   static func unloaded(_ t: BPSnap) -> BreakpointBodyContent { t.phase == .collectingBody ? .collecting : t.phase == .pausedBody ? .loading : (t.bodyTooLargeToCollect ? .tooLargeToCollect : .streaming) }
-  static func realEnc(_ hs: [HdrField]) -> String? {
+  static func realEnc(_ hs: [Hdr]) -> String? {
     let j = hs.filter { eqCI($0.name, "Content-Encoding") }.map(\.value).joined(separator: ",")
-    return j.split(separator: ",").map { String($0).trimmed.low }.contains { !$0.isEmpty && $0 != "identity" } ? j : nil
+    return j.split(separator: ",").map { String($0).trim.lc }.contains { !$0.isEmpty && $0 != "identity" } ? j : nil
   }
-  static func isUTF8(_ hs: [HdrField]) -> Bool {
+  static func isUTF8(_ hs: [Hdr]) -> Bool {
     let cs = CharacterSet.whitespaces.union(.init(charactersIn: "\"'"))
     return !hs.filter { eqCI($0.name, "Content-Type") }.flatMap { $0.value.split(separator: ";").dropFirst() }.contains {
       let kv = $0.split(separator: "=", maxSplits: 1)
-      return kv.count == 2 && String(kv[0]).trimmed.low == "charset" && !["utf-8", "utf8"].contains(kv[1].trimmingCharacters(in: cs).lowercased())
+      return kv.count == 2 && String(kv[0]).trim.lc == "charset" && !["utf-8", "utf8"].contains(kv[1].trimmingCharacters(in: cs).lc)
     }
   }
   nonisolated static func text(_ d: Data, cutOK: Bool = false) -> String? {
-    guard !d.contains(0) else { return nil }
-    return String(data: d, encoding: .utf8) ?? (cutOK ? (1...3).lazy.filter { d.count > $0 }.compactMap { String(data: d.dropLast($0), encoding: .utf8) }.first : nil)
+    d.contains(0) ? nil : String(data: d, encoding: .utf8) ?? (cutOK ? (1...3).lazy.filter { d.count > $0 }.compactMap { String(data: d.dropLast($0), encoding: .utf8) }.first : nil)
   }
-  static func withFraming(_ h: MsgHead, _ fs: [HdrField]) -> MsgHead {
+  static func withFraming(_ h: MsgHead, _ fs: [Hdr]) -> MsgHead {
     let ns: Set<String> = ["content-length", "transfer-encoding", "trailer"]
-    let out = h.headers.filter { !ns.contains($0.name.low) } + fs.filter { ns.contains($0.name.low) }
+    let out = h.headers.filter { !ns.contains($0.name.lc) } + fs.filter { ns.contains($0.name.lc) }
     return switch h { case .request(let t, _): .request(t, headers: out) case .response(let s, let r, _): .response(status: s, reason: r, headers: out) }
   }
 }
 enum BreakpointURL {
   static func display(_ t: MsgTarget) -> String { HTTPAuthority.origin(scheme: t.scheme, host: t.host, port: t.port) + t.pathAndQuery }
   static func parse(_ text: String, method: String) -> MsgTarget? {
-    let s = text.trimmed
+    let s = text.trim
     guard let sep = s.range(of: "://"), !s[..<sep.lowerBound].isEmpty else { return nil }
-    let sc = s[..<sep.lowerBound].lowercased(), rest = s[sep.upperBound...], end = rest.firstIndex { $0 == "/" || $0 == "?" } ?? rest.endIndex
+    let sc = s[..<sep.lowerBound].lc, rest = s[sep.upperBound...], end = rest.firstIndex { $0 == "/" || $0 == "?" } ?? rest.endIndex
     guard let (h, p) = HTTPAuthority.parse(rest[..<end], defaultPort: HTTPAuthority.defaultPort(scheme: sc), strictPort: false) else { return nil }
     let tail = String(rest[end...])
     return .init(scheme: sc, host: h, port: p, method: method, pathAndQuery: tail.isEmpty ? "/" : tail.hasPrefix("?") ? "/" + tail : tail)
@@ -295,9 +293,7 @@ enum BreakpointCountdown {
   let limits: RLim
   @ObservationIgnored var st: State
   @ObservationIgnored var refreshObserver: (@MainActor () -> Void)?
-  init(client: any BPClient, limits: RLim = .init(), now: @escaping @Sendable () -> Date = Date.init) {
-    (self.limits, budget, st) = (limits, .init(limits: limits), .init(client: client, now: now))
-  }
+  init(client: any BPClient, limits: RLim = .init(), now: @escaping @Sendable () -> Date = Date.init) { (self.limits, budget, st) = (limits, .init(limits: limits), .init(client: client, now: now)) }
   var pendingCount: Int { tickets.count }
   var pausedFlowIDs: [Int] {
     var seen = Set<Int>()
@@ -309,7 +305,10 @@ enum BreakpointCountdown {
     st.viewed = id
   }
   func ended(forFlow id: Int) -> BreakpointEnded? { endedByFlow[id] }
-  func acknowledgeEnded(forFlow id: Int) { (endedByFlow[id] = nil, st.endedOrd.removeAll { $0 == id }).1 }
+  func acknowledgeEnded(forFlow id: Int) {
+    endedByFlow[id] = nil
+    st.endedOrd.removeAll { $0 == id }
+  }
   var selectedEditor: BPEdit? { selectedID.flatMap { st.editors[$0] } }
   func editor(for id: UUID) -> BPEdit? { st.editors[id] }
   func dismissNotice() { notice = nil }
@@ -360,7 +359,10 @@ enum BreakpointCountdown {
     refreshObserver?()
   }
   func select(_ id: UUID?) {
-    guard let id, let t = tickets.byID(id) else { return ((selectedID, st.viewed) = (nil, nil)) }
+    guard let id, let t = tickets.byID(id) else {
+      (selectedID, st.viewed) = (nil, nil)
+      return
+    }
     st.viewed = t.flowID
     let e = st.editors[id] ?? .init(ticket: t, client: st.client, budget: budget, limits: limits)
     (st.editors[id], selectedID) = (e, id)

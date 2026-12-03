@@ -1,13 +1,10 @@
 import Darwin
 import Foundation
 import Localization
-
-typealias HdrField = HeaderField
 typealias HdrRow = HeaderFieldRow
 typealias MsgTarget = HTTPMessageTarget
 typealias MsgHead = HTTPMessageHead
 typealias MsgDir = HTTPMessageDirection
-typealias HTTPBound = HTTPMessageBoundary
 typealias ActKind = ActionKind
 typealias ActField = ActionField
 typealias ActType = ActionType
@@ -29,21 +26,15 @@ typealias CmpIss = ComposeDraftIssue
 typealias CmpReq = ComposeOutgoingRequest
 typealias CmpSnap = ComposeResponseSnapshot
 typealias RepOpts = RepeatOptions
-
 func tr(_ k: String) -> String { L10n.string(k) }
 func tr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format(k, arguments: a) }
 func rtr(_ k: String) -> String { L10n.string("rules.\(k)") }
 func rtr(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format("rules.\(k)", arguments: a) }
 func eqCI(_ a: String, _ b: String) -> Bool { a.caseInsensitiveCompare(b) == .orderedSame }
-extension String {
-  var nilIfEmpty: String? { isEmpty ? nil : self }
-  var trimmed: String { trimmingCharacters(in: .whitespaces) }
-  var trimmedLines: String { trimmingCharacters(in: .whitespacesAndNewlines) }
-  var low: String { lowercased() }
-}
+extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
 extension Sequence where Element == Rule { var referencedAssetIDs: Set<UUID> { Set(flatMap { $0.actions.compactMap { if case .returnFile(let l) = $0.kind { l.assetID } else { nil } } }) } }
-extension Sequence where Element == HdrRow { var fields: [HdrField] { map { .init(name: $0.name, value: $0.value) } } }
-extension Sequence where Element == HdrField { var rows: [HdrRow] { map { .init(name: $0.name, value: $0.value) } } }
+extension Sequence where Element == HdrRow { var fields: [Hdr] { map { .init(name: $0.name, value: $0.value) } } }
+extension Sequence where Element == Hdr { var rows: [HdrRow] { map { .init(name: $0.name, value: $0.value) } } }
 extension Collection where Element: Identifiable {
   func byID(_ id: Element.ID) -> Element? { first { $0.id == id } }
   func idx(_ id: Element.ID) -> Index? { firstIndex { $0.id == id } }
@@ -56,14 +47,14 @@ func runDetached<T: Sendable>(_ work: @escaping @Sendable () async throws -> T) 
   return try await withTaskCancellationHandler { try await t.value } onCancel: { t.cancel() }
 }
 enum HTTPAuthority {
-  static func defaultPort(scheme s: String) -> Int { s.low == "https" ? 443 : 80 }
+  static func defaultPort(scheme s: String) -> Int { s.lc == "https" ? 443 : 80 }
   static func bracketed(_ h: String) -> String { h.contains(":") && !h.hasPrefix("[") ? "[\(h)]" : h }
   static func origin(scheme: String, host: String, port: Int, lowercasingScheme lo: Bool = true) -> String {
-    let s = lo ? scheme.low : scheme, l = s.low
+    let s = lo ? scheme.lc : scheme, l = s.lc
     return "\(s)://\(bracketed(host))\(port == defaultPort(scheme: l) && (l == "http" || l == "https") ? "" : ":\(port)")"
   }
   static func accepts(hostHeader: String, scheme: String, host: String, port: Int) -> Bool {
-    let h = bracketed(host).low, v = hostHeader.trimmed.low, s = scheme.low
+    let h = bracketed(host).lc, v = hostHeader.trim.lc, s = scheme.lc
     return v == "\(h):\(port)" || (((s == "http" && port == 80) || (s == "https" && port == 443)) && v == h)
   }
   static func parse(_ auth: Substring, defaultPort dp: Int, strictPort sp: Bool) -> (host: String, port: Int)? {
@@ -98,13 +89,8 @@ struct AppStorageLayout: Equatable {
   var proxyBackup: URL { applicationSupport.appending(path: "proxy-backup.json") }
   var bodies: URL { Self.dir(caches, "Bodies") }
   var breakpointSpool: URL { Self.dir(caches, "BreakpointSpool") }
-  static func standard(appName n: String, applicationSupportBase a: URL = .applicationSupportDirectory, cachesBase c: URL = .cachesDirectory) -> Self {
-    .init(applicationSupport: dir(a, n), caches: dir(c, n))
-  }
-  static func isolated(root: URL, appName: String) -> Self {
-    let lib = dir(root, "Library")
-    return standard(appName: appName, applicationSupportBase: dir(lib, "Application Support"), cachesBase: dir(lib, "Caches"))
-  }
+  static func standard(appName n: String, applicationSupportBase a: URL = .applicationSupportDirectory, cachesBase c: URL = .cachesDirectory) -> Self { .init(applicationSupport: dir(a, n), caches: dir(c, n)) }
+  static func isolated(root: URL, appName: String) -> Self { standard(appName: appName, applicationSupportBase: dir(dir(root, "Library"), "Application Support"), cachesBase: dir(dir(root, "Library"), "Caches")) }
 }
 struct IsolatedLaunch: Equatable {
   static let rootArgument = "-ProxyWomanIsolatedRoot", portArgument = "-ProxyWomanIsolatedPort", refusalExitCode: Int32 = 64
@@ -114,13 +100,12 @@ struct IsolatedLaunch: Equatable {
     case writableByOthers, notInTemporaryDirectory, homeOutsideRoot, malformedArgument, officialBundleIdentifier, homeOverriddenWithoutRoot, unofficialBundleWithoutRoot
   }
   struct Context {
-    var arguments: [String], environment: [String: String]
-    var bundleIdentifier: String?
+    var arguments: [String], environment: [String: String], bundleIdentifier: String?
     var officialBundleIdentifier: String, temporaryDirectories: [URL], home: URL, userID: uid_t = getuid()
   }
   static func parse(_ c: Context) throws(Rejection) -> Self? {
     let a = c.arguments, fm = FileManager.default
-    if a.dropFirst().contains(where: { $0 != rootArgument && $0 != portArgument && $0.drop(while: { $0 == "-" }).lowercased().hasPrefix("proxywomanisolated") }) { throw .malformedArgument }
+    if a.dropFirst().contains(where: { $0 != rootArgument && $0 != portArgument && $0.drop(while: { $0 == "-" }).lc.hasPrefix("proxywomanisolated") }) { throw .malformedArgument }
     let (ri, pi) = (a.indices.filter { a[$0] == rootArgument }, a.indices.filter { a[$0] == portArgument })
     guard ri.count <= 1, pi.count <= 1 else { throw .repeatedArgument }
     let off = c.bundleIdentifier.map { eqCI($0, c.officialBundleIdentifier) } == true
@@ -174,7 +159,7 @@ enum CopyFormat: String, Codable, CaseIterable { case curl }
 enum UpstreamMode: String, Codable, CaseIterable { case automatic, manual, direct }
 struct ManualUpstream: Codable, Equatable {
   var host = "", port = 7890, bypass: [String] = []
-  var isUsable: Bool { !host.trimmed.isEmpty && (1...65535).contains(port) }
+  var isUsable: Bool { !host.trim.isEmpty && (1...65535).contains(port) }
 }
 protocol DefVal {
   associatedtype V: Codable & Equatable & Sendable
@@ -303,7 +288,7 @@ struct SimulatorCertificateInstaller: Sendable {
     return last.firstIndex(of: "-").map { last[..<$0] + " " + last[last.index(after: $0)...].replacingOccurrences(of: "-", with: ".") } ?? last
   }
   static func reason(_ r: (status: Int32, stdout: String, stderr: String), _ dev: String?) -> String {
-    let t = (r.stderr.isEmpty ? r.stdout : r.stderr).trimmedLines, d = t.isEmpty ? "xcrun exited with status \(r.status)" : t
+    let t = (r.stderr.isEmpty ? r.stdout : r.stderr).trimNL, d = t.isEmpty ? "xcrun exited with status \(r.status)" : t
     return dev.map { "\($0): \(d)" } ?? d
   }
   static let runXcrun: Run = { args in

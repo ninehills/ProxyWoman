@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import SwiftUI
-
 enum TextMeasure {
   static func width(_ t: String, size s: CGFloat, weight w: NSFont.Weight = .regular) -> CGFloat { ceil((t as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: s, weight: w)]).width) }
   static func widest(_ ts: [String], size s: CGFloat, weight w: NSFont.Weight = .regular) -> CGFloat { ts.map { width($0, size: s, weight: w) }.max() ?? 0 }
@@ -31,30 +30,20 @@ enum RuleBuilderMetrics {
 }
 enum SettingsMetrics {
   static let rowTitleKeys = [
-    ("advancedProxySheet", ["runningStatus", "portLabel", "advancedLabel"]),
-    ("appearancePane", ["fontSizeLabel", "bodyTabsLabel", "otherLabel"]),
-    ("generalPane", ["contentLayoutLabel", "menuBarLabel", "truncationLabel", "behaviorLabel", "languageLabel"]),
-    ("privacyPane", ["dataCollectionLabel"]),
-    ("advancedPane", ["setupLabel", "recordingLabel", "ruleBodyLimitLabel", "terminalLabel"]),
-    ("toolsPane", ["copyFormatLabel"]),
+    ("advancedProxySheet", ["runningStatus", "portLabel", "advancedLabel"]), ("appearancePane", ["fontSizeLabel", "bodyTabsLabel", "otherLabel"]),
+    ("generalPane", ["contentLayoutLabel", "menuBarLabel", "truncationLabel", "behaviorLabel", "languageLabel"]), ("privacyPane", ["dataCollectionLabel"]),
+    ("advancedPane", ["setupLabel", "recordingLabel", "ruleBodyLimitLabel", "terminalLabel"]), ("toolsPane", ["copyFormatLabel"]),
   ].flatMap { p, ks in ks.map { "\(p).\($0)" } }
   static func titleColumnWidth() -> CGFloat { max(95, TextMeasure.widest(rowTitleKeys.map(tr), size: 13) + 2) }
   static func sidebarWidth() -> CGFloat { max(180, ceil(TextMeasure.widest(SettingsPage.allCases.map(\.title), size: 13) + 70)) }
 }
-enum TableHeaderMetrics {
-  static func columnWidth(minimum lo: CGFloat, title t: String) -> CGFloat { t.isEmpty ? lo : max(lo, TextMeasure.width(t, size: 12) + 26) }
-}
+enum TableHeaderMetrics { static func columnWidth(minimum lo: CGFloat, title t: String) -> CGFloat { t.isEmpty ? lo : max(lo, TextMeasure.width(t, size: 12) + 26) } }
 enum ShellStyle {
-  enum Token: CaseIterable {
-    case content, sidebar, toolbar, separator, accent, accentSoft, selection, textPrimary, textSecondary
-    case success, failure, request, response, paused, failureSoft, failureSoftPressed, failureBorder
-  }
+  enum Token: CaseIterable { case content, sidebar, toolbar, separator, accent, accentSoft, selection, textPrimary, textSecondary, success, failure, request, response, paused, failureSoft, failureSoftPressed, failureBorder }
   static let pairs: [Token: (UInt32, UInt32)] = [
-    .content: (0xFFFFFF, 0x1E1F22), .sidebar: (0xF6F7F9, 0x26272B), .toolbar: (0xFBFBFC, 0x2A2B2F),
-    .separator: (0xE4E6EB, 0x3A3C42), .accent: (0x2F6FED, 0x2F6FED), .request: (0x2F6FED, 0x2F6FED),
-    .accentSoft: (0xE8EFFD, 0x22324F), .selection: (0xE3E6EB, 0x34363C), .textPrimary: (0x1F2328, 0xE6E7EA),
-    .textSecondary: (0x6B7280, 0x9CA3AF), .success: (0x16A34A, 0x22C55E), .failure: (0xDC2626, 0xF87171),
-    .response: (0xE8871E, 0xF59E0B), .paused: (0xFFF4D6, 0x3D3423), .failureSoft: (0xFDF2F2, 0x2B2427),
+    .content: (0xFFFFFF, 0x1E1F22), .sidebar: (0xF6F7F9, 0x26272B), .toolbar: (0xFBFBFC, 0x2A2B2F), .separator: (0xE4E6EB, 0x3A3C42), .accent: (0x2F6FED, 0x2F6FED),
+    .request: (0x2F6FED, 0x2F6FED), .accentSoft: (0xE8EFFD, 0x22324F), .selection: (0xE3E6EB, 0x34363C), .textPrimary: (0x1F2328, 0xE6E7EA), .textSecondary: (0x6B7280, 0x9CA3AF),
+    .success: (0x16A34A, 0x22C55E), .failure: (0xDC2626, 0xF87171), .response: (0xE8871E, 0xF59E0B), .paused: (0xFFF4D6, 0x3D3423), .failureSoft: (0xFDF2F2, 0x2B2427),
     .failureSoftPressed: (0xF9DCDC, 0x412C2F), .failureBorder: (0xF1A8A8, 0x754042),
   ]
   static func hex(_ t: Token, dark: Bool) -> UInt32 { pairs[t].map { dark ? $0.1 : $0.0 } ?? 0 }
@@ -79,23 +68,13 @@ struct StatusBadge: Equatable {
     }
   }
 }
-extension StatusClass {
-  func title() -> String {
-    switch self { case .informational: "1xx" case .success: "2xx" case .redirect: "3xx" case .clientError: "4xx" case .serverError: "5xx" case .failed: tr("statusBadge.failed") }
-  }
-}
+extension StatusClass { func title() -> String { switch self { case .informational: "1xx" case .success: "2xx" case .redirect: "3xx" case .clientError: "4xx" case .serverError: "5xx" case .failed: tr("statusBadge.failed") } } }
 enum Palette {
-  static var success: NSColor { .systemGreen }
-  static var pending: NSColor { .systemOrange }
-  static var failure: NSColor { .systemRed }
-  static var neutral: NSColor { .secondaryLabelColor }
+  static let success = NSColor.systemGreen, pending = NSColor.systemOrange, failure = NSColor.systemRed, neutral = NSColor.secondaryLabelColor
   static func text(for t: BadgeTone) -> NSColor { t == .success ? success : t == .pending ? pending : t == .failure ? failure : neutral }
   static func badgeFill(for t: BadgeTone) -> NSColor { t == .neutral ? .quaternaryLabelColor : text(for: t).withAlphaComponent(0.15) }
-  static var successColor: Color { Color(nsColor: success) }
-  static var pendingColor: Color { Color(nsColor: pending) }
-  static var failureColor: Color { Color(nsColor: failure) }
-  static var neutralColor: Color { Color(nsColor: neutral) }
-  static var neutralBadgeFillColor: Color { Color(nsColor: .quaternaryLabelColor) }
+  static let successColor = Color(nsColor: success), pendingColor = Color(nsColor: pending), failureColor = Color(nsColor: failure), neutralColor = Color(nsColor: neutral)
+  static let neutralBadgeFillColor = Color(nsColor: .quaternaryLabelColor)
   static func textColor(for t: BadgeTone) -> Color { Color(nsColor: text(for: t)) }
   static func badgeFillColor(for t: BadgeTone) -> Color { Color(nsColor: badgeFill(for: t)) }
 }

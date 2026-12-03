@@ -15,7 +15,7 @@ extension Trait where Self == ProductionChineseTrait { static var productionChin
 
 func fail(_ m: String) { Issue.record(Comment(rawValue: m)) }
 func utf(_ s: String) -> Data { Data(s.utf8) }
-func hdr(_ n: String, _ v: String) -> HdrField { .init(name: n, value: v) }
+func hdr(_ n: String, _ v: String) -> Hdr { .init(name: n, value: v) }
 func ts(_ s: Double) -> Date { Date(timeIntervalSince1970: s) }
 func fURL(_ p: String) -> URL { URL(fileURLWithPath: p) }
 func tmpURL(_ p: String) -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("pw-\(p)-\(UUID().uuidString)") }
@@ -23,8 +23,8 @@ let okAccess = ScopedFileAccess(start: { _ in true }, stop: { _ in })
 
 func makeFlow(
   id: Int = 1, method: String = "GET", host: String = "a.test", path: String = "/v1?a=1",
-  headers: [HdrField] = [], body: Data? = nil, status: Int? = 200,
-  resHeaders: [HdrField] = [], resBody: Data? = nil, state: FlowState = .completed
+  headers: [Hdr] = [], body: Data? = nil, status: Int? = 200,
+  resHeaders: [Hdr] = [], resBody: Data? = nil, state: FlowState = .completed
 ) -> Flow {
   var f = Flow(id: id, startedAt: ts(1_700_000_000), scheme: "https", method: method, host: host, port: 443, path: path, requestHeaders: headers)
   (f.state, f.statusCode, f.statusReason) = (state, status, status == nil ? nil : "OK")
@@ -34,7 +34,9 @@ func makeFlow(
   let sl: (Data?) -> HTTPBodySlice? = { $0.map { .init(ref: .memory($0), offset: 0, count: $0.count) } }
   f.messages[.downstreamRequest] = .init(boundary: .downstreamRequest, head: .request(t, headers: headers), body: sl(body), bodyState: .complete, observedBytes: UInt64(f.bytesSent), transferState: .finished)
   if let status {
-    f.messages[.upstreamResponse] = .init(boundary: .upstreamResponse, head: .response(status: status, reason: "OK", headers: resHeaders), body: sl(resBody), bodyState: .complete, observedBytes: UInt64(f.bytesReceived), transferState: .finished)
+    f.messages[.upstreamResponse] = .init(
+      boundary: .upstreamResponse, head: .response(status: status, reason: "OK", headers: resHeaders), body: sl(resBody),
+      bodyState: .complete, observedBytes: UInt64(f.bytesReceived), transferState: .finished)
   }
   return f
 }

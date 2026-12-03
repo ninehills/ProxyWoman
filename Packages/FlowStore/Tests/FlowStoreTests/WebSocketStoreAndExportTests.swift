@@ -35,9 +35,14 @@ private extension FlowStore {
   func used(_ k: WSCategory = .retained) -> Int { webSocketBudget.usedBytes(category: k) }
   func rec(_ on: Bool, _ r: UInt64) { setWebSocketRecording(enabled: on, revision: r) }
   @discardableResult func jx(_ t: WSToken, _ sk: WSSink, _ p: WSExportProbe? = nil) async throws -> WSExportResult { try await WebSocketJSONLExporter.export(store: self, token: t, sink: sk, probe: p) }
-  @discardableResult func pub(_ t: WSToken, _ id: UInt64, _ app: Data = Data(), _ wire: Data? = nil, done: Bool = true, rev: Bool = false, _ ed: (inout WSMeta) -> Void = { _ in }, br: (@Sendable (WSPubStage) -> Void)? = nil) throws -> StoreAcceptance {
+  @discardableResult func pub(
+    _ t: WSToken, _ id: UInt64, _ app: Data = Data(), _ wire: Data? = nil, done: Bool = true, rev: Bool = false,
+    _ ed: (inout WSMeta) -> Void = { _ in }, br: (@Sendable (WSPubStage) -> Void)? = nil
+  ) throws -> StoreAcceptance {
     let sp = try #require(webSocketCaptureStamp(token: t)), ep = sp.epoch
-    var m = WSMeta(id: id, order: .init(ingressSequence: sp.ingressSequence, offset: 0), direction: .clientToServer, kind: .text, completedAt: done ? .now : nil, wirePayloadBytes: UInt64(wire?.count ?? 0), decodedBytes: UInt64(app.count), utf8: .valid)
+    var m = WSMeta(
+      id: id, order: .init(ingressSequence: sp.ingressSequence, offset: 0), direction: .clientToServer, kind: .text,
+      completedAt: done ? .now : nil, wirePayloadBytes: UInt64(wire?.count ?? 0), decodedBytes: UInt64(app.count), utf8: .valid)
     ed(&m)
     var ac: WSAcc?
     func mk(_ b: Data?, _ k: WSKind) throws -> WSOwned? {
@@ -87,7 +92,9 @@ private func io(_ fs: Int = 0, _ onW: Hook? = nil, _ f: (URL, Sink) async throws
     #expect(v.rows.map(\.id) == [57, 58, 59] && v.missingBeforeCursor && ck(1, rev)?.bytes == d("5") && ck(0, rev + 1) == nil)
     s2.clear()
     let (s, t) = try ws(.init(sessionPayloadBytes: 4)), op = try s.open(.init(assessment: .opaqueExtension))
-    #expect(try s.pub(t, 1, d("1234"), done: false, rev: true) == .accepted && s.webSocketPayload(token: t, eventID: 1, kind: .application, maxBytes: 4)?.bytes == d("1234") && s.pub(t, 2, d("9999")) == .captureBudgetExhausted)
+    #expect(try s.pub(t, 1, d("1234"), done: false, rev: true) == .accepted)
+    #expect(s.webSocketPayload(token: t, eventID: 1, kind: .application, maxBytes: 4)?.bytes == d("1234"))
+    #expect(try s.pub(t, 2, d("9999")) == .captureBudgetExhausted)
     s.rec(false, 1)
     let pr = try #require(s.pg(t)?.rows.first)
     s.rec(true, 2)
@@ -105,7 +112,8 @@ private func io(_ fs: Int = 0, _ onW: Hook? = nil, _ f: (URL, Sink) async throws
     try s.pub(t, 100)
     try await io { u, sk in
       let saw = box(false), r = try await s.jx(t, sk) { if case .written(32_768) = $0 { saw.v = true } }, ls = try jl(u)
-      #expect(r.status == .partial && r.exported == 2 && r.omittedAtCutoff == 35 && !r.rangesComplete && r.evidence.count <= 32)
+      #expect(r.status == .partial && r.exported == 2 && r.omittedAtCutoff == 35)
+      #expect(!r.rangesComplete && r.evidence.count <= 32)
       #expect(saw.v && sk.st.v.1 <= 32_768 && ls.count == 4 && js(ls[1], "wirePayload.unavailableReason") == "notCaptured")
     }
     let beg = { try WSExporter.begin(s, $0) }
@@ -155,7 +163,8 @@ private func io(_ fs: Int = 0, _ onW: Hook? = nil, _ f: (URL, Sink) async throws
       try await io { u, sk in
         let mr = box(0), r = try await sb.jx(tb, sk) { if case .read(let n) = $0 { mr.withLock { $0 = max($0, n) } } }
         let row = try jl(u)[1], b64: (String) -> Data? = { js(row, "\($0).data").flatMap { Data(base64Encoded: $0) } }
-        #expect(r.status == .complete && mr.v <= ck && sk.st.v.1 <= 32_768 && b64("application") == app && b64("wirePayload") == wire && row["text"] == nil)
+        #expect(r.status == .complete && mr.v <= ck && sk.st.v.1 <= 32_768)
+        #expect(b64("application") == app && b64("wirePayload") == wire && row["text"] == nil)
       }
     }
     let (st, tt) = try ws()
@@ -187,7 +196,8 @@ private func io(_ fs: Int = 0, _ onW: Hook? = nil, _ f: (URL, Sink) async throws
           if c { withUnsafeCurrentTask { $0?.cancel() } } else { sr.clear() }
         } }.value
         let el = try #require(Data(contentsOf: u).split(separator: 10).last), j = try #require(jo(Data(el)) as? [String: Any])
-        #expect(r.status == .cancelled && r.trailerWritten && el.count <= 1024 && j["rangesUnavailable"] as? Bool == true && js(j, "reason") == (c ? "cancelled" : "tokenInvalidated"))
+        #expect(r.status == .cancelled && r.trailerWritten && el.count <= 1024)
+        #expect(j["rangesUnavailable"] as? Bool == true && js(j, "reason") == (c ? "cancelled" : "tokenInvalidated"))
       }
     }
   }

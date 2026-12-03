@@ -1,6 +1,5 @@
 import Foundation
-
-typealias BodyLeaseAcquirer = @Sendable (BodyRef) throws -> HTTPBodyReadLease
+typealias BodyLeaseAcquirer = @Sendable (BodyRef) throws -> BodyLease
 enum RuleKind: String, CaseIterable {
   case mapLocal, mapLocalDirectory, mapRemote, editHeaders, breakpoint, rewriteBody, rewriteStatus, mark, comment, hide
   var localizationKey: String { "rules.kind.\(rawValue)" }
@@ -29,8 +28,8 @@ extension PatternSyntax {
 struct MapRemoteDraft: Equatable {
   var targetScheme = RuleTargetScheme.https, targetHost = "", targetPort = "443", replacementPath = "", pathChoice = RemotePathChoice.preserve, preserveCredentials = false
   var preview: String? {
-    guard let p = Int(targetPort.trimmed) else { return nil }
-    let o = HTTPAuthority.origin(scheme: targetScheme.rawValue, host: targetHost.trimmed, port: p)
+    guard let p = Int(targetPort.trim) else { return nil }
+    let o = HTTPAuthority.origin(scheme: targetScheme.rawValue, host: targetHost.trim, port: p)
     return pathChoice == .replace ? o + replacementPath : o
   }
 }
@@ -87,13 +86,10 @@ enum MarkColorChoice: Equatable {
 }
 enum MarkColorCatalog {
   static let entries: [MarkColorEntry] = [
-    ("yellowTransparent", "#FFEC1A4D"), ("fuchsiaTransparent", "#FF19FF4D"), ("redTransparent", "#F985904D"),
-    ("oliveTransparent", "#A7C7054D"), ("purpleTransparent", "#9F80FF4D"), ("maroonTransparent", "#C982824D"),
-    ("aquaTransparent", "#55E9F64D"), ("limeTransparent", "#86F9864D"), ("greenTransparent", "#2F9E2F33"),
-    ("tealTransparent", "#40BFAA4D"), ("blueTransparent", "#478CD133"), ("navyTransparent", "#00158033"),
-    ("yellow", "#FFEC1AFF"), ("fuchsia", "#FF19FFFF"), ("red", "#DB3B4BFF"), ("olive", "#808000FF"),
-    ("purple", "#800080FF"), ("maroon", "#800000FF"), ("aqua", "#03FFFFFF"), ("lime", "#03FF00FF"),
-    ("green", "#008000FF"), ("teal", "#008080FF"), ("blue", "#336CDCFF"), ("navy", "#0404ABFF"),
+    ("yellowTransparent", "#FFEC1A4D"), ("fuchsiaTransparent", "#FF19FF4D"), ("redTransparent", "#F985904D"), ("oliveTransparent", "#A7C7054D"), ("purpleTransparent", "#9F80FF4D"),
+    ("maroonTransparent", "#C982824D"), ("aquaTransparent", "#55E9F64D"), ("limeTransparent", "#86F9864D"), ("greenTransparent", "#2F9E2F33"), ("tealTransparent", "#40BFAA4D"),
+    ("blueTransparent", "#478CD133"), ("navyTransparent", "#00158033"), ("yellow", "#FFEC1AFF"), ("fuchsia", "#FF19FFFF"), ("red", "#DB3B4BFF"), ("olive", "#808000FF"), ("purple", "#800080FF"),
+    ("maroon", "#800000FF"), ("aqua", "#03FFFFFF"), ("lime", "#03FF00FF"), ("green", "#008000FF"), ("teal", "#008080FF"), ("blue", "#336CDCFF"), ("navy", "#0404ABFF"),
     ("white", "#FFFFFFFF"), ("silverTransparent", "#99999960"), ("grayTransparent", "#999999C0"), ("black", "#000000FF"),
   ].map { .init(id: $0.0, rgba: $0.1, titleKey: "rules.markColor.\($0.0)") }
   static func entry(id: String) -> MarkColorEntry? { entries.byID(id) }
@@ -102,18 +98,14 @@ enum MarkColorCatalog {
     guard let s, s != MarkAction.unchangedColor else { return .unchanged }
     return s == MarkAction.defaultColor ? .themeDefault : entry(forStored: s).map { .entry($0.id) } ?? .custom(s)
   }
-  static func opacity(of c: MarkColorChoice) -> Double {
-    switch c { case .entry(let id): entry(id: id)?.opacity ?? 1 case .custom(let h): MarkPalette.opacity(ofHex: h) case .unchanged, .themeDefault: 1 }
-  }
+  static func opacity(of c: MarkColorChoice) -> Double { switch c { case .entry(let id): entry(id: id)?.opacity ?? 1 case .custom(let h): MarkPalette.opacity(ofHex: h) case .unchanged, .themeDefault: 1 } }
   static func stored(for c: MarkColorChoice) -> String {
     switch c { case .unchanged: MarkAction.unchangedColor case .themeDefault: MarkAction.defaultColor case .entry(let id): entry(id: id)?.stored ?? MarkAction.unchangedColor case .custom(let h): h }
   }
   static func title(of c: MarkColorChoice) -> String {
     switch c { case .unchanged: rtr("markColor.unchanged") case .themeDefault: rtr("markColor.default") case .entry(let id): entry(id: id).map { tr($0.titleKey) } ?? id case .custom(let h): h }
   }
-  static func choices(including cur: MarkColorChoice? = nil) -> [MarkColorChoice] {
-    [.unchanged, .themeDefault] + entries.map { .entry($0.id) } + ({ if case .custom? = cur, let cur { [cur] } else { [] } }())
-  }
+  static func choices(including cur: MarkColorChoice? = nil) -> [MarkColorChoice] { [.unchanged, .themeDefault] + entries.map { .entry($0.id) } + ({ if case .custom? = cur, let cur { [cur] } else { [] } }()) }
 }
 struct MarkDraft: Equatable {
   var background = MarkAction.unchangedColor, foreground: String? = nil, text = "", backgroundEntry: String? = nil, foregroundEntry: String? = nil
@@ -137,15 +129,15 @@ struct OccurrenceDraft: Equatable {
   mutating func setSpecific(_ s: Bool) { isSpecific = s }
   mutating func setCountText(_ t: String) {
     countText = t
-    if let p = preserved, countText.trimmed != String(p.upperBound) { preserved = nil }
+    if let p = preserved, countText.trim != String(p.upperBound) { preserved = nil }
   }
   var occurrence: Occurrence? {
     guard isSpecific else { return Occurrence.any }
-    if let p = preserved, countText.trimmed == String(p.upperBound) { return .times(p) }
-    guard let n = Int(countText.trimmed), (1...Self.maxCount).contains(n) else { return nil }
+    if let p = preserved, countText.trim == String(p.upperBound) { return .times(p) }
+    guard let n = Int(countText.trim), (1...Self.maxCount).contains(n) else { return nil }
     return .times(1...n)
   }
-  var issue: DraftIss? { isSpecific && occurrence == nil ? (Int(countText.trimmed) == nil ? .notANumber : .invalidConditionValue) : nil }
+  var issue: DraftIss? { isSpecific && occurrence == nil ? (Int(countText.trim) == nil ? .notANumber : .invalidConditionValue) : nil }
 }
 extension MockBlockReason {
   var localizationKey: String { "rules.mock.blocked.\(rawValue)" }
@@ -158,14 +150,14 @@ struct RuleEditorDraft: Equatable, Identifiable {
   static func fromFlow(_ f: Flow, kind: RuleKind) -> Self {
     let t = f.messages[.downstreamRequest]?.target ?? .init(scheme: f.scheme, host: f.host, port: f.port, method: f.method, pathAndQuery: f.path)
     let dir = (t.pathAndQuery.prefix { $0 != "?" }).lastIndex(of: "/").map { String(t.pathAndQuery[...$0]) } ?? "/"
-    let m = RuleMatcher(scheme: ["http", "https"].contains(t.scheme.low) ? t.scheme.low : nil,
+    let m = RuleMatcher(scheme: ["http", "https"].contains(t.scheme.lc) ? t.scheme.lc : nil,
       hostPattern: t.host.nilIfEmpty, port: t.port, method: t.method.nilIfEmpty, path: kind == .mapLocalDirectory ? .prefix(dir) : (t.pathAndQuery.isEmpty ? .any : .exact(t.pathAndQuery)))
     let map: [RuleKind: ActType] = [
       .mapLocal: .returnFile, .mapLocalDirectory: .returnDirectory, .mapRemote: .mapRemote, .editHeaders: .editRequestHeaders,
       .breakpoint: .requestBreakpoint, .rewriteBody: .rewriteResponseBody, .rewriteStatus: .rewriteStatus, .mark: .mark, .comment: .comment, .hide: .hide,
     ]
     var c = ActDraft(type: map[kind] ?? .returnFile)
-    c.remote = .init(targetScheme: RuleTargetScheme(rawValue: t.scheme.low) ?? .https, targetHost: t.host, targetPort: String(t.port))
+    c.remote = .init(targetScheme: RuleTargetScheme(rawValue: t.scheme.lc) ?? .https, targetHost: t.host, targetPort: String(t.port))
     if kind == .mapLocalDirectory { c.directoryPrefix = dir }
     if kind == .rewriteStatus { c.status.status = f.statusCode.map(String.init) ?? "" }
     (c.mark, c.comment.caseSensitive) = (.init(background: MarkPalette.presets[0].lightHex), true)

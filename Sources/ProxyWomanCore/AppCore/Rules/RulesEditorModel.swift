@@ -2,28 +2,20 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 import os
-
 private let packLog = Logger(subsystem: "ProxyWoman", category: "RulesPack")
-
 struct RulesRepositoryClient: Sendable {
-  var load: @Sendable () async throws -> RuleSnapshot
-  var save: @Sendable ([RuleGroup], [Rule], UInt64) async throws -> RuleSnapshot
-  var reset: @Sendable () async throws -> RuleConfigurationReset
-  var importFile: @Sendable (URL, String) async throws -> ManagedAsset
-  var discardImports: @Sendable (Set<UUID>) async -> Void
-  var asset: @Sendable (UUID) async -> ManagedAsset?
+  var load: @Sendable () async throws -> RuleSnapshot, save: @Sendable ([RuleGroup], [Rule], UInt64) async throws -> RuleSnapshot
+  var reset: @Sendable () async throws -> RuleConfigurationReset, importFile: @Sendable (URL, String) async throws -> ManagedAsset
+  var discardImports: @Sendable (Set<UUID>) async -> Void, asset: @Sendable (UUID) async -> ManagedAsset?
   var importStream: @Sendable (Int64, String, @escaping @Sendable (Int64, Int) async throws -> Data) async throws -> ManagedAsset
-  var published: @Sendable () -> RuleSnapshot
-  var acknowledgeNotice: @Sendable () async throws -> RuleSnapshot
+  var published: @Sendable () -> RuleSnapshot, acknowledgeNotice: @Sendable () async throws -> RuleSnapshot
   var installTemplates: @Sendable (DefaultTemplateSet, LegacyTemplateTexts?, UInt64) async throws -> RuleSnapshot
   static func live(repository r: RuleRepository, assets a: ManagedAssetStore) -> Self {
-    .init(
-      load: { try await r.load() }, save: { try await r.save(groups: $0, rules: $1, expectedRevision: $2) },
+    .init(load: { try await r.load() }, save: { try await r.save(groups: $0, rules: $1, expectedRevision: $2) },
       reset: { try await r.resetUnreadableConfiguration() }, importFile: { try await a.importFile($0, displayName: $1) },
       discardImports: { await a.discardImports($0) }, asset: { await a.asset($0) },
-      importStream: { try await a.importStream(expectedSize: $0, displayName: $1, read: $2) },
-      published: { r.provider.current() }, acknowledgeNotice: { try await r.acknowledgeMigrationNotice() },
-      installTemplates: { try await r.installDefaultTemplates($0, legacy: $1, expectedRevision: $2) })
+      importStream: { try await a.importStream(expectedSize: $0, displayName: $1, read: $2) }, published: { r.provider.current() },
+      acknowledgeNotice: { try await r.acknowledgeMigrationNotice() }, installTemplates: { try await r.installDefaultTemplates($0, legacy: $1, expectedRevision: $2) })
   }
 }
 struct ScopedFileAccess: Sendable {
@@ -65,15 +57,12 @@ enum RulesEditorError: Equatable {
     }
   }
 }
-enum ExternalRuleOutcome: Equatable {
-  case saved(id: UUID, enabled: Bool, revision: UInt64), invalid(DraftIss), notFound, busy, beingEdited, ruleIsEnabled, conflict, breakpointsUnavailable
-}
+enum ExternalRuleOutcome: Equatable { case saved(id: UUID, enabled: Bool, revision: UInt64), invalid(DraftIss), notFound, busy, beingEdited, ruleIsEnabled, conflict, breakpointsUnavailable }
 @MainActor @Observable final class RulesEditorModel {
   enum LoadState: Equatable { case notLoaded, loading, loaded, unavailable(RuleConfigurationProblem), failed }
   enum ImportState: Equatable { case idle, importing, failed(RulesEditorError) }
   struct IO {
-    var cardMap: [UUID: (rev: UInt64, first: [Int], last: [Int])] = [:], cardRev: UInt64 = 0
-    var tplTried = false, impGen = 0
+    var cardMap: [UUID: (rev: UInt64, first: [Int], last: [Int])] = [:], cardRev: UInt64 = 0, tplTried = false, impGen = 0
     var loadTask: Task<Void, Never>? = nil, impTask: Task<ManagedAsset, any Error>? = nil, waiters: [CheckedContinuation<Void, Never>] = []
   }
   private(set) var loadState: LoadState = .notLoaded
@@ -136,7 +125,10 @@ enum ExternalRuleOutcome: Equatable {
     let cs = (code == .finalStop || code == .skippedAfterFinal) ? e.last : e.first
     return cs.indices.contains(stored) ? cs[stored] : nil
   }
-  func fail(_ e: RulesEditorError) -> Bool { (error = e, false).1 }
+  func fail(_ e: RulesEditorError) -> Bool {
+    error = e
+    return false
+  }
   func withBusy<T>(_ body: () async -> T) async -> T {
     let held = isBusy
     isBusy = true
@@ -181,13 +173,14 @@ enum ExternalRuleOutcome: Equatable {
   }
   func acknowledgeUpgradeNotice() async {
     guard let n = migrationNotice, n.listsAffectedRules else { return }
-    guard !n.acknowledged else { return (isUpgradeNoticeReopened = false) }
-    guard canMutate else { return }
-    await withBusy {
-      do {
-        migrationNotice = try await client.acknowledgeNotice().migrationNotice
-        (isUpgradeNoticeReopened, error) = (false, nil)
-      } catch { self.error = .init(error) }
+    if n.acknowledged { isUpgradeNoticeReopened = false }
+    else if canMutate {
+      await withBusy {
+        do {
+          migrationNotice = try await client.acknowledgeNotice().migrationNotice
+          (isUpgradeNoticeReopened, error) = (false, nil)
+        } catch { self.error = .init(error) }
+      }
     }
   }
   func reopenUpgradeNotice() { if hasUpgradeNotice { isUpgradeNoticeReopened = true } }
@@ -224,7 +217,7 @@ enum ExternalRuleOutcome: Equatable {
         await prog(off)
         let rem = Int64(body.count) - off
         guard off >= 0, rem > 0 else { return Data() }
-        let n = Int(min(Int64(min(maxB, HTTPBodyReadLease.maxReadBytes)), rem))
+        let n = Int(min(Int64(min(maxB, BodyLease.maxReadBytes)), rem))
         return n > 0 ? try await l.read(offset: body.offset + Int(off), maxBytes: n) : Data()
       }
     }
@@ -282,7 +275,10 @@ enum ExternalRuleOutcome: Equatable {
   @discardableResult func addGroup(name: String, inParent parent: UUID?) async -> UUID? {
     guard canMutate else { return nil }
     var next = tree
-    guard let id = next.addGroup(name: name, inParent: parent, at: 0, limits: limits) else { return (error = .invalidRule, nil).1 }
+    guard let id = next.addGroup(name: name, inParent: parent, at: 0, limits: limits) else {
+      error = .invalidRule
+      return nil
+    }
     return await apply(next) ? id : nil
   }
   @discardableResult func renameGroup(id: UUID, name: String) async -> Bool { await mutateGroup(id) { $0.name = name } }
@@ -309,7 +305,10 @@ enum ExternalRuleOutcome: Equatable {
   @discardableResult func commitNewRule(_ rule: Rule, inParent p: UUID?) async -> Bool {
     guard canMutate, !refusesBP(rule) else { return false }
     guard !tree.allIDs.contains(rule.id), hasGroup(p) else { return fail(.invalidRule) }
-    return await mutateTree { ($0.insertRule(rule, inParent: p, at: 0), true).1 }
+    return await mutateTree {
+      $0.insertRule(rule, inParent: p, at: 0)
+      return true
+    }
   }
   @discardableResult func commitEditedRule(_ rule: Rule) async -> Bool {
     guard canMutate, let old = self.rule(rule.id), !refusesBP(rule) else { return false }
@@ -328,7 +327,7 @@ enum ExternalRuleOutcome: Equatable {
   }
   @discardableResult func setNote(ruleID: UUID, note: String) async -> Bool {
     guard var r = rule(ruleID), !isReadOnly(ruleID) else { return false }
-    r.note = note.trimmedLines.nilIfEmpty
+    r.note = note.trimNL.nilIfEmpty
     return await commitEditedRule(r)
   }
   func refusesBP(_ r: Rule) -> Bool { r.enabled && r.containsBreakpoint && !liveBreakpoints ? !fail(.breakpointsUnavailable) : false }
@@ -453,9 +452,7 @@ enum ExternalRuleOutcome: Equatable {
     }
     return r
   }
-  func refreshAssets() async {
-    for id in rules.referencedAssetIDs where knownAssets[id] == nil { if let a = await client.asset(id) { knownAssets[id] = a } }
-  }
+  func refreshAssets() async { for id in rules.referencedAssetIDs where knownAssets[id] == nil { if let a = await client.asset(id) { knownAssets[id] = a } } }
 }
 extension Rule { var containsBreakpoint: Bool { actions.contains { if case .breakpoint = $0.kind { true } else { false } } } }
 @MainActor @Observable final class GlobalRulesSwitch {
@@ -484,7 +481,10 @@ extension Rule { var containsBreakpoint: Bool { actions.contains { if case .brea
     if n != counts { counts = n }
   }
   func total(for g: UUID, in t: RuleTree) -> Int { t.ruleIDs(inGroup: g).reduce(0) { $0 + (counts[$1] ?? 0) } }
-  func clearAll(ids: [UUID]) { (ids.forEach(io.reset), counts = Dictionary(uniqueKeysWithValues: ids.map { ($0, 0) })).1 }
+  func clearAll(ids: [UUID]) {
+    ids.forEach(io.reset)
+    counts = Dictionary(uniqueKeysWithValues: ids.map { ($0, 0) })
+  }
 }
 @MainActor @Observable final class PatternHealthMonitor {
   private(set) var revision = 0
@@ -493,8 +493,14 @@ extension Rule { var containsBreakpoint: Bool { actions.contains { if case .brea
     self.cache = cache
     cache.addDisableObserver { [weak self] in Task { @MainActor in self?.revision += 1 } }
   }
-  func isDisabled(_ m: RuleMatcher) -> Bool { (_ = revision, m.hasDisabledPattern(in: cache)).1 }
-  func isDisabled(_ r: Rule) -> Bool { (_ = revision, r.conditions.rows.contains { $0.legacyMatcher?.hasDisabledPattern(in: cache) ?? false }).1 }
+  func isDisabled(_ m: RuleMatcher) -> Bool {
+    _ = revision
+    return m.hasDisabledPattern(in: cache)
+  }
+  func isDisabled(_ r: Rule) -> Bool {
+    _ = revision
+    return r.conditions.rows.contains { $0.legacyMatcher?.hasDisabledPattern(in: cache) ?? false }
+  }
 }
 @MainActor @Observable final class RulesTabState {
   var selection = Set<UUID>()

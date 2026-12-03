@@ -1,13 +1,11 @@
 import Foundation
 import Localization
 import Observation
-
 struct RuleResultLine: Equatable {
   enum Tone { case applied, attention }
   var text: String, tone: Tone
 }
 typealias OutcomeCardIndex = (UUID, Int, RuleOutcomeCode) -> Int?
-
 enum RulePresentation {
   static let outcomeCodes: Set<RuleOutcomeCode> = [
     .patternTimedOut, .patternDisabled, .bodyNoMatch, .bodySkippedTooLarge, .bodySkippedNotText, .bodySkippedUndecodable,
@@ -48,8 +46,9 @@ enum RulePresentation {
     case .rewriteStatus(let r): f("rewriteStatus", r.status)
     case .mark(let m): m.text.map { f("markText", FlowAnnotationPresentation.colourName(forHex: m.background), short($0)) } ?? f("mark", FlowAnnotationPresentation.colourName(forHex: m.background))
     case .comment(let c):
-      c.mode == .clear ? s("comment.clear") : c.mode == .findReplace || c.mode == .regex
-        ? f("comment.findReplace", short(c.text), short(c.replacement)) : f("comment.\(c.mode == .append ? "append" : "set")", short(c.text))
+      c.mode == .clear ? s("comment.clear")
+        : c.mode == .findReplace || c.mode == .regex ? f("comment.findReplace", short(c.text), short(c.replacement))
+        : f("comment.\(c.mode == .append ? "append" : "set")", short(c.text))
     case .hide: s("hide")
     case .modifyURL(let e):
       e.mode == .findReplace ? f("modifyURL.findReplace", short(e.find), short(e.replacement)) : f("modifyURL.\(e.mode.rawValue)", short(e.mode == .regex ? e.find : e.replacement))
@@ -66,11 +65,9 @@ enum RulePresentation {
       }
     }
   }
-  static func searchFields(of r: Rule, assetName: (UUID) -> String?) -> [String] {
-    [displayName(r.name), tr(RuleKind(r)?.localizationKey ?? "rules.kind.multiple"), matchSummary(of: r), actionSummary(of: r, assetName: assetName)]
-  }
+  static func searchFields(of r: Rule, assetName: (UUID) -> String?) -> [String] { [displayName(r.name), tr(RuleKind(r)?.localizationKey ?? "rules.kind.multiple"), matchSummary(of: r), actionSummary(of: r, assetName: assetName)] }
   static func short(_ s: String) -> String { s.count > 40 ? String(s.prefix(40)) + "…" : s }
-  static func displayName(_ n: String) -> String { n.trimmed.isEmpty ? rtr("list.unnamed") : n }
+  static func displayName(_ n: String) -> String { n.trim.isEmpty ? rtr("list.unnamed") : n }
   static func resultLines(_ m: RuleMatchSummary?, ruleName: (UUID) -> String?, cardIndex: OutcomeCardIndex? = nil) -> [RuleResultLine] {
     var seen: Set<RuleOutcome> = []
     return (m?.outcomes ?? []).compactMap { o in
@@ -95,8 +92,7 @@ enum RuleEditorWindowPresentation {
     case .askSave(let n): (msg, canSave) = (rtr("editor2.close.saveMessage", n.count <= 24 ? n : String(n.prefix(24)) + "…"), true)
     case .askDiscardOnly: (msg, canSave) = (rtr("editor2.close.invalidMessage"), false)
     }
-    return .init(message: msg, detail: rtr("editor2.close.detail"), canSave: canSave,
-      saveTitle: rtr("editor2.pending.save"), discardTitle: rtr("editor2.close.dontSave"), cancelTitle: rtr("editor2.pending.cancel"))
+    return .init(message: msg, detail: rtr("editor2.close.detail"), canSave: canSave, saveTitle: rtr("editor2.pending.save"), discardTitle: rtr("editor2.close.dontSave"), cancelTitle: rtr("editor2.pending.cancel"))
   }
   static func failureMessage(_ r: RuleEditorSession.SaveResult) -> String? {
     switch r {
@@ -112,9 +108,7 @@ enum ConditionRowPresentation {
     case (true, true): rtr("editor2.hint.dateRange") case (true, false): rtr("editor2.hint.range") case (false, true): rtr("editor2.hint.date") case (false, false): nil
     }
   }
-  static func nameTitle(field f: CField, name n: String) -> String {
-    f == .certificate ? CertificateFieldPresentation.title(key: n) : (f == .clientApp && ["name", "path", "pid"].contains(n) ? rtr("condition.clientApp.\(n)") : n)
-  }
+  static func nameTitle(field f: CField, name n: String) -> String { f == .certificate ? CertificateFieldPresentation.title(key: n) : (f == .clientApp && ["name", "path", "pid"].contains(n) ? rtr("condition.clientApp.\(n)") : n) }
   static func isReadOnly(_ r: ConditionRowDraft) -> Bool { r.isLegacyShape }
 }
 struct UpgradeNoticeItem: Equatable, Identifiable { var id: String, changeClass: MigrationChangeClass, higherID, lowerID: UUID, higherName, lowerName: String }
@@ -158,16 +152,9 @@ struct DefaultTemplatePresentation: Sendable {
   func templateSet() -> DefaultTemplateSet { DefaultTemplateCatalog.build(groupName: groupName, ruleName: ruleName) }
 }
 struct RulePackClient: Sendable {
-  var read: @Sendable (URL) async throws -> RulePackPreview
-  var export: @Sendable (Set<UUID>?, [RuleGroup], [Rule]) async throws -> RulePackExport
-  var write: @Sendable (Data, URL) async throws -> Void
+  var read: @Sendable (URL) async throws -> RulePackPreview, export: @Sendable (Set<UUID>?, [RuleGroup], [Rule]) async throws -> RulePackExport, write: @Sendable (Data, URL) async throws -> Void
   static func live(assets: ManagedAssetStore, limits l: RLim, appVersion v: String) -> Self {
-    .init(
-      read: { u in
-        try await runDetached {
-          do { return try RulePackReader.inspect(fileAt: u, limits: l) } catch let e as RulePackError { throw e } catch { throw RulePackError.readFailed }
-        }
-      },
+    .init(read: { u in try await runDetached { do { return try RulePackReader.inspect(fileAt: u, limits: l) } catch let e as RulePackError { throw e } catch { throw RulePackError.readFailed } } },
       export: { try await RulePackExporter.export(groups: $1, rules: $2, selection: $0, assets: assets, limits: l, appVersion: v, now: Date()) },
       write: { d, u in try await runDetached { try d.write(to: u, options: .atomic) } })
   }
@@ -193,25 +180,16 @@ enum RulePackPresentation {
   static func exported(rules r: Int, groups g: Int) -> String { rtr("export.done", r, g) }
   static func skippedTitle(count c: Int) -> String { rtr("export.skipped.title", c) }
   static func skippedLines(_ skipped: [SkippedRule]) -> [String] {
-    skipped.map { r in
-      let k = r.reason == .directoryMapping ? "directory" : r.reason == .assetUnavailable ? "assetUnavailable" : r.reason == .assetTooLarge ? "assetTooLarge" : "noteTooLong"
-      return rtr("export.skipped.\(k)", trunc(r.name))
-    }
+    skipped.map { rtr("export.skipped.\($0.reason == .directoryMapping ? "directory" : $0.reason == .assetUnavailable ? "assetUnavailable" : $0.reason == .assetTooLarge ? "assetTooLarge" : "noteTooLong")", trunc($0.name)) }
   }
   static func trunc(_ s: String) -> String {
-    var (kept, n) = ("", 0)
-    for ch in s {
-      let sz = ch.utf8.count
-      if n + sz > 80 { break }
-      kept.append(ch)
-      n += sz
-    }
-    return kept
+    var n = 0
+    return String(s.prefix {
+      n += $0.utf8.count
+      return n <= 80
+    })
   }
-  static func groupName(forFile f: String) -> String {
-    let base = (f as NSString).deletingPathExtension
-    return rtr("import.groupName", trunc(base.isEmpty ? f : base))
-  }
+  static func groupName(forFile f: String) -> String { rtr("import.groupName", trunc(((f as NSString).deletingPathExtension).nilIfEmpty ?? f)) }
   static func byteCount(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 }
 @MainActor @Observable final class RulePackImporter {
@@ -230,7 +208,10 @@ enum RulePackPresentation {
   func begin(file u: URL) async {
     guard phase == .idle, io.model.canMutate else { return }
     io.fileName = u.lastPathComponent
-    guard u.pathExtension.low != "farx" else { return (phase = .failed(.farxUnsupported)) }
+    if u.pathExtension.lc == "farx" {
+      phase = .failed(.farxUnsupported)
+      return
+    }
     io.gen += 1
     let (mine, acc, pc) = (io.gen, io.model.fileAccess, io.client)
     phase = .reading(fileName: io.fileName)

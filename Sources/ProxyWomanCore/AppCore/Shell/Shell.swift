@@ -1,7 +1,6 @@
 import Foundation
 import Localization
 import Observation
-
 enum FlowDisplayOrder {
   static func pausedFirst(_ vis: [Flow], paused: [Int]) -> [Flow] {
     guard !paused.isEmpty else { return vis }
@@ -36,9 +35,7 @@ enum FlowOverviewPresentation {
       sec(.sizes, [row("sent", Formatting.size(f.bytesSent)), row("received", Formatting.size(f.bytesReceived))]),
       sec(.connection, [row("clientIP", f.clientIP), row("remoteIP", f.remoteIP), row("protocol", HTTPTransportPresentation.summary(f.transport)), row("tls", tls)]),
     ]
-    if let m = f.provenance.ruleMatches {
-      out.append(sec(.rules, RulePresentation.resultLines(m, ruleName: ruleName, cardIndex: cardIndex).map { .init(title: "", value: $0.text, tone: $0.tone == .attention ? .pending : .success) }))
-    }
+    if let m = f.provenance.ruleMatches { out.append(sec(.rules, RulePresentation.resultLines(m, ruleName: ruleName, cardIndex: cardIndex).map { .init(title: "", value: $0.text, tone: $0.tone == .attention ? .pending : .success) })) }
     return out
   }
 }
@@ -84,8 +81,14 @@ enum ShellPage: String, CaseIterable, Identifiable {
   func selectTab(_ tab: InspectorTab) { update { ($0.tab, $0.isCollapsed) = (tab, false) } }
   func toggleCollapsed() { update { $0.isCollapsed.toggle() } }
   func setSourceBarVisible(_ v: Bool) { update { $0.sourceBarVisible = v } }
-  func focusRequestDetails() { (page = .traffic, selectTab(.requestDetails)).1 }
-  func showRules() { (page = .traffic, selectTab(.rules)).1 }
+  func focusRequestDetails() {
+    page = .traffic
+    selectTab(.requestDetails)
+  }
+  func showRules() {
+    page = .traffic
+    selectTab(.rules)
+  }
   func setWidth(_ w: Double) {
     let c = InspectorLayout.clamped(w)
     if abs(c - inspector.width) >= 1 { update { $0.width = c } }
@@ -105,14 +108,10 @@ enum ShellCommand: CaseIterable {
 struct ShellShortcut: Hashable { var key: Character, command = true, shift = false, option = false, control = false }
 enum ShellShortcuts {
   static let table: [ShellCommand: ShellShortcut] = [
-    .showTraffic: .init(key: "1"), .showCompose: .init(key: "2"), .newRequest: .init(key: "n"),
-    .showRules: .init(key: "r", option: true), .showBreakpoints: .init(key: "b", option: true),
-    .toggleInspector: .init(key: "i", option: true), .toggleSourceBar: .init(key: "s", control: true),
-    .focusFilter: .init(key: "f", option: true), .record: .init(key: "r"), .clear: .init(key: "k"),
-    .importHAR: .init(key: "o"), .exportHAR: .init(key: "e", shift: true), .copyCurl: .init(key: "c", shift: true),
-    .repeatRequest: .init(key: "r", shift: true), .saveAsMock: .init(key: "m", shift: true),
-    .systemProxy: .init(key: "o", option: true), .noCaching: .init(key: "n", option: true),
-    .allowList: .init(key: "]", option: true), .blockList: .init(key: "[", option: true),
+    .showTraffic: .init(key: "1"), .showCompose: .init(key: "2"), .newRequest: .init(key: "n"), .showRules: .init(key: "r", option: true), .showBreakpoints: .init(key: "b", option: true),
+    .toggleInspector: .init(key: "i", option: true), .toggleSourceBar: .init(key: "s", control: true), .focusFilter: .init(key: "f", option: true), .record: .init(key: "r"), .clear: .init(key: "k"),
+    .importHAR: .init(key: "o"), .exportHAR: .init(key: "e", shift: true), .copyCurl: .init(key: "c", shift: true), .repeatRequest: .init(key: "r", shift: true), .saveAsMock: .init(key: "m", shift: true),
+    .systemProxy: .init(key: "o", option: true), .noCaching: .init(key: "n", option: true), .allowList: .init(key: "]", option: true), .blockList: .init(key: "[", option: true),
     .networkConditions: .init(key: "j", shift: true), .settings: .init(key: ","), .quit: .init(key: "q"),
   ]
   static func shortcut(for c: ShellCommand) -> ShellShortcut? { table[c] }
@@ -162,13 +161,14 @@ struct SourceBarTally: Equatable {
     }
   }
   mutating func count(_ f: Flow, _ d: Int) {
-    if f.isHidden { return (hiddenCount += d) }
-    allCount += d
-    if f.displayMark != nil { markedCount += d }
-    if f.method == "CONNECT" {
-      undecryptedCount += d
-      let v = (byHost[f.host] ?? 0) + d
-      byHost[f.host] = v > 0 ? v : nil
+    if f.isHidden { hiddenCount += d } else {
+      allCount += d
+      if f.displayMark != nil { markedCount += d }
+      if f.method == "CONNECT" {
+        undecryptedCount += d
+        let v = (byHost[f.host] ?? 0) + d
+        byHost[f.host] = v > 0 ? v : nil
+      }
     }
   }
 }
@@ -198,7 +198,5 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
   }
   var title: String { tr("settings.page.\(rawValue).title") }
-  func matches(_ q: String) -> Bool {
-    q.isEmpty || (title + " " + tr("settings.page.\(rawValue).keywords")).range(of: q, options: [.caseInsensitive, .diacriticInsensitive], locale: L10n.locale) != nil
-  }
+  func matches(_ q: String) -> Bool { q.isEmpty || (title + " " + tr("settings.page.\(rawValue).keywords")).range(of: q, options: [.caseInsensitive, .diacriticInsensitive], locale: L10n.locale) != nil }
 }
