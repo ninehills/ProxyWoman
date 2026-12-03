@@ -1,90 +1,59 @@
 import FlowStore
 import Foundation
-import Localization
+import NIOCore
 import NIOHTTP1
+import RulesEngine
 
-enum HTTPTranslationError: Error {
-    case invalidHeader, invalidContentLength, unsupportedTransferCoding, requestLengthRequired, invalidFraming
-
-    func description(localizer: Localizer = L10n.localizer) -> String {
-        let key: String
-        switch self {
-        case .invalidHeader: key = "httpTranslation.invalidHeader"
-        case .invalidContentLength: key = "httpTranslation.invalidContentLength"
-        case .unsupportedTransferCoding: key = "httpTranslation.unsupportedTransferCoding"
-        case .requestLengthRequired: key = "httpTranslation.requestLengthRequired"
-        case .invalidFraming: key = "httpTranslation.invalidFraming"
+extension HTTPHeaders {
+    var estimatedBytes: Int {
+        var total = 0
+        for (name, value) in self {
+            for v in [32, name.utf8.count, value.utf8.count] {
+                let sum = total.addingReportingOverflow(v)
+                guard !sum.overflow else { return Int.max }
+                total = sum.partialValue
+            }
         }
-        return localizer.format(key, arguments: [])
+        return total
     }
 }
 
-/// Transforms copies of semantic heads. Original fields and h2 length validation remain at
-/// the capture/codec boundary. A .http2 result is codec input, never HTTP/1 encoder input.
 enum HTTPMessageTranslation {
-    /// `bodyLength` is the exact length of the body the caller will send instead of the source's
-    /// (an edited or locally produced body); it replaces every source framing field. A zero length
-    /// leaves a request that declared no body without one. `nil` keeps the source framing.
-    static func request(_ head: HTTPRequestHead, target: RequestTarget, source: HTTPWireVersion,
-                        destination: HTTPWireVersion, endStream: Bool, bodyLength: UInt64? = nil, framingPlan: FramingPlan? = nil) throws -> HTTPRequestHead {
+    static func request(
+        _ head: HTTPRequestHead, target: RequestTarget, source: HTTPWireVersion,
+        destination: HTTPWireVersion, endStream: Bool, bodyLength: UInt64? = nil, framingPlan: FramingPlan? = nil
+    ) throws -> HTTPRequestHead {
+        var result = head
+        (result.version, result.uri) = (version(destination), head.method == .CONNECT ? target.authority : target.originForm)
         if let framingPlan {
-            var result = head
-            result.version = version(destination)
-            result.uri = head.method == .CONNECT ? target.authority : target.originForm
             result.headers = try plannedFields(framingPlan, destination: destination)
-            if !result.headers.contains(name: "host") { result.headers.add(name: destination == .http2 ? "host" : "Host", value: target.hostHeader) }
+            ensureHost(&result.headers, target: target, destination: destination)
             return result
         }
+        let codings = try prepareCodings(head.headers, hasBodyLength: bodyLength != nil, source: source, destination: destination)
+        if !codings.isEmpty, codings.last != "chunked" { throw HTTPTranslationError.unsupportedTransferCoding }
+        result.headers = try fields(head.headers, destination: destination, preserveUpgrade: source != .http2 && destination != .http2)
+        ensureHost(&result.headers, target: target, destination: destination)
         if let bodyLength {
-            try validate(head.headers)
-            var result = head
-            result.version = version(destination)
-            result.uri = head.method == .CONNECT ? target.authority : target.originForm
-            result.headers = try fields(head.headers, destination: destination, preserveUpgrade: source != .http2 && destination != .http2)
-            if !result.headers.contains(name: "host") { result.headers.add(name: destination == .http2 ? "host" : "Host", value: target.hostHeader) }
             let declared = head.headers.contains(name: "content-length") || head.headers.contains(name: "transfer-encoding")
             result.headers.remove(name: "transfer-encoding")
             if bodyLength > 0 || declared { setLength(bodyLength, on: &result.headers, destination: destination) }
             else { result.headers.remove(name: "content-length") }
-            if destination == .http1_0 {
-                result.headers.remove(name: "trailer")
-                if head.isKeepAlive { result.headers.replaceOrAdd(name: "Connection", value: "keep-alive") }
-            }
-            return result
-        }
-        let codings = try checkedCodings(head.headers, source: source, destination: destination)
-        if !codings.isEmpty, codings.last != "chunked" { throw HTTPTranslationError.unsupportedTransferCoding }
-        var result = head
-        result.version = version(destination)
-        result.uri = head.method == .CONNECT ? target.authority : target.originForm
-        result.headers = try fields(head.headers, destination: destination, preserveUpgrade: source != .http2 && destination != .http2)
-        if !result.headers.contains(name: "host") { result.headers.add(name: destination == .http2 ? "host" : "Host", value: target.hostHeader) }
-        if destination == .http2 {
-            result.headers.remove(name: "transfer-encoding")
-        } else if source == .http2 {
-            if endStream {
-                result.headers.replaceOrAdd(name: "Content-Length", value: "0")
-            } else if destination == .http1_1 {
+        } else if destination == .http2 { result.headers.remove(name: "transfer-encoding") }
+        else if source == .http2 {
+            if endStream { result.headers.replaceOrAdd(name: "Content-Length", value: "0") }
+            else if destination == .http1_1 {
                 result.headers.remove(name: "content-length")
                 result.headers.replaceOrAdd(name: "Transfer-Encoding", value: "chunked")
-            } else if !result.headers.contains(name: "content-length") {
-                throw HTTPTranslationError.requestLengthRequired
-            }
+            } else if !result.headers.contains(name: "content-length") { throw HTTPTranslationError.requestLengthRequired }
         } else if destination == .http1_0 {
-            let positiveLength = head.headers[canonicalForm: "content-length"].contains { value in
-                guard let length = UInt64(value) else { return false }
-                return length > 0
-            }
-            if !codings.isEmpty || (positiveLength && !result.headers.contains(name: "content-length")) {
-                throw HTTPTranslationError.requestLengthRequired
-            }
+            let positive = head.headers[canonicalForm: "content-length"].contains { (UInt64($0) ?? 0) > 0 }
+            if !codings.isEmpty || (positive && !result.headers.contains(name: "content-length")) { throw HTTPTranslationError.requestLengthRequired }
             result.headers.remove(name: "transfer-encoding")
         } else if !codings.isEmpty {
             result.headers.remove(name: "content-length")
             setTransferCoding(head.headers, on: &result.headers, codings: codings)
         } else if head.headers.contains(name: "content-length"), !result.headers.contains(name: "content-length") {
-            // A Connection-nominated length cannot be forwarded, but its decoded body still
-            // needs a boundary on this new hop.
             result.headers.add(name: "Transfer-Encoding", value: "chunked")
         }
         if destination == .http1_0 {
@@ -93,23 +62,17 @@ enum HTTPMessageTranslation {
         }
         return result
     }
-
-    /// `bodyLength` is the exact length of the body the caller will send instead of the source's
-    /// (an edited or local response); it replaces every source framing field. On a bodyless
-    /// HEAD/304 response it describes the representation; 1xx/204 never carry a length.
-    static func response(_ head: HTTPResponseHead, requestMethod: HTTPMethod, source: HTTPWireVersion,
-                         destination: HTTPWireVersion, endStream: Bool, bodyLength: UInt64? = nil, framingPlan: FramingPlan? = nil) throws -> HTTPResponseHead {
+    static func response(
+        _ head: HTTPResponseHead, requestMethod: HTTPMethod, source: HTTPWireVersion,
+        destination: HTTPWireVersion, endStream: Bool, bodyLength: UInt64? = nil, framingPlan: FramingPlan? = nil
+    ) throws -> HTTPResponseHead {
+        var result = head
+        result.version = version(destination)
         if let framingPlan {
-            var result = head
-            result.version = version(destination)
             result.headers = try plannedFields(framingPlan, destination: destination)
             return result
         }
-        let codings: [String]
-        if bodyLength == nil { codings = try checkedCodings(head.headers, source: source, destination: destination) }
-        else { try validate(head.headers); codings = [] }
-        var result = head
-        result.version = version(destination)
+        let codings = try prepareCodings(head.headers, hasBodyLength: bodyLength != nil, source: source, destination: destination)
         result.headers = try fields(head.headers, destination: destination, preserveUpgrade: head.status == .switchingProtocols && source != .http2 && destination != .http2)
         let bodyAllowed = responseBodyAllowed(requestMethod: requestMethod, status: head.status)
         if let bodyLength {
@@ -120,57 +83,35 @@ enum HTTPMessageTranslation {
         } else if !bodyAllowed {
             result.headers.remove(name: "transfer-encoding")
             result.headers.remove(name: "trailer")
-            if (100..<200).contains(head.status.code) || head.status == .noContent
-                || (requestMethod != .HEAD && head.status != .notModified) { result.headers.remove(name: "content-length") }
-        } else if destination == .http2 {
-            result.headers.remove(name: "transfer-encoding")
-        } else if source == .http2 && endStream {
-            result.headers.replaceOrAdd(name: "Content-Length", value: "0")
-        } else if source == .http2 && destination == .http1_1 {
+            if (100..<200).contains(head.status.code) || head.status == .noContent || (requestMethod != .HEAD && head.status != .notModified) { result.headers.remove(name: "content-length") }
+        } else if destination == .http2 { result.headers.remove(name: "transfer-encoding") }
+        else if source == .http2 && endStream { result.headers.replaceOrAdd(name: "Content-Length", value: "0") }
+        else if source == .http2 && destination == .http1_1 {
             result.headers.remove(name: "content-length")
             result.headers.replaceOrAdd(name: "Transfer-Encoding", value: "chunked")
-        } else if destination == .http1_0 {
-            result.headers.remove(name: "transfer-encoding")
-        } else if !codings.isEmpty {
+        } else if destination == .http1_0 { result.headers.remove(name: "transfer-encoding") }
+        else if !codings.isEmpty {
             result.headers.remove(name: "content-length")
             setTransferCoding(head.headers, on: &result.headers, codings: codings)
-        } else if !result.headers.contains(name: "content-length") {
-            result.headers.add(name: "Transfer-Encoding", value: "chunked")
-        }
+        } else if !result.headers.contains(name: "content-length") { result.headers.add(name: "Transfer-Encoding", value: "chunked") }
         if destination != .http2 {
             if destination == .http1_0 { result.headers.remove(name: "trailer") }
-            // Recompute bodyless persistence from the actual fields: NIO's parser caches
-            // EOF-delimited keep-alive before its HEAD skip-body override has run.
-            let sourcePersistent = responseIsPersistent(head, requestMethod: requestMethod)
-            let closeDelimited = bodyAllowed && !result.headers.contains(name: "content-length")
-                && (destination == .http1_0 || (!codings.isEmpty && codings.last != "chunked"))
+            let closeDelimited = bodyAllowed && !result.headers.contains(name: "content-length") && (destination == .http1_0 || (!codings.isEmpty && codings.last != "chunked"))
             if head.status != .switchingProtocols {
-                if closeDelimited || !sourcePersistent { result.headers.replaceOrAdd(name: "Connection", value: "close") }
+                if closeDelimited || !responseIsPersistent(head, requestMethod: requestMethod) { result.headers.replaceOrAdd(name: "Connection", value: "close") }
                 else if destination == .http1_0 { result.headers.replaceOrAdd(name: "Connection", value: "keep-alive") }
             }
         }
         return result
     }
-
-    /// Filter received hop fields before deriving this hop's full-body framing.
-    static func framingBaseFields(_ headers: HTTPHeaders, destination: HTTPWireVersion) throws -> HTTPHeaders {
-        try fields(headers, destination: destination, preserveUpgrade: false)
-    }
-
-    private static func plannedFields(_ plan: FramingPlan, destination: HTTPWireVersion) throws -> HTTPHeaders {
-        let original = HTTPHeaders(fields: plan.head.headers)
-        var result = try fields(original, destination: destination, preserveUpgrade: false)
-        if destination == .http1_1 {
-            for value in original["transfer-encoding"] { result.add(name: "Transfer-Encoding", value: value) }
+    private static func prepareCodings(_ headers: HTTPHeaders, hasBodyLength: Bool, source: HTTPWireVersion, destination: HTTPWireVersion) throws -> [String] {
+        if hasBodyLength {
+            try validate(headers)
+            return []
         }
-        if destination != .http2, plan.closeDelimited || original[canonicalForm: "connection"].contains("close") {
-            result.replaceOrAdd(name: "Connection", value: "close")
-        }
-        return result
+        return try checkedCodings(headers, source: source, destination: destination)
     }
-
-    /// HTTP/1.0 and body-forbidden trailers are capture-only. A fixed-length HTTP/1
-    /// writer must likewise omit these fields; it cannot retroactively change its head.
+    static func framingBaseFields(_ headers: HTTPHeaders, destination: HTTPWireVersion) throws -> HTTPHeaders { try fields(headers, destination: destination, preserveUpgrade: false) }
     static func trailers(_ fields: HTTPHeaders, destination: HTTPWireVersion, bodyAllowed: Bool) throws -> HTTPHeaders? {
         try validate(fields)
         guard destination != .http1_0, bodyAllowed else { return nil }
@@ -178,80 +119,47 @@ enum HTTPMessageTranslation {
         for name in ["content-length", "transfer-encoding", "host", "trailer", "te"] { result.remove(name: name) }
         return result.isEmpty ? nil : result
     }
-
     static func responseBodyAllowed(requestMethod: HTTPMethod, status: HTTPResponseStatus) -> Bool {
         requestMethod != .HEAD && !(100..<200).contains(status.code) && status != .noContent && status != .notModified
     }
-
     static func responseIsPersistent(_ head: HTTPResponseHead, requestMethod: HTTPMethod) -> Bool {
         if head.version == .http2 { return true }
         if responseBodyAllowed(requestMethod: requestMethod, status: head.status) { return head.isKeepAlive }
-        return HTTPResponseHead(version: head.version, status: head.status,
-            headers: HTTPHeaders(head.headers.map { ($0.name, $0.value) })).isKeepAlive
+        return HTTPResponseHead(version: head.version, status: head.status, headers: HTTPHeaders(head.headers.map { ($0.name, $0.value) })).isKeepAlive
     }
-
     static func requestEncoder() -> HTTPRequestEncoder {
-        var configuration = HTTPRequestEncoder.Configuration()
-        configuration.automaticallySetFramingHeaders = false
-        return HTTPRequestEncoder(configuration: configuration)
+        var c = HTTPRequestEncoder.Configuration()
+        c.automaticallySetFramingHeaders = false
+        return HTTPRequestEncoder(configuration: c)
     }
     static func responseEncoder() -> HTTPResponseEncoder {
-        var configuration = HTTPResponseEncoder.Configuration()
-        configuration.automaticallySetFramingHeaders = false
-        return HTTPResponseEncoder(configuration: configuration)
+        var c = HTTPResponseEncoder.Configuration()
+        c.automaticallySetFramingHeaders = false
+        return HTTPResponseEncoder(configuration: c)
     }
-
     static func transferCodings(_ headers: HTTPHeaders) throws -> [String] {
         var result: [String] = []
         for value in headers["transfer-encoding"] {
             for item in try codingValues(value) {
                 let coding = item.trimmingCharacters(in: .whitespaces)
-                // Transfer extension parameters are opaque entity-coding metadata on an
-                // unchanged h1 hop. Framing only depends on the final coding token.
                 let token = coding.split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)[0].trimmingCharacters(in: .whitespaces).lowercased()
-                guard !token.isEmpty, token.utf8.allSatisfy(isToken), token != "chunked" || coding.lowercased() == "chunked" else {
-                    throw HTTPTranslationError.unsupportedTransferCoding
-                }
+                guard !token.isEmpty, token.utf8.allSatisfy(WebSocketExtensionParser.isTokenByte), token != "chunked" || coding.lowercased() == "chunked" else { throw HTTPTranslationError.unsupportedTransferCoding }
                 result.append(token)
             }
         }
         if let chunk = result.firstIndex(of: "chunked"), chunk != result.count - 1 { throw HTTPTranslationError.unsupportedTransferCoding }
         return result
     }
-
-    /// Transfer parameters can contain quoted commas and escaped quotes. Preserve their
-    /// spelling; only an unquoted comma separates the framing-relevant coding tokens.
-    private static func codingValues(_ value: String) throws -> [String] {
-        var items: [String] = []
-        var item = ""
-        var quoted = false
-        var escaped = false
-        for character in value {
-            if escaped { item.append(character); escaped = false; continue }
-            if quoted && character == "\\" { item.append(character); escaped = true; continue }
-            if character == "\"" { quoted.toggle() }
-            if character == "," && !quoted { items.append(item); item = "" }
-            else { item.append(character) }
-        }
-        guard !quoted && !escaped else { throw HTTPTranslationError.unsupportedTransferCoding }
-        items.append(item)
-        return items
-    }
-
     static func validate(_ headers: HTTPHeaders) throws {
         for (name, value) in headers {
-            guard !name.isEmpty, name.utf8.allSatisfy(isToken),
-                  value.utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 != 127) }) else { throw HTTPTranslationError.invalidHeader }
+            guard !name.isEmpty, name.utf8.allSatisfy(WebSocketExtensionParser.isTokenByte), value.utf8.allSatisfy({ $0 == 9 || ($0 >= 32 && $0 != 127) }) else { throw HTTPTranslationError.invalidHeader }
         }
     }
     static func checkedCodings(_ headers: HTTPHeaders, source: HTTPWireVersion, destination: HTTPWireVersion) throws -> [String] {
         try validate(headers)
-        let lengths = headers["content-length"].flatMap { value in
-            value.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
-        }
+        let lengths = headers["content-length"].flatMap { $0.split(separator: ",", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) } }
         for length in lengths {
-            guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }), UInt64(length) != nil,
-                  length == lengths.first else { throw HTTPTranslationError.invalidContentLength }
+            guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }), UInt64(length) != nil, length == lengths.first else { throw HTTPTranslationError.invalidContentLength }
         }
         let codings = try transferCodings(headers)
         if !codings.isEmpty && !lengths.isEmpty { throw HTTPTranslationError.invalidFraming }
@@ -259,15 +167,44 @@ enum HTTPMessageTranslation {
         if destination != .http1_1 && codings.contains(where: { $0 != "chunked" }) { throw HTTPTranslationError.unsupportedTransferCoding }
         return codings
     }
+    private static func ensureHost(_ headers: inout HTTPHeaders, target: RequestTarget, destination: HTTPWireVersion) {
+        if !headers.contains(name: "host") { headers.add(name: destination == .http2 ? "host" : "Host", value: target.hostHeader) }
+    }
+    private static func plannedFields(_ plan: FramingPlan, destination: HTTPWireVersion) throws -> HTTPHeaders {
+        let original = HTTPHeaders(fields: plan.head.headers)
+        var result = try fields(original, destination: destination, preserveUpgrade: false)
+        if destination == .http1_1 { for value in original["transfer-encoding"] { result.add(name: "Transfer-Encoding", value: value) } }
+        if destination != .http2, plan.closeDelimited || original[canonicalForm: "connection"].contains("close") { result.replaceOrAdd(name: "Connection", value: "close") }
+        return result
+    }
+    private static func codingValues(_ value: String) throws -> [String] {
+        var items: [String] = [], item = "", quoted = false, escaped = false
+        for ch in value {
+            if escaped {
+                item.append(ch)
+                escaped = false
+            } else if quoted && ch == "\\" {
+                item.append(ch)
+                escaped = true
+            } else {
+                if ch == "\"" { quoted.toggle() }
+                if ch == "," && !quoted {
+                    items.append(item)
+                    item = ""
+                } else { item.append(ch) }
+            }
+        }
+        guard !quoted && !escaped else { throw HTTPTranslationError.unsupportedTransferCoding }
+        items.append(item)
+        return items
+    }
     private static func fields(_ headers: HTTPHeaders, destination: HTTPWireVersion, preserveUpgrade: Bool) throws -> HTTPHeaders {
         try validate(headers)
         let nominated = Set(headers[canonicalForm: "connection"].map { $0.lowercased() })
-        guard nominated.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy(isToken) }) else { throw HTTPTranslationError.invalidHeader }
+        guard nominated.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy(WebSocketExtensionParser.isTokenByte) }) else { throw HTTPTranslationError.invalidHeader }
         let upgrade = preserveUpgrade && nominated.contains("upgrade") && headers.contains(name: "upgrade")
-        let blocked: Set<String> = ["connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"]
-        var result = HTTPHeaders()
-        let cookies = headers["cookie"]
-        var wroteCookie = false
+        let blocked: Set<String> = ["connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"], cookies = headers["cookie"]
+        var result = HTTPHeaders(), wroteCookie = false
         for (name, value) in headers {
             let lower = name.lowercased()
             if blocked.contains(lower) || nominated.contains(lower) { continue }
@@ -279,7 +216,10 @@ enum HTTPMessageTranslation {
                 continue
             }
             if lower == "cookie" && destination != .http2 {
-                if !wroteCookie { result.add(name: name, value: cookies.joined(separator: "; ")); wroteCookie = true }
+                if !wroteCookie {
+                    result.add(name: name, value: cookies.joined(separator: "; "))
+                    wroteCookie = true
+                }
             } else { result.add(name: destination == .http2 ? lower : name, value: value) }
         }
         if upgrade {
@@ -303,8 +243,155 @@ enum HTTPMessageTranslation {
         case .http2: .init(major: 2, minor: 0)
         }
     }
-    private static func isToken(_ byte: UInt8) -> Bool {
-        (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
-            || [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126].contains(byte)
+}
+
+protocol HTTP1FramingHead: Equatable {
+    var version: HTTPVersion { get }
+    var headers: HTTPHeaders { get }
+    var isInterim: Bool { get }
+}
+extension HTTPRequestHead: HTTP1FramingHead { var isInterim: Bool { false } }
+extension HTTPResponseHead: HTTP1FramingHead { var isInterim: Bool { (100..<200).contains(status.code) && status != .switchingProtocols } }
+
+final class HTTP1TransferCodingFramer<Head: HTTP1FramingHead>: ChannelOutboundHandler, RemovableChannelHandler {
+    typealias OutboundIn = HTTPPart<Head, IOData>
+    typealias OutboundOut = OutboundIn
+    private enum State { case idle, ordinary, compound, failed }
+    private var state = State.idle
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        do {
+            switch unwrapOutboundIn(data) {
+            case .head(let head):
+                guard state == .idle, head.version.major == 1 else { throw HTTPTranslationError.invalidFraming }
+                try HTTPMessageTranslation.validate(head.headers)
+                let codings = try HTTPMessageTranslation.transferCodings(head.headers)
+                state = head.isInterim ? .idle : (codings.count > 1 && codings.last == "chunked" ? .compound : .ordinary)
+                context.write(data, promise: promise)
+            case .body(let body):
+                guard state == .ordinary || state == .compound else { throw HTTPTranslationError.invalidFraming }
+                if state == .compound, body.readableBytes > 0 {
+                    write([.body(.byteBuffer(ByteBuffer(string: String(body.readableBytes, radix: 16) + "\r\n"))), .body(body), .body(.byteBuffer(ByteBuffer(string: "\r\n")))], context: context, promise: promise)
+                } else { context.write(data, promise: promise) }
+            case .end(let fields):
+                guard state == .ordinary || state == .compound else { throw HTTPTranslationError.invalidFraming }
+                let trailers = try fields.flatMap { try HTTPMessageTranslation.trailers($0, destination: .http1_1, bodyAllowed: true) }, compound = state == .compound
+                state = .idle
+                if compound {
+                    var buffer = ByteBuffer(string: "0\r\n")
+                    if let trailers { for (name, value) in trailers { buffer.writeString(name + ": " + value + "\r\n") } }
+                    buffer.writeString("\r\n")
+                    write([.body(.byteBuffer(buffer)), .end(nil)], context: context, promise: promise)
+                } else { context.write(wrapOutboundOut(.end(trailers)), promise: promise) }
+            }
+        } catch {
+            state = .failed
+            if let promise { promise.fail(error) } else { context.fireErrorCaught(error) }
+        }
     }
+    private func write(_ parts: [OutboundOut], context: ChannelHandlerContext, promise: EventLoopPromise<Void>?) {
+        var result = context.eventLoop.makeSucceededVoidFuture()
+        for part in parts {
+            if promise != nil {
+                let sub = context.eventLoop.makePromise(of: Void.self)
+                context.write(wrapOutboundOut(part), promise: sub)
+                result = result.and(sub.futureResult).map { _ in () }
+            } else { context.write(wrapOutboundOut(part), promise: nil) }
+        }
+        if let promise { result.cascade(to: promise) }
+    }
+}
+
+struct FramingPlan { let head: HTTPMessageHead, trailers: [HeaderField], bodyAllowed: Bool, closeDelimited: Bool, outcomes: [RuleOutcomeCode] }
+
+enum BreakpointFraming {
+    static func plan(original: HTTPMessageHead, edited: HTTPMessageHead, body: HTTPBodyDescriptor,
+                     source: HTTPWireVersion, target: HTTPWireVersion, requestMethod: String, limits: RulesLimits = .init()) throws -> FramingPlan {
+        guard body.complete, let length = body.length, length >= 0 else { throw HTTPMutationError(code: .bodyIncomplete, field: .body) }
+        try HTTPMutationValidator.validateBodyEdit(original: original, edited: edited, body: body, limits: limits)
+        var allowed = true
+        if case .response(let status, _, _) = edited {
+            allowed = HTTPMessageTranslation.responseBodyAllowed(requestMethod: .init(rawValue: requestMethod), status: .init(statusCode: status))
+        }
+        var descriptor = body
+        if !allowed { (descriptor.changed, descriptor.trailers) = (false, []) }
+        let normalized = try HTTPMutationValidator.normalize(head: replacingFraming(edited, with: original.headers), body: descriptor, limits: limits)
+        var headers = try HTTPMessageTranslation.framingBaseFields(HTTPHeaders(fields: normalized.head.headers), destination: target)
+        let originalHeaders = HTTPHeaders(fields: original.headers)
+        let codings = body.changed ? [] : try HTTPMessageTranslation.checkedCodings(originalHeaders, source: source, destination: target)
+        let originalChunked = codings.last == "chunked"
+        if case .request = edited, !codings.isEmpty, !originalChunked { throw HTTPTranslationError.unsupportedTransferCoding }
+        let close = allowed && !body.changed && target != .http2 && ((!codings.isEmpty && !originalChunked)
+            || (source == .http1_0 && target == .http1_0 && !originalHeaders.contains(name: "content-length") && !originalChunked))
+        var trailers = allowed && !body.changed && target != .http1_0 ? body.trailers : [], outcomes: [RuleOutcomeCode] = []
+        if body.changed && !allowed { outcomes.append(.breakpointBodyIgnored) }
+        if body.changed && !body.trailers.isEmpty { outcomes.append(.breakpointTrailersDropped) }
+        let keepTE = allowed && !body.changed && target == .http1_1 && (!codings.isEmpty || (source == .http2 && !trailers.isEmpty))
+        headers.remove(name: "content-length")
+        headers.remove(name: "transfer-encoding")
+        if !allowed {
+            trailers = []
+            if case .response(let status, _, _) = edited, status != 204, !(100..<200).contains(status),
+               let representation = originalHeaders.first(name: "content-length") {
+                headers.add(name: target == .http2 ? "content-length" : "Content-Length", value: representation)
+            }
+        } else if keepTE {
+            if !codings.isEmpty { for value in originalHeaders["transfer-encoding"] { headers.add(name: "Transfer-Encoding", value: value) } }
+            else { headers.add(name: "Transfer-Encoding", value: "chunked") }
+        } else if !close { headers.add(name: target == .http2 ? "content-length" : "Content-Length", value: String(length)) }
+        if trailers.isEmpty { headers.remove(name: "trailer") }
+        if target != .http2, close || originalHeaders[canonicalForm: "connection"].contains("close") { headers.replaceOrAdd(name: "Connection", value: "close") }
+        if HTTPHeaders(fields: edited.headers)["content-length"] != headers["content-length"] { outcomes.append(.breakpointLengthCorrected) }
+        return FramingPlan(head: withHeaders(normalized.head, headers.fields), trailers: trailers, bodyAllowed: allowed, closeDelimited: close, outcomes: outcomes)
+    }
+    static func withHeaders(_ head: HTTPMessageHead, _ headers: [HeaderField]) -> HTTPMessageHead {
+        switch head {
+        case .request(let target, _): .request(target, headers: headers)
+        case .response(let status, let reason, _): .response(status: status, reason: reason, headers: headers)
+        }
+    }
+    static func replacingFraming(_ head: HTTPMessageHead, with fields: [HeaderField]) -> HTTPMessageHead {
+        let names: Set<String> = ["content-length", "transfer-encoding", "trailer"]
+        return withHeaders(head, head.headers.filter { !names.contains($0.name.lowercased()) } + fields.filter { names.contains($0.name.lowercased()) })
+    }
+}
+
+struct RequestReplayBuffer {
+    private var head: HTTPRequestHead?, body: ByteBuffer?, trailers: HTTPHeaders?, complete = false, size = 0
+    private let limit: Int
+    init(head: HTTPRequestHead, limit: Int = 1_048_576) {
+        self.limit = max(0, limit)
+        guard [.GET, .HEAD, .PUT, .DELETE, .OPTIONS, .TRACE].contains(head.method), !head.headers.contains(name: "upgrade"),
+              !head.headers[canonicalForm: "connection"].contains(where: { $0.lowercased() == "upgrade" }),
+              account(head.method.rawValue.utf8.count), account(head.uri.utf8.count), account(head.headers.estimatedBytes) else { return }
+        self.head = head
+    }
+    mutating func append(_ part: HTTPClientRequestPart) {
+        guard head != nil else { return }
+        guard !complete else { return discard() }
+        switch part {
+        case .head, .body(.fileRegion): discard()
+        case .body(.byteBuffer(let bytes)):
+            guard account(bytes.readableBytes) else { return discard() }
+            if !bytes.readableBytesView.isEmpty {
+                if body == nil { body = ByteBuffer() }
+                body?.writeBytes(bytes.readableBytesView)
+            }
+        case .end(let trailers):
+            if let trailers, !account(trailers.estimatedBytes) { return discard() }
+            (self.trailers, complete) = (trailers, true)
+        }
+    }
+    var replayParts: [HTTPClientRequestPart]? {
+        guard let head, complete else { return nil }
+        var parts: [HTTPClientRequestPart] = [.head(head)]
+        if let body { parts.append(.body(.byteBuffer(body))) }
+        parts.append(.end(trailers))
+        return parts
+    }
+    private mutating func account(_ count: Int) -> Bool {
+        guard count <= limit - size else { return false }
+        size += count
+        return true
+    }
+    private mutating func discard() { (head, body, trailers) = (nil, nil, nil) }
 }

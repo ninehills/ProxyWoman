@@ -3,182 +3,96 @@ import CertKit
 import Darwin
 import FlowStore
 import Foundation
+import Localization
 import NIOCore
 import NIOHTTP1
 import NIOPosix
+import NIOSSL
 import os
 import RulesEngine
 
-public enum ProxyServerError: Error, Equatable {
-    /// Every port from `port` to `port + portFallbackCount` is already in use.
-    case portUnavailable
-}
+public enum ProxyServerError: Error, Equatable { case portUnavailable }
 
-/// Internal observation boundary after each real cleanup operation; never replaces that operation.
-enum ProxyCleanupStage: Int, Sendable { case listenerClosed, transportsDrained, lookupsStopped, eventLoopsStopped }
-typealias ProxyCleanupProbe = @Sendable (ProxyCleanupStage, EventLoop) async throws -> Void
-
-/// Everything a client connection needs, captured when it is accepted, so configuration
-/// changes only affect new connections.
 struct ProxyEnvironment: Sendable {
-    /// Except `recordingEnabled`, which `recording` reads live.
-    var configuration: ProxyConfiguration
-    var recording: FlowRecording
-    /// Interception certificates (from the server's CA) and upstream TLS contexts.
-    var tls: TLSInterception
-    var passthrough: PassthroughRegistry
-    /// Shared by all connections of one server; scans run off the event loops.
-    var clientLookup: ClientLookupBatcher
-    var runConnections: ProxyRunConnections? = nil
-    var webSockets: WebSocketCaptureCoordinator? = nil
-    /// Published rules, read live when each exchange begins (nil: rules disabled).
-    var rules: RuleSnapshotProvider? = nil
-    var assets: ManagedAssetStore? = nil
-    /// Map Local directory reads (the asset store's resolver); nil fails a directory rule as unsupported.
-    var directories: MappedDirectoryResolver? = nil
-    var breakpoints: BreakpointCoordinator? = nil
-    var localResponseHooks: LocalResponseSource.Hooks? = nil
-    /// Test seam for the rule delay timer (D16): returning true means the test owns the timer and fires the
-    /// callback itself. Nil in production, where the exchange schedules on its own event loop.
-    var ruleDelayHook: RuleDelayHook? = nil
-    /// The run's bounded pool for exact body file I/O; never an event loop.
-    var fileIOPool: NIOThreadPool? = nil
-    var bodyRuntime: BreakpointBodyRuntime? = nil
-    /// This server's own listener endpoints, which a remapped request must never reach.
-    var listeners: ProxyListenerEndpoints? = nil
-    /// Allow/Block lists and the other traffic tools, read live when each exchange begins (nil:
-    /// every tool is off and traffic is handled exactly as before).
-    var traffic: TrafficPolicyProvider? = nil
+    var configuration: ProxyConfiguration, recording: FlowRecording, tls: TLSInterception
+    var passthrough: PassthroughRegistry, clientLookup: ClientLookupBatcher
+    var runConnections: ProxyRunConnections? = nil, webSockets: WebSocketCaptureCoordinator? = nil
+    var rules: RuleSnapshotProvider? = nil, assets: ManagedAssetStore? = nil, directories: MappedDirectoryResolver? = nil
+    var breakpoints: BreakpointCoordinator? = nil, fileIOPool: NIOThreadPool? = nil, bodyRuntime: BreakpointBodyRuntime? = nil
+    var listeners: ProxyListenerEndpoints? = nil, traffic: TrafficPolicyProvider? = nil
 }
 
-/// Takes a rule delay over: the requested delay and the callback that resumes the exchange (callable from any thread).
-typealias RuleDelayHook = @Sendable (TimeAmount, @escaping @Sendable () -> Void) -> Bool
-
-/// Where new flows go. Read each time an exchange or tunnel would begin, so pausing or resuming
-/// applies to open connections too; flows that already began are recorded to their end.
 struct FlowRecording: Sendable {
-    let store: FlowStore
-    let isEnabled: ManagedAtomic<Bool>
-    let webSocketController: WebSocketRecordingController
+    let store: FlowStore, isEnabled: ManagedAtomic<Bool>, webSocketController: WebSocketRecordingController
     init(store: FlowStore, isEnabled: ManagedAtomic<Bool>) {
-        self.store = store; self.isEnabled = isEnabled
-        self.webSocketController = WebSocketRecordingController(store: store)
-        self.webSocketController.setEnabled(isEnabled.load(ordering: .relaxed), revision: 1)
+        (self.store, self.isEnabled, self.webSocketController) = (store, isEnabled, WebSocketRecordingController(store: store))
+        webSocketController.setEnabled(isEnabled.load(ordering: .relaxed), revision: 1)
     }
-
-    /// The store to begin a new flow in, or nil while recording is paused.
     var activeStore: FlowStore? { isEnabled.load(ordering: .relaxed) ? store : nil }
 }
 
-/// The HTTP proxy listener on `listenHost`.
 public final class ProxyServer: Sendable {
     private struct Running: Sendable {
-        var group: MultiThreadedEventLoopGroup
-        var threadPool: NIOThreadPool
-        var fileIOPool: NIOThreadPool
-        var directoryOwner: SpoolDirectoryOwner
-        var channel: Channel
-        var port: Int
-        var connections: ProxyRunConnections
-        var webSockets: WebSocketCaptureCoordinator
+        var group: MultiThreadedEventLoopGroup, threadPool: NIOThreadPool, fileIOPool: NIOThreadPool
+        var directoryOwner: SpoolDirectoryOwner, channel: Channel, port: Int
+        var connections: ProxyRunConnections, webSockets: WebSocketCaptureCoordinator
     }
-
     private enum Lifecycle: Sendable {
-        case stopped
-        case starting(UUID, Task<Running, Error>)
-        case running(Running)
-        case stopping(UUID, Task<Void, Error>)
+        case stopped, starting(UUID, Task<Running, Error>), running(Running), stopping(UUID, Task<Void, Error>)
     }
-
     private struct State: Sendable {
-        var configuration: ProxyConfiguration
-        var lifecycle: Lifecycle = .stopped
-        var recordingRevision: UInt64 = 1
+        var configuration: ProxyConfiguration, lifecycle: Lifecycle = .stopped, recordingRevision: UInt64 = 1
     }
-
-    private let state: OSAllocatedUnfairLock<State>
-    private let tls: TLSInterception
-    private let recording: FlowRecording
-    private let traffic = TrafficMeter()
-    private let passthrough: PassthroughRegistry
-    private let processLookup: ProcessLookup
-    private let drainDeadline: ProxyDrainDeadline
-    private let webSocketHooks: WebSocketObservationHooks
-    private let cleanupProbe: ProxyCleanupProbe?
-    private let rules: RuleSnapshotProvider?
-    private let assets: ManagedAssetStore?
-    private let breakpoints: BreakpointCoordinator?
-    private let localResponseHooks: LocalResponseSource.Hooks?
-    private let ruleDelayHook: RuleDelayHook?
-    private let listeners = ProxyListenerEndpoints()
-    private let trafficPolicy: TrafficPolicyProvider?
-    private let bodyRuntime: BreakpointBodyRuntime
-    /// Explicit Compose sends through this server's upstream path; available while it runs.
+    private let state: OSAllocatedUnfairLock<State>, tls: TLSInterception, recording: FlowRecording, traffic = TrafficMeter()
+    private let passthrough: PassthroughRegistry, processLookup: ProcessLookup, drainDeadline: ProxyDrainDeadline
+    private let rules: RuleSnapshotProvider?, assets: ManagedAssetStore?, breakpoints: BreakpointCoordinator?
+    private let listeners = ProxyListenerEndpoints(), trafficPolicy: TrafficPolicyProvider?, bodyRuntime: BreakpointBodyRuntime
     public let compose: ComposeService
-
     public convenience init(
-        configuration: ProxyConfiguration, certificateAuthority: CertificateAuthority,
-        store: FlowStore, passthrough: PassthroughRegistry, processLookup: ProcessLookup = .live,
-        rules: RuleSnapshotProvider? = nil, assets: ManagedAssetStore? = nil, breakpoints: BreakpointCoordinator? = nil,
+        configuration: ProxyConfiguration, certificateAuthority: CertificateAuthority, store: FlowStore,
+        passthrough: PassthroughRegistry, processLookup: ProcessLookup = .live, rules: RuleSnapshotProvider? = nil,
+        assets: ManagedAssetStore? = nil, breakpoints: BreakpointCoordinator? = nil,
         breakpointSpoolDirectory: URL? = nil, traffic: TrafficPolicyProvider? = nil
     ) {
-        self.init(configuration: configuration, certificateAuthority: certificateAuthority, store: store,
-                  passthrough: passthrough, processLookup: processLookup, drainDeadline: .standard, rules: rules, assets: assets, breakpoints: breakpoints,
-                  breakpointSpoolDirectory: breakpointSpoolDirectory, traffic: traffic)
+        self.init(
+            configuration: configuration, certificateAuthority: certificateAuthority, store: store, passthrough: passthrough,
+            processLookup: processLookup, drainDeadline: .standard, rules: rules, assets: assets, breakpoints: breakpoints,
+            breakpointSpoolDirectory: breakpointSpoolDirectory, traffic: traffic)
     }
-
-    init(configuration: ProxyConfiguration, certificateAuthority: CertificateAuthority,
-         store: FlowStore, passthrough: PassthroughRegistry, processLookup: ProcessLookup,
-         drainDeadline: ProxyDrainDeadline, webSocketHooks: WebSocketObservationHooks = .init(),
-         cleanupProbe: ProxyCleanupProbe? = nil, rules: RuleSnapshotProvider? = nil, assets: ManagedAssetStore? = nil, breakpoints: BreakpointCoordinator? = nil,
-         localResponseHooks: LocalResponseSource.Hooks? = nil, bodyRuntime: BreakpointBodyRuntime? = nil,
-         breakpointSpoolDirectory: URL? = nil, composeLimits: ComposeService.Limits? = nil,
-         composeLifetimes: ComposeLifetimeProbe? = nil, traffic: TrafficPolicyProvider? = nil,
-         ruleDelayHook: RuleDelayHook? = nil) {
+    init(
+        configuration: ProxyConfiguration, certificateAuthority: CertificateAuthority, store: FlowStore,
+        passthrough: PassthroughRegistry, processLookup: ProcessLookup, drainDeadline: ProxyDrainDeadline,
+        rules: RuleSnapshotProvider? = nil, assets: ManagedAssetStore? = nil, breakpoints: BreakpointCoordinator? = nil,
+        bodyRuntime: BreakpointBodyRuntime? = nil, breakpointSpoolDirectory: URL? = nil,
+        composeLimits: ComposeService.Limits? = nil, traffic: TrafficPolicyProvider? = nil
+    ) {
         let limits = breakpoints?.limits ?? RulesLimits()
-        self.compose = ComposeService(limits: composeLimits ?? ComposeService.Limits(limits), lifetimes: composeLifetimes)
-        let spoolDirectory = breakpointSpoolDirectory ?? FileManager.default.temporaryDirectory
-            .appendingPathComponent("ProxyWoman-Breakpoints-" + UUID().uuidString)
-        self.bodyRuntime = bodyRuntime ?? BreakpointBodyRuntime(directory: spoolDirectory,
-            budgets: assets?.bodyBudgets ?? OwnedFileBudgets(limits: limits), limits: limits)
-        self.cleanupProbe = cleanupProbe
-        self.rules = rules
-        self.assets = assets
-        self.breakpoints = breakpoints
-        self.localResponseHooks = localResponseHooks
-        self.ruleDelayHook = ruleDelayHook
-        self.trafficPolicy = traffic
-        self.webSocketHooks = webSocketHooks
-        self.drainDeadline = drainDeadline
+        let dir = breakpointSpoolDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("ProxyWoman-Breakpoints-" + UUID().uuidString)
+        self.compose = ComposeService(limits: composeLimits ?? ComposeService.Limits(limits))
+        self.bodyRuntime = bodyRuntime ?? BreakpointBodyRuntime(directory: dir, budgets: assets?.bodyBudgets ?? OwnedFileBudgets(limits: limits), limits: limits)
+        (self.rules, self.assets, self.breakpoints, self.trafficPolicy, self.drainDeadline) = (rules, assets, breakpoints, traffic, drainDeadline)
         self.state = OSAllocatedUnfairLock(initialState: State(configuration: configuration))
         self.tls = TLSInterception(certificateAuthority: certificateAuthority)
         self.recording = FlowRecording(store: store, isEnabled: ManagedAtomic(configuration.recordingEnabled))
-        self.passthrough = passthrough
-        self.processLookup = processLookup
+        (self.passthrough, self.processLookup) = (passthrough, processLookup)
     }
-
-    /// Binds a new run, waiting for any old run's actual cleanup before restarting.
     public func start() async throws {
         while true {
-            let lifecycle = state.withLock { state in
-                if case .stopped = state.lifecycle {
-                    let id = UUID(), configuration = state.configuration
-                    state.lifecycle = .starting(id, Task { try await self.makeRunning(configuration) })
+            let lifecycle = state.withLock { s in
+                if case .stopped = s.lifecycle {
+                    let id = UUID(), config = s.configuration
+                    s.lifecycle = .starting(id, Task { try await self.makeRunning(config) })
                 }
-                return state.lifecycle
+                return s.lifecycle
             }
             switch lifecycle {
             case .starting(let id, let task):
                 do {
                     let running = try await task.value
-                    state.withLock { state in
-                        if case .starting(let current, _) = state.lifecycle, current == id { state.lifecycle = .running(running) }
-                    }
+                    state.withLock { if case .starting(let cur, _) = $0.lifecycle, cur == id { $0.lifecycle = .running(running) } }
                     return
                 } catch {
-                    state.withLock { state in
-                        if case .starting(let current, _) = state.lifecycle, current == id { state.lifecycle = .stopped }
-                    }
+                    state.withLock { if case .starting(let cur, _) = $0.lifecycle, cur == id { $0.lifecycle = .stopped } }
                     throw error
                 }
             case .stopping(_, let cleanup): try await cleanup.value
@@ -187,138 +101,99 @@ public final class ProxyServer: Sendable {
             }
         }
     }
-
     private func makeRunning(_ configuration: ProxyConfiguration) async throws -> Running {
         bodyRuntime.beginRun()
         breakpoints?.beginRun()
         let group = MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount)
-        let threadPool = NIOThreadPool(numberOfThreads: 2)
+        let threadPool = NIOThreadPool(numberOfThreads: 2), fileIOPool = NIOThreadPool(numberOfThreads: 2)
         threadPool.start()
-        let fileIOPool = NIOThreadPool(numberOfThreads: 2)
         fileIOPool.start()
         let connections = ProxyRunConnections(loop: group.next(), deadline: drainDeadline)
-        let webSockets = WebSocketCaptureCoordinator(store: recording.store, hooks: webSocketHooks, controller: recording.webSocketController)
-        let bodyIO = bodyRuntime.makeIO(eventLoop: group.next(), pool: fileIOPool)
+        let webSockets = WebSocketCaptureCoordinator(store: recording.store, controller: recording.webSocketController)
         var directoryOwner: SpoolDirectoryOwner?
         do {
-            // Preparation, cross-process ownership and recovery all precede listener admission.
-            let owner = try await bodyIO.prepareRun()
+            let owner = try await bodyRuntime.makeIO(eventLoop: group.next(), pool: fileIOPool).prepareRun()
             directoryOwner = owner
             let clientLookup = ClientLookupBatcher(processLookup: processLookup, threadPool: threadPool)
-            let channel = try await bind(configuration, group: group, clientLookup: clientLookup, connections: connections,
-                                         webSockets: webSockets, fileIOPool: fileIOPool)
-            // Nothing can fail after the bind: Compose may use this run's loops from now on.
+            let channel = try await bind(configuration, group: group, clientLookup: clientLookup, connections: connections, webSockets: webSockets, fileIOPool: fileIOPool)
             compose.beginRun(ComposeService.Runtime(loops: group, environment: { [self] in
-                var environment = makeEnvironment(clientLookup: clientLookup, connections: connections, webSockets: webSockets,
-                                                  fileIOPool: fileIOPool)
-                // A Compose send owns its virtual client; it is not one of the run's client connections.
-                environment.runConnections = nil
-                return environment
+                var env = makeEnvironment(clientLookup: clientLookup, connections: connections, webSockets: webSockets, fileIOPool: fileIOPool)
+                env.runConnections = nil
+                return env
             }))
             return Running(group: group, threadPool: threadPool, fileIOPool: fileIOPool, directoryOwner: owner, channel: channel,
-                port: channel.localAddress?.port ?? configuration.port, connections: connections, webSockets: webSockets)
+                           port: channel.localAddress?.port ?? configuration.port, connections: connections, webSockets: webSockets)
         } catch {
             connections.stopAdmission()
             webSockets.stopAdmission()
-            // Design §11: revoke paused tickets before the bounded drain (they keep exchanges open).
-            breakpoints?.shutdown()
-            let loop = group.next()
-            do { try await connections.drain().get(); try await cleanupProbe?(.transportsDrained, loop) } catch {}
-            await webSockets.shutdown()
-            await bodyRuntime.drain()
-            if let owner = directoryOwner {
-                _ = try? await bodyIO.run { owner.release() }.get()
-            }
-            try? await fileIOPool.shutdownGracefully()
-            do { try await threadPool.shutdownGracefully(); try await cleanupProbe?(.lookupsStopped, loop) } catch {}
-            do { try await group.shutdownGracefully(); try await cleanupProbe?(.eventLoopsStopped, loop) } catch {}
+            _ = await teardown(channel: nil, connections: connections, webSockets: webSockets, directoryOwner: directoryOwner,
+                               fileIOPool: fileIOPool, threadPool: threadPool, group: group, loop: group.next(), stopCompose: false)
             throw error
         }
     }
-
-    /// One run-owned cleanup task: all callers join it, even if a caller is cancelled.
-    /// Stop admission first, let accepted exchanges deliver through grace, then cancel the rest.
+    private func teardown(
+        channel: Channel?, connections: ProxyRunConnections, webSockets: WebSocketCaptureCoordinator, directoryOwner: SpoolDirectoryOwner?,
+        fileIOPool: NIOThreadPool, threadPool: NIOThreadPool, group: MultiThreadedEventLoopGroup, loop: EventLoop, stopCompose: Bool
+    ) async -> Error? {
+        var failure: Error?
+        func capture(_ work: () async throws -> Void) async { do { try await work() } catch { if failure == nil { failure = error } } }
+        breakpoints?.shutdown()
+        if let channel {
+            await capture { try await channel.close().get() }
+            listeners.removeAll()
+        }
+        await capture { try await connections.drain().get() }
+        if stopCompose {
+            await compose.shutdown()
+            breakpoints?.shutdown()
+        }
+        await webSockets.shutdown()
+        await bodyRuntime.drain()
+        if let owner = directoryOwner { await capture { try await fileIOPool.runIfActive(eventLoop: loop) { owner.release() }.get() } }
+        await capture { try await fileIOPool.shutdownGracefully() }
+        await capture { try await threadPool.shutdownGracefully() }
+        await capture { try await group.shutdownGracefully() }
+        return failure
+    }
     public func stop() async throws {
         while true {
-            let lifecycle = state.withLock { state in
-                if case .running(let running) = state.lifecycle {
+            let lifecycle = state.withLock { s in
+                if case .running(let r) = s.lifecycle {
                     let id = UUID()
-                    running.connections.stopAdmission()
-                    running.webSockets.stopAdmission()
+                    r.connections.stopAdmission()
+                    r.webSockets.stopAdmission()
                     compose.stopAdmission()
-                    state.lifecycle = .stopping(id, Task {
-                        var failure: Error?
-                        // Design §11: admission stopped, now revoke every paused ticket (idempotent; new
-                        // reservations fail as capacity) before the drain, which a paused exchange would
-                        // otherwise hold until its deadline, and so a late Continue cannot forward.
-                        self.breakpoints?.shutdown()
-                        let loop = running.channel.eventLoop
-                        do { try await running.channel.close().get(); try await self.cleanupProbe?(.listenerClosed, loop) } catch { failure = error }
-                        self.listeners.removeAll()
-                        do { try await running.connections.drain().get(); try await self.cleanupProbe?(.transportsDrained, loop) } catch { if failure == nil { failure = error } }
-                        // C6: after the client connections drained, before WebSockets and the loops stop.
-                        await self.compose.shutdown()
-                        // Still stopped: a ticket reserved since the first call is ended here too.
-                        self.breakpoints?.shutdown()
-                        await running.webSockets.shutdown()
-                        await self.bodyRuntime.drain()
-                        // Pin drain includes source/import unlink settlement; only now can another
-                        // process own/sweep this directory. Release on the same still-active pool.
-                        do {
-                            try await running.fileIOPool.runIfActive(eventLoop: loop) { running.directoryOwner.release() }.get()
-                        } catch { if failure == nil { failure = error } }
-                        // Exchanges are drained: settle their remaining file work before loops stop.
-                        do { try await running.fileIOPool.shutdownGracefully() } catch { if failure == nil { failure = error } }
-                        // Lookups complete back on live loops; always attempt every cleanup stage.
-                        do { try await running.threadPool.shutdownGracefully(); try await self.cleanupProbe?(.lookupsStopped, loop) } catch { if failure == nil { failure = error } }
-                        do { try await running.group.shutdownGracefully(); try await self.cleanupProbe?(.eventLoopsStopped, loop) } catch { if failure == nil { failure = error } }
-                        self.state.withLock { state in
-                            if case .stopping(let current, _) = state.lifecycle, current == id { state.lifecycle = .stopped }
-                        }
+                    s.lifecycle = .stopping(id, Task {
+                        let failure = await self.teardown(
+                            channel: r.channel, connections: r.connections, webSockets: r.webSockets, directoryOwner: r.directoryOwner,
+                            fileIOPool: r.fileIOPool, threadPool: r.threadPool, group: r.group, loop: r.channel.eventLoop, stopCompose: true)
+                        self.state.withLock { if case .stopping(let cur, _) = $0.lifecycle, cur == id { $0.lifecycle = .stopped } }
                         if let failure { throw failure }
                     })
                 }
-                return state.lifecycle
+                return s.lifecycle
             }
             switch lifecycle {
-            case .stopping(_, let task): try await task.value; return
+            case .stopping(_, let task): return try await task.value
             case .starting: try await start()
             case .stopped: return
             case .running: continue
             }
         }
     }
-
-    public var boundPort: Int? {
-        state.withLock { state in
-            guard case .running(let running) = state.lifecycle else { return nil }
-            return running.port
-        }
-    }
-
-    /// Only affects connections accepted afterwards; `recordingEnabled` affects every exchange
-    /// or tunnel that begins afterwards.
+    public var boundPort: Int? { state.withLock { if case .running(let r) = $0.lifecycle { r.port } else { nil } } }
+    public func trafficTotals() -> TrafficTotals { traffic.totals }
+    public func updateConditionBodyBytes(_ bytes: Int) { bodyRuntime.updateConditionBodyBytes(bytes) }
     public func updateConfiguration(_ mutate: @Sendable (inout ProxyConfiguration) -> Void) {
-        let update = state.withLock { state in
-            let before = state.configuration.recordingEnabled
-            mutate(&state.configuration)
-            recording.isEnabled.store(state.configuration.recordingEnabled, ordering: .relaxed)
-            if before != state.configuration.recordingEnabled && state.recordingRevision < .max { state.recordingRevision += 1 }
-            return (state.configuration.recordingEnabled, state.recordingRevision)
+        let (enabled, revision) = state.withLock { s -> (Bool, UInt64) in
+            let before = s.configuration.recordingEnabled
+            mutate(&s.configuration)
+            recording.isEnabled.store(s.configuration.recordingEnabled, ordering: .relaxed)
+            if before != s.configuration.recordingEnabled && s.recordingRevision < .max { s.recordingRevision += 1 }
+            return (s.configuration.recordingEnabled, s.recordingRevision)
         }
-        recording.webSocketController.setEnabled(update.0, revision: update.1)
+        recording.webSocketController.setEnabled(enabled, revision: revision)
     }
-
-    /// Bytes relayed since this server was created (not reset by `stop()`), recorded or not.
-    public func trafficTotals() -> TrafficTotals {
-        traffic.totals
-    }
-
-    /// Updates `conditionBodyBytes` for live exchanges (including keep-alive connections) without restarting the server.
-    public func updateConditionBodyBytes(_ bytes: Int) {
-        bodyRuntime.updateConditionBodyBytes(bytes)
-    }
-
     private func bind(
         _ configuration: ProxyConfiguration, group: MultiThreadedEventLoopGroup, clientLookup: ClientLookupBatcher,
         connections: ProxyRunConnections, webSockets: WebSocketCaptureCoordinator, fileIOPool: NIOThreadPool
@@ -329,47 +204,440 @@ public final class ProxyServer: Sendable {
             .childChannelOption(ChannelOptions.socketOption(.tcp_nodelay), value: 1)
             .childChannelInitializer { [self] channel in
                 guard connections.accept(channel) else { return channel.close() }
-                let environment = makeEnvironment(clientLookup: clientLookup, connections: connections, webSockets: webSockets,
-                                                  fileIOPool: fileIOPool)
+                let env = makeEnvironment(clientLookup: clientLookup, connections: connections, webSockets: webSockets, fileIOPool: fileIOPool)
                 return channel.eventLoop.makeCompletedFuture {
                     var handlers: [ChannelHandler] = [TrafficCountingHandler(meter: traffic)]
-                    // The upload gate; exchanges bind it to their target (ClientConnectionContext).
                     if let trafficPolicy { handlers.append(ConnectionPacer(direction: .upload, traffic: trafficPolicy)) }
                     handlers += [
                         HTTPMessageTranslation.responseEncoder(), HTTP1TransferCodingFramer<HTTPResponseHead>(),
                         ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
-                        ProxyHandler(mode: .forwardProxy, environment: environment),
+                        ProxyHandler(mode: .forwardProxy, environment: env),
                     ]
                     try channel.pipeline.syncOperations.addHandlers(handlers)
                 }
             }
-
-        let lastPort = min(65535, configuration.port + max(0, configuration.portFallbackCount))
-        for port in configuration.port...lastPort {
+        for port in configuration.port...min(65535, configuration.port + max(0, configuration.portFallbackCount)) {
             do {
-                let bindHost = configuration.acceptsLANConnections ? "0.0.0.0" : configuration.listenHost
-                let channel = try await bootstrap.bind(host: bindHost, port: port).get()
+                let channel = try await bootstrap.bind(host: configuration.acceptsLANConnections ? "0.0.0.0" : configuration.listenHost, port: port).get()
                 listeners.add(channel.localAddress)
                 return channel
-            } catch let error as IOError where error.errnoCode == EADDRINUSE {
-                continue
-            }
+            } catch let error as IOError where error.errnoCode == EADDRINUSE { continue }
         }
         throw ProxyServerError.portUnavailable
     }
-
     private func makeEnvironment(
-        clientLookup: ClientLookupBatcher, connections: ProxyRunConnections, webSockets: WebSocketCaptureCoordinator,
-        fileIOPool: NIOThreadPool
+        clientLookup: ClientLookupBatcher, connections: ProxyRunConnections, webSockets: WebSocketCaptureCoordinator, fileIOPool: NIOThreadPool
     ) -> ProxyEnvironment {
         ProxyEnvironment(
-            configuration: state.withLock { $0.configuration },
-            recording: recording,
-            tls: tls,
-            passthrough: passthrough,
-            clientLookup: clientLookup, runConnections: connections, webSockets: webSockets,
-            rules: rules, assets: assets, directories: assets?.directoryResolver(), breakpoints: breakpoints,
-            localResponseHooks: localResponseHooks, ruleDelayHook: ruleDelayHook, fileIOPool: fileIOPool, bodyRuntime: bodyRuntime, listeners: listeners,
-            traffic: trafficPolicy)
+            configuration: state.withLock { $0.configuration }, recording: recording, tls: tls, passthrough: passthrough,
+            clientLookup: clientLookup, runConnections: connections, webSockets: webSockets, rules: rules, assets: assets,
+            directories: assets?.directoryResolver(), breakpoints: breakpoints, fileIOPool: fileIOPool,
+            bodyRuntime: bodyRuntime, listeners: listeners, traffic: trafficPolicy)
+    }
+}
+
+final class ProxyHandler: ChannelInboundHandler, RemovableChannelHandler {
+    typealias InboundIn = HTTPServerRequestPart
+    typealias OutboundOut = HTTPServerResponsePart
+    enum Mode { case forwardProxy, mitm(host: String, port: Int) }
+    private final class LocalExchange {
+        let requestHead: HTTPRequestHead, target: RequestTarget?, keepAlive: Bool
+        var requestComplete = false, responseComplete = false, isConnect = false, lastClientWrite: EventLoopFuture<Void>?
+        init(requestHead: HTTPRequestHead, target: RequestTarget?, isConnect: Bool = false) {
+            (self.requestHead, self.target, self.isConnect) = (requestHead, target, isConnect)
+            let upgrade = requestHead.headers.contains(name: "upgrade") && requestHead.headers[canonicalForm: "connection"].contains { $0.lowercased() == "upgrade" }
+            self.keepAlive = requestHead.isKeepAlive && !upgrade && requestHead.method != .CONNECT
+        }
+    }
+    static var upgradeNote: String { L10n.string("proxyFailure.webSocketUpgradeNote") }
+    static let connectEstablished = "HTTP/1.1 200 Connection Established\r\n\r\n"
+    static var upstreamHandshakeTimeout: String { L10n.string("proxyFailure.upstreamTLSTimeout") }
+    static let clientLookupGrace: TimeAmount = .milliseconds(50)
+    static let discardUploadTimeout: TimeAmount = .seconds(2)
+    private let mode: Mode, connector: UpstreamConnector, connectionFactory: UpstreamConnectionFactory?, inheritedClientLookup: EventLoopFuture<ClientApp?>?
+    let environment: ProxyEnvironment
+    private(set) var connection: ClientConnectionContext?, context: ChannelHandlerContext?
+    private var exchange: HTTPExchange?, localExchange: LocalExchange?
+    private var queuedParts = CircularBuffer<(part: HTTPServerRequestPart, bytes: Int)>(), queuedBytes = 0
+    private var clientReading = true, exchangeReading = true, closing = false, discardingInput = false, requestReadBatch = false
+    init(mode: Mode, environment: ProxyEnvironment, inheritedClientLookup: EventLoopFuture<ClientApp?>? = nil,
+         connectionFactory: UpstreamConnectionFactory? = nil, inheritedConnection: ClientConnectionContext? = nil) {
+        (self.mode, self.environment, self.inheritedClientLookup, self.connectionFactory, self.connection) = (
+            mode, environment, inheritedClientLookup, connectionFactory, inheritedConnection)
+        self.connector = UpstreamConnector(configuration: environment.configuration, traffic: environment.traffic)
+    }
+    func handlerAdded(context: ChannelHandlerContext) {
+        self.context = context
+        if context.channel.isActive { startConnection(context) }
+    }
+    func handlerRemoved(context: ChannelHandlerContext) {
+        clearQueuedParts()
+        self.context = nil
+    }
+    func channelActive(context: ChannelHandlerContext) {
+        startConnection(context)
+        context.fireChannelActive()
+    }
+    private func startConnection(_ context: ChannelHandlerContext) {
+        guard connection == nil else { return }
+        let lookup: EventLoopFuture<ClientApp?> = if let inheritedClientLookup { inheritedClientLookup }
+        else if let clientPort = context.channel.remoteAddress?.port, let proxyPort = context.channel.localAddress?.port {
+            environment.clientLookup.lookup(clientPort: clientPort, proxyPort: proxyPort, on: context.eventLoop)
+        } else { context.eventLoop.makeSucceededFuture(nil) }
+        connection = ClientConnectionContext(channel: context.channel, environment: environment, clientLookup: lookup, connectionFactory: connectionFactory)
+    }
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard !closing else { return }
+        requestReadBatch = true
+        let part = unwrapInboundIn(data)
+        if exchange?.requestComplete == true || localExchange?.requestComplete == true {
+            appendQueuedPart(part)
+            updateClientReading()
+        } else { process(part) }
+    }
+    func channelReadComplete(context: ChannelHandlerContext) {
+        requestReadBatch = false
+        exchange?.requestReadComplete()
+        context.fireChannelReadComplete()
+    }
+    func channelWritabilityChanged(context: ChannelHandlerContext) {
+        exchange?.downstreamWritabilityChanged(context.channel.isWritable)
+        context.fireChannelWritabilityChanged()
+    }
+    func channelInactive(context: ChannelHandlerContext) {
+        closing = true
+        connection?.close(error: nil)
+        (exchange, localExchange) = (nil, nil)
+        clearQueuedParts()
+        context.fireChannelInactive()
+    }
+    func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
+    private func process(_ part: HTTPServerRequestPart) {
+        if let exchange {
+            if requestReadBatch { exchange.requestReadStarted() }
+            exchange.receiveRequest(part)
+        } else if let localExchange {
+            if case .end = part {
+                localExchange.requestComplete = true
+                if localExchange.isConnect { beginConnect(localExchange) } else { finishLocal(localExchange) }
+            }
+        } else if case .head(let head) = part { startExchange(head) }
+    }
+    private func startExchange(_ head: HTTPRequestHead) {
+        guard connection?.permitsExchange == true else { return closeClient() }
+        switch mode {
+        case .forwardProxy:
+            if head.method == .CONNECT { return startConnect(head) }
+            if let pem = environment.configuration.rootCertificatePEM, CertificateDownload.matches(head.uri) {
+                return respondLocally(to: head, status: .ok, body: pem, contentType: CertificateDownload.contentType,
+                                      extraHeaders: [("Content-Disposition", "attachment; filename=\"\(CertificateDownload.fileName)\"")])
+            }
+            guard let target = RequestTarget(absoluteForm: head.uri) else {
+                return respondLocally(to: head, status: head.uri.hasPrefix("/") ? .ok : .badRequest,
+                                      body: head.uri.hasPrefix("/")
+                                          ? L10n.format("proxyFailure.proxyRunning", environment.configuration.productName)
+                                          : L10n.format("proxyFailure.unsupportedRequest", head.method.rawValue, head.uri))
+            }
+            startProxiedExchange(head, target: target, scheme: "http")
+        case .mitm(let host, let port):
+            guard head.uri.hasPrefix("/") else {
+                return respondLocally(to: head, status: .badRequest, body: L10n.format("proxyFailure.unsupportedRequest", head.method.rawValue, head.uri))
+            }
+            startProxiedExchange(head, target: RequestTarget(host: host, port: port, originForm: head.uri, defaultPort: 443), scheme: "https")
+        }
+    }
+    private func startProxiedExchange(_ head: HTTPRequestHead, target: RequestTarget, scheme: String) {
+        guard let context, let connection else { return }
+        exchange = HTTPExchange(
+            requestHead: head, target: target, scheme: scheme, downstream: Writer(owner: self, channel: context.channel),
+            connection: connection, transport: .init(downstreamRequest: HTTPWireVersion(head.version)), requestReadBatch: requestReadBatch)
+        exchange?.execute()
+        updateClientReading()
+    }
+    private func respondLocally(to head: HTTPRequestHead, status: HTTPResponseStatus, body: String,
+                                contentType: String = "text/plain; charset=utf-8", extraHeaders: [(String, String)] = []) {
+        guard connection?.admitLocalOperation() == true else { return closeClient() }
+        let ex = LocalExchange(requestHead: head, target: nil)
+        localExchange = ex
+        writeLocalResponse(status: status, body: body, for: ex, contentType: contentType, extraHeaders: extraHeaders)
+        updateClientReading()
+    }
+    private func writeLocalResponse(status: HTTPResponseStatus, body: String, for exchange: LocalExchange,
+                                    contentType: String = "text/plain; charset=utf-8", extraHeaders: [(String, String)] = []) {
+        guard let context else { return }
+        let bytes = ByteBuffer(string: body)
+        var headers = HTTPHeaders([("Content-Type", contentType)] + extraHeaders + [("Content-Length", String(bytes.readableBytes))])
+        if !exchange.keepAlive { headers.add(name: "Connection", value: "close") }
+        else if exchange.requestHead.version == .http1_0 { headers.add(name: "Connection", value: "keep-alive") }
+        let version: HTTPVersion = exchange.requestHead.version == .http1_0 ? .http1_0 : .http1_1
+        context.write(wrapOutboundOut(.head(.init(version: version, status: status, headers: headers))), promise: nil)
+        if exchange.requestHead.method != .HEAD { context.write(wrapOutboundOut(.body(.byteBuffer(bytes))), promise: nil) }
+        exchange.lastClientWrite = context.writeAndFlush(wrapOutboundOut(.end(nil)))
+        exchange.responseComplete = true
+        finishLocal(exchange)
+    }
+    private func localFailure(_ exchange: LocalExchange, status: HTTPResponseStatus = .badGateway, message: String) {
+        writeLocalResponse(status: status, body: HTTPLocalFailureText.page(productName: environment.configuration.productName, message: message), for: exchange)
+    }
+    private func finishLocal(_ exchange: LocalExchange) {
+        guard localExchange === exchange, exchange.requestComplete, exchange.responseComplete else { return }
+        localExchange = nil
+        let conn = connection
+        exchange.lastClientWrite?.assumeIsolated().whenComplete { _ in conn?.finishLocalOperation() }
+        finish(keepAlive: exchange.keepAlive, after: exchange.lastClientWrite, discardUpload: false)
+    }
+    private func finish(keepAlive: Bool, after write: EventLoopFuture<Void>?, discardUpload: Bool) {
+        (exchange, exchangeReading) = (nil, true)
+        if discardUpload { return closeAfterDiscardingUpload(after: write) }
+        guard keepAlive else { return closeClient(after: write) }
+        while !closing, exchange?.requestComplete != true, localExchange?.requestComplete != true, let entry = queuedParts.popFirst() {
+            queuedBytes -= entry.bytes
+            connection?.releasePendingBytes(entry.bytes)
+            process(entry.part)
+        }
+        updateClientReading()
+    }
+    private func closeAfterDiscardingUpload(after write: EventLoopFuture<Void>?) {
+        guard let context else { return }
+        (closing, discardingInput) = (true, true)
+        clearQueuedParts()
+        updateClientReading()
+        (write ?? context.eventLoop.makeSucceededVoidFuture()).assumeIsolated().whenComplete { _ in
+            context.close(mode: .output, promise: nil)
+            context.eventLoop.assumeIsolated().scheduleTask(in: Self.discardUploadTimeout) { context.close(promise: nil) }
+        }
+    }
+    private func closeClient(after write: EventLoopFuture<Void>? = nil, reset: Bool = false) {
+        guard let context else { return }
+        closing = true
+        clearQueuedParts()
+        updateClientReading()
+        if reset { RuleConnectionClose.reset(context.channel) }
+        else if let write { write.assumeIsolated().whenComplete { _ in context.close(promise: nil) } }
+        else { context.close(promise: nil) }
+    }
+    private func appendQueuedPart(_ part: HTTPServerRequestPart) {
+        guard let connection else { return }
+        let count: Int
+        switch part {
+        case .head(let h):
+            let s = (1 + h.uri.utf8.count + h.method.rawValue.utf8.count).addingReportingOverflow(h.headers.estimatedBytes)
+            count = s.overflow ? Int.max : s.partialValue
+        case .body(let b):
+            guard b.readableBytes > 0 else { return }
+            count = b.readableBytes
+        case .end(let f):
+            let s = 1.addingReportingOverflow(f?.estimatedBytes ?? 0)
+            count = s.overflow ? Int.max : s.partialValue
+        }
+        guard count <= connection.limits.pendingBytesPerExchange - queuedBytes, connection.reservePendingBytes(count) else {
+            closing = true
+            clearQueuedParts()
+            connection.close(error: HTTPTransportError.pendingBytesExceeded)
+            return context?.close(promise: nil) ?? ()
+        }
+        queuedBytes += count
+        let owned: HTTPServerRequestPart = if case .body(let b) = part { .body(ByteBuffer(bytes: b.readableBytesView)) } else { part }
+        queuedParts.append((owned, count))
+    }
+    private func clearQueuedParts() {
+        queuedParts.removeAll()
+        connection?.releasePendingBytes(queuedBytes)
+        queuedBytes = 0
+    }
+    private func updateClientReading() {
+        guard let context else { return }
+        let shouldRead = discardingInput || (!closing && queuedParts.isEmpty && exchangeReading)
+        guard shouldRead != clientReading else { return }
+        clientReading = shouldRead
+        context.channel.setAutoRead(shouldRead)
+    }
+    private func recordConnectFailure(target: RequestTarget, reason: String, provenance: FlowProvenance, annotations: [FlowAnnotation] = []) {
+        guard let store = environment.recording.activeStore else { return }
+        let id = TunnelRecorder.recordFailure(store: store, host: target.host, port: target.port, client: connection?.knownClient,
+                                              reason: reason, note: nil, provenance: provenance, annotations: annotations)
+        connection?.onClient { app in store.update(id) { $0.client = app } }
+    }
+    private func startConnect(_ head: HTTPRequestHead) {
+        guard let target = RequestTarget(authorityForm: head.uri) else {
+            return respondLocally(to: head, status: .badRequest, body: L10n.format("proxyFailure.unsupportedRequest", "CONNECT", head.uri))
+        }
+        guard connection?.admitLocalOperation() == true else { return closeClient() }
+        connection?.bindShaping(host: target.host, port: target.port)
+        localExchange = LocalExchange(requestHead: head, target: target, isConnect: true)
+        updateClientReading()
+    }
+    private func beginConnect(_ exchange: LocalExchange) {
+        guard let context, let target = exchange.target else { return }
+        closing = true
+        updateClientReading()
+        let host = target.host.lowercased()
+        let admission = environment.traffic.flatMap { $0.current() }
+            .flatMap { $0.affectsExchanges ? $0.admission(connectHost: host, port: target.port) : nil } ?? .unchanged
+        if case .block(let entryID) = admission.action {
+            let message = HTTPLocalFailureText.blocked(authority: target.authority)
+            if admission.records { recordConnectFailure(target: target, reason: message, provenance: FlowProvenance(tools: .init(blockedByEntry: entryID))) }
+            return localFailure(exchange, status: .forbidden, message: message)
+        }
+        let toolDecrypts = admission.appliesRules && environment.configuration.decryption.shouldDecrypt(host) && !environment.passthrough.contains(host)
+        if admission.appliesRules, let rules = environment.rules, let snapshot = rules.activeAtConnect() {
+            evaluateConnectRules(exchange, target: target, rules: rules, snapshot: snapshot, toolDecrypts: toolDecrypts, records: admission.records)
+        } else if toolDecrypts { intercept(exchange, host: host, port: target.port, context: context) }
+        else { openTunnel(exchange, target: target, context: context, records: admission.records) }
+    }
+    private func evaluateConnectRules(
+        _ exchange: LocalExchange, target: RequestTarget, rules: RuleSnapshotProvider, snapshot: RuleSnapshot, toolDecrypts: Bool, records: Bool
+    ) {
+        guard let connection else { return }
+        let evaluate = { [self] in
+            guard localExchange === exchange, let context else { return }
+            let facts = ExchangeFacts(clientIP: connection.clientIP, app: connection.knownClient.map(ExchangeFacts.AppLookup.known) ?? .unknown, requestStartedAt: Date())
+            let d = RuleEvaluator.connect(
+                target: HTTPMessageTarget(scheme: "https", host: target.host, port: target.port, method: "CONNECT", pathAndQuery: ""),
+                snapshot: snapshot, tool: toolDecrypts ? .decrypt : .tunnel, hits: rules.hits, facts: facts, cache: rules.patternCache)
+            let ruleRecord: (FlowProvenance, [FlowAnnotation])? = d.matches.hasRecords || !d.annotations.isEmpty
+                ? (FlowProvenance(ruleMatches: d.matches.hasRecords ? d.matches : nil), d.annotations) : nil
+            switch d.disposition {
+            case .proceed where toolDecrypts: intercept(exchange, host: target.host.lowercased(), port: target.port, context: context)
+            case .proceed, .noDecrypt: openTunnel(exchange, target: target, context: context, records: records, rules: ruleRecord)
+            case .close(let mode, let ruleID):
+                if records {
+                    let name = snapshot.rules.first { $0.id == ruleID }?.name ?? ruleID.uuidString
+                    recordConnectFailure(target: target, reason: HTTPLocalFailureText.ruleClosed(ruleName: name),
+                                         provenance: ruleRecord?.0 ?? FlowProvenance(), annotations: d.annotations)
+                }
+                localExchange = nil
+                connection.finishLocalOperation()
+                if mode == .reset { closeClient(reset: true) } else { closeAfterDiscardingUpload(after: nil) }
+            }
+        }
+        if snapshot.requirements.connectClientApp { connection.whenForwardingAllowed(evaluate) } else { evaluate() }
+    }
+    private func intercept(_ exchange: LocalExchange, host: String, port: Int, context: ChannelHandlerContext) {
+        let channel = context.channel, tlsContext: NIOSSLContext
+        do { tlsContext = try environment.tls.serverContext(for: host) }
+        catch { return localFailure(exchange, message: L10n.format("proxyFailure.certIssueFailed", host, "\(error)")) }
+        localExchange = nil
+        let session = InterceptedConnect(
+            host: host, port: port, environment: environment, connector: connector, tlsContext: tlsContext,
+            clientLookup: connection!.clientLookup, inheritedConnection: connection, connectionFactory: connectionFactory)
+        do { try replaceHTTPHandlers(context) { try $0.addHandler(session.firstHandler) } }
+        catch { return channel.close(promise: nil) }
+        session.start(on: channel)
+        connection?.finishLocalOperation()
+        channel.setAutoRead(true)
+    }
+    private func openTunnel(
+        _ exchange: LocalExchange, target: RequestTarget, context: ChannelHandlerContext,
+        records: Bool = true, rules: (provenance: FlowProvenance, annotations: [FlowAnnotation])? = nil
+    ) {
+        let recorder = (records ? environment.recording.activeStore : nil).map {
+            TunnelRecorder(store: $0, host: target.host, port: target.port, client: connection?.knownClient,
+                           eventLoop: context.eventLoop, holdPublication: rules != nil)
+        }
+        if let rules { recorder?.apply(annotations: rules.annotations, provenance: rules.provenance) }
+        if let recorder { connection?.onClient(recorder.setClient) }
+        let connecting = connectionFactory?(target.host, target.port, context.eventLoop)
+            ?? connector.connect(host: target.host, port: target.port, on: context.eventLoop)
+        (connection?.retainTransportWork(connecting) ?? connecting).assumeIsolated().whenComplete { result in
+            switch result {
+            case .failure(let error):
+                let reason = UpstreamConnector.describe(error)
+                recorder?.fail(reason)
+                if self.localExchange === exchange { self.localFailure(exchange, message: HTTPLocalFailureText.unreachable(authority: target.authority, reason: reason)) }
+            case .success(let upstream):
+                guard self.localExchange === exchange, let context = self.context else {
+                    upstream.close(promise: nil)
+                    return recorder?.fail(L10n.string("proxyFailure.clientDisconnected")) ?? ()
+                }
+                self.localExchange = nil
+                do { try GlueHandler.joinTunnel(client: context.channel, upstream: upstream, recorder: recorder) { g in try self.replaceHTTPHandlers(context) { try $0.addHandler(g) } } }
+                catch {
+                    recorder?.fail(UpstreamConnector.describe(error))
+                    upstream.close(promise: nil)
+                    context.channel.close(promise: nil)
+                }
+            }
+        }
+    }
+    private func replaceHTTPHandlers(_ context: ChannelHandlerContext, install: (ChannelPipeline.SynchronousOperations) throws -> Void) throws {
+        let p = context.pipeline.syncOperations
+        let encoder = try p.handler(type: HTTPResponseEncoder.self)
+        let decoder = try p.handler(type: ByteToMessageHandler<HTTPRequestDecoder>.self)
+        if let f = try? p.handler(type: HTTP1TransferCodingFramer<HTTPResponseHead>.self) { p.removeHandler(f, promise: nil) }
+        p.removeHandler(encoder, promise: nil)
+        context.writeAndFlush(NIOAny(ByteBuffer(string: Self.connectEstablished)), promise: nil)
+        try install(p)
+        p.removeHandler(context: context, promise: nil)
+        try DeferredInactiveHandler.removeDecoder(decoder, from: p, on: context.eventLoop)
+    }
+    private func switchToRawRelay(lease: UpstreamLease, observation: ObservationHandle?) {
+        guard let context, let upstream = lease.detachForUpgrade() else {
+            observation?.relayFailed()
+            lease.cancel(error: nil)
+            return closeClient()
+        }
+        connection?.retainTransport(upstream)
+        (exchange, closing) = (nil, true)
+        let clientChannel = context.channel, (clientGlue, upstreamGlue) = GlueHandler.makePair()
+        if let observation {
+            (clientGlue.onObservedRead, upstreamGlue.onObservedRead) = ({ observation.offer($0, direction: .clientToServer) }, { observation.offer($0, direction: .serverToClient) })
+            (clientGlue.onClose, upstreamGlue.onClose) = ({ observation.transportEnded(direction: .clientToServer) }, { observation.transportEnded(direction: .serverToClient) })
+        }
+        do {
+            let client = context.pipeline.syncOperations, origin = upstream.pipeline.syncOperations
+            let clientDecoder = try client.handler(type: ByteToMessageHandler<HTTPRequestDecoder>.self)
+            let clientEncoder = try client.handler(type: HTTPResponseEncoder.self)
+            let originDecoder = try origin.handler(type: ByteToMessageHandler<HTTPResponseDecoder>.self)
+            let originEncoder = try origin.handler(type: HTTPRequestEncoder.self)
+            let handler = try origin.handler(type: HTTP1UpstreamSession.self)
+            try client.addHandler(clientGlue)
+            try origin.addHandler(upstreamGlue)
+            client.removeHandler(context: context, promise: nil)
+            if let f = try? client.handler(type: HTTP1TransferCodingFramer<HTTPResponseHead>.self) { client.removeHandler(f, promise: nil) }
+            client.removeHandler(clientEncoder, promise: nil)
+            origin.removeHandler(handler, promise: nil)
+            if let f = try? origin.handler(type: HTTP1TransferCodingFramer<HTTPRequestHead>.self) { origin.removeHandler(f, promise: nil) }
+            origin.removeHandler(originEncoder, promise: nil)
+            try DeferredInactiveHandler.removeDecoder(originDecoder, from: origin, on: upstream.eventLoop)
+            try DeferredInactiveHandler.removeDecoder(clientDecoder, from: client, on: context.eventLoop)
+        } catch {
+            observation?.relayFailed()
+            clientChannel.close(promise: nil)
+            return upstream.close(promise: nil)
+        }
+        clientChannel.setAutoRead(upstream.isWritable)
+        upstream.setAutoRead(clientChannel.isWritable)
+    }
+    final class Writer: DownstreamResponseWriter {
+        private weak var owner: ProxyHandler?
+        private let channel: Channel
+        let version: HTTPWireVersion = .http1_1, supportsUpgrade = true
+        var eventLoop: EventLoop { channel.eventLoop }
+        var isWritable: Bool { channel.isWritable }
+        var isActive: Bool { channel.isActive }
+        var isAttached: Bool { owner?.context != nil }
+        init(owner: ProxyHandler, channel: Channel) { (self.owner, self.channel) = (owner, channel) }
+        func write(_ part: HTTPServerResponsePart) -> EventLoopFuture<Void> {
+            owner?.context.map { $0.write(NIOAny(part)) } ?? channel.eventLoop.makeFailedFuture(ChannelError.ioOnClosedChannel)
+        }
+        func flush() { owner?.context?.flush() }
+        func setRequestReading(_ enabled: Bool) {
+            owner?.exchangeReading = enabled
+            owner?.updateClientReading()
+        }
+        func responseFinished() { owner?.finish(keepAlive: true, after: nil, discardUpload: false) }
+        func finish(keepAlive: Bool, after: EventLoopFuture<Void>?, discardUpload: Bool) { owner?.finish(keepAlive: keepAlive, after: after, discardUpload: discardUpload) }
+        func upgrade(lease: UpstreamLease, observation: ObservationHandle?) {
+            guard let owner else {
+                observation?.relayFailed()
+                return lease.cancel(error: nil)
+            }
+            owner.switchToRawRelay(lease: lease, observation: observation)
+        }
+        func abort(_ error: Error) { owner?.closeClient() }
+        func closeConnection(_ mode: RulesEngine.CloseMode) {
+            if mode == .reset { owner?.closeClient(reset: true) } else { owner?.closeAfterDiscardingUpload(after: nil) }
+        }
     }
 }
