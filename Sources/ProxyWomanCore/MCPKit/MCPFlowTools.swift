@@ -65,11 +65,11 @@ struct MCPFlowQuery: Sendable, Equatable {
       return !c.isEmpty && c.utf8.allSatisfy(isD) ? Int(c).flatMap { (100...599).contains($0) ? $0 : nil } : nil
     }
     if let n = S.intVal(v), (100...599).contains(n) { return .exact(n) }
-    guard let t = v.s.map(S.trim)?.lowercased() else { throw S.bad("status") }
+    guard let t = v.s.map(S.trim)?.lowercased() else { throw S.bad("status must be 100..599, 4xx, or 400-499.") }
     if t.count == 3, t.hasSuffix("xx"), let d = Int(t.prefix(1)), (1...5).contains(d) { return .range((d * 100)...(d * 100 + 99)) }
     if let i = t.firstIndex(of: "-"), let lo = code(t[..<i]), let hi = code(t[t.index(after: i)...]), lo <= hi { return .range(lo...hi) }
     if let n = code(t[...]) { return .exact(n) }
-    throw S.bad("status")
+    throw S.bad("status must be 100..599, 4xx, or 400-499.")
   }
   static func parseTime(_ raw: String, _ k: String, _ now: Date) throws -> Date {
     let t = S.trim(raw)
@@ -79,7 +79,7 @@ struct MCPFlowQuery: Sendable, Equatable {
       f.formatOptions = o
       if let d = f.date(from: t) { return d }
     }
-    throw S.bad(k)
+    throw S.bad("\(k) must be ISO-8601 or relative like 15m, 2h, or 1d.")
   }
   func matches(_ f: Flow, redactor r: MCPRedactor) -> Bool {
     guard beforeID.map({ f.id < $0 }) ?? true, method.map({ f.method.uppercased() == $0 }) ?? true,
@@ -135,8 +135,12 @@ enum MCPBodyPreview {
 enum MCPFlowTools {
   static let pageB = 192 << 10, resB = MCPToolRunner.maxResultBytes - 4096
   static func make(app: MCPAppInfo, store: FlowStore, status: any MCPStatusSource, searchScanLimit: Int = 5000) -> [MCPTool] {
-    [
-      MCPTool("get_status", "Status", "App status.", schema: S.obj([:])) { _, c in
+    let listD = "List captured flows newest-first. Filter by host, method, status (200/4xx/400-499), since/until (ISO-8601 or 15m/2h/1d), text, limit (<=200), and before_id cursor."
+    let srchD = "Search text request/response bodies after redaction (case-insensitive, up to 256 bytes); supports list_flows filters and where (request/response/both)."
+    let harD = "Export up to 50 non-tunnel flows as redacted HAR 1.2, selected by ids or by list_flows filters (not both)."
+    let getS = S.obj(["id": ["type": "integer"], "include_bodies": S.boolS(true), "body_max_bytes": S.intS(16384, 1, 262144)], req: ["id"])
+    return [
+      MCPTool("get_status", "Status", "Get ProxyWoman recording state, listening port, flow/rule counts, and MCP write permissions.", schema: S.obj([:])) { _, c in
         let st = await status.status()
         let p = Dictionary(uniqueKeysWithValues: MCPWriteTool.allCases.map { ($0.rawValue, j(c.settings.writeTools.contains($0))) }).merge(["allow_enabling_rules": j(c.settings.allowEnablingRules)])
         return [
@@ -145,16 +149,16 @@ enum MCPFlowTools {
           "rules": ["count": j(st.rulesCount), "enabledCount": j(st.enabledRulesCount), "globalSwitchOn": j(st.globalRulesSwitchOn)], "writePermissions": j(p),
         ]
       },
-      MCPTool("list_flows", "List flows", "List flows.", schema: S.obj(fProps())) { a, c in
+      MCPTool("list_flows", "List flows", listD, schema: S.obj(fProps())) { a, c in
         let (it, nxt, _, _) = try await collect(store, try MCPFlowQuery.parse(a, now: c.now), c.redactor, nil) { summary($0, c.redactor) }
         return ["flows": j(it), "nextBeforeId": nxt]
       },
-      MCPTool("search_flows", "Search", "Search flows after redaction.", schema: S.obj(
-        fProps(["body_contains": ["type": "string", "description": "<=256 bytes"], "where": S.enu(["request", "response", "both"], def: "both")]), req: ["body_contains"]
+      MCPTool("search_flows", "Search", srchD, schema: S.obj(
+        fProps(["body_contains": ["type": "string", "description": "Substring to match after redaction (1..256 UTF-8 bytes)."], "where": S.enu(["request", "response", "both"], def: "both")]), req: ["body_contains"]
       )) { a, c in try await searchFlows(a, store, max(0, searchScanLimit), c) },
-      MCPTool("get_flow", "Get flow", "Get flow.", schema: S.obj(["id": ["type": "integer"], "include_bodies": S.boolS(true), "body_max_bytes": S.intS(16384, 1, 262144)], req: ["id"])) { a, c in try await getFlow(a, store, c) },
-      MCPTool("export_flow_curl", "cURL", "Export cURL.", schema: S.obj(S.sp("i:id"), req: ["id"])) { a, c in try exportCurl(a, store, c) },
-      MCPTool("export_har", "HAR", "Export HAR 1.2.", schema: S.obj(fProps(["ids": S.arr(["type": "integer"], max: 50), "include_bodies": S.boolS(false)]))) { a, c in try await exportHAR(a, store, app, c) },
+      MCPTool("get_flow", "Get flow", "Get one flow's headers, timing, provenance, mark/comment, and optional redacted body previews by id.", schema: getS) { a, c in try await getFlow(a, store, c) },
+      MCPTool("export_flow_curl", "cURL", "Export a single captured flow as a redacted curl command by id.", schema: S.obj(S.sp("i:id"), req: ["id"])) { a, c in try exportCurl(a, store, c) },
+      MCPTool("export_har", "HAR", harD, schema: S.obj(fProps(["ids": S.arr(["type": "integer"], max: 50), "include_bodies": S.boolS(false)]))) { a, c in try await exportHAR(a, store, app, c) },
     ]
   }
 }
@@ -183,8 +187,8 @@ private extension MCPFlowTools {
   static func stName(_ s: FlowState) -> String { switch s { case .inProgress: "inProgress" case .completed: "completed" case .failed: "failed" case .tunnel: "tunnel" } }
   static func hdrsJ(_ f: [HF]) -> (JV, Bool) { (j(f.prefix(200).map { ["name": j(S.cap($0.name, 256)), "value": j(S.cap($0.value, 8192))] }), f.count > 200) }
   static func reqFlow(_ a: JObj, _ s: FlowStore) throws -> Flow {
-    guard let id = try S.optInt(a, "id") else { throw S.bad("id") }
-    guard let f = s.visibleFlow(id) else { throw S.nf("No flow \(id).") }
+    guard let id = try S.optInt(a, "id") else { throw S.bad("id must be an integer flow id.") }
+    guard let f = s.visibleFlow(id) else { throw S.nf("Flow \(id) was not found.") }
     return f
   }
   static func bnd(_ f: Flow, _ r: R) -> Flow {
@@ -205,10 +209,15 @@ private extension MCPFlowTools {
     ]
   }
   static func searchFlows(_ a: JObj, _ st: FlowStore, _ lim: Int, _ c: MCPToolContext) async throws -> JV {
-    guard let txt = a["body_contains"]?.s, !txt.isEmpty else { throw S.bad("body_contains") }
+    guard let txt = a["body_contains"]?.s, !txt.isEmpty else { throw S.bad("body_contains must be a non-empty string.") }
     let ndl = Data(txt.utf8.map(low)), r = c.redactor
-    guard ndl.count <= 256 else { throw S.bad("body_contains") }
-    let sides: [Bool] = switch a["where"] { case nil, .some(.null), .some(.string("both")): [true, false] case .some(.string("request")): [true] case .some(.string("response")): [false] default: throw S.bad("where") }
+    guard ndl.count <= 256 else { throw S.bad("body_contains must be at most 256 UTF-8 bytes.") }
+    let sides: [Bool] = switch a["where"] {
+    case nil, .some(.null), .some(.string("both")): [true, false]
+    case .some(.string("request")): [true]
+    case .some(.string("response")): [false]
+    default: throw S.bad("where must be request, response, or both.")
+    }
     let (it, nxt, sc, hitL) = try await collect(st, try MCPFlowQuery.parse(a, now: c.now), r, lim) { f in
       var hits: [JV] = []
       for req in sides {
@@ -223,7 +232,7 @@ private extension MCPFlowTools {
   }
   static func getFlow(_ a: JObj, _ st: FlowStore, _ c: MCPToolContext) async throws -> JV {
     let f = try reqFlow(a, st), inc = try S.optBool(a, "include_bodies") ?? true, maxB = try S.optInt(a, "body_max_bytes") ?? 16384, r = c.redactor
-    guard (1...262_144).contains(maxB) else { throw S.bad("body_max_bytes") }
+    guard (1...262_144).contains(maxB) else { throw S.bad("body_max_bytes must be between 1 and 262144.") }
     var lite = bnd(f, r)
     (lite.requestBody, lite.responseBody) = (nil, nil)
     let safe = r.flow(lite), ws = FlowProtocol.of(f) == .websocket, p = safe.provenance, pt = p.tools, rm = p.ruleMatches
@@ -288,12 +297,14 @@ private extension MCPFlowTools {
   static func exportHAR(_ a: JObj, _ st: FlowStore, _ app: MCPAppInfo, _ ctx: MCPToolContext) async throws -> JV {
     let ok: (Flow) -> Bool = { $0.method != "CONNECT" && $0.state != .tunnel }, inc = try S.optBool(a, "include_bodies") ?? false, r = ctx.redactor, flows: [Flow]
     if let v = a["ids"], v != .null {
-      guard !fKeys.contains(where: { a[$0].map { $0 != .null } ?? false }), let items = v.a, (1...50).contains(items.count) else { throw S.bad("ids") }
+      guard !fKeys.contains(where: { a[$0].map { $0 != .null } ?? false }), let items = v.a, (1...50).contains(items.count) else {
+        throw S.bad("Pass either 1..50 ids or filter parameters, not both.")
+      }
       var seen = Set<Int>()
       flows = try items.compactMap { it in
-        guard let id = it.i else { throw S.bad("ids") }
+        guard let id = it.i else { throw S.bad("ids must contain integer flow ids.") }
         guard seen.insert(id).inserted else { return nil }
-        guard let f = st.visibleFlow(id) else { throw S.nf("No flow \(id).") }
+        guard let f = st.visibleFlow(id) else { throw S.nf("Flow \(id) was not found.") }
         return ok(f) ? f : nil
       }
     } else {

@@ -17,7 +17,9 @@ private func bindSock(_ sp: String) throws -> Int32 {
   precondition(s >= 0 && US.withAddress(&a) { Darwin.bind(s, $0, $1) } == 0 && listen(s, 4) == 0)
   return s
 }
-private func rl(_ fd: Int32, _ m: Int = 4096, _ ms: UInt64 = 2000) -> Result<(line: Data, leftover: Data), US.LineReadError> { US.readTimedLine(fd: fd, maxLineBytes: m, deadlineUptimeNs: DispatchTime.now().uptimeNanoseconds + ms * 1_000_000) }
+private func rl(_ fd: Int32, _ m: Int = 4096, _ ms: UInt64 = 2000) -> Result<(line: Data, leftover: Data), US.LineReadError> {
+  US.readTimedLine(fd: fd, maxLineBytes: m, deadlineUptimeNs: DispatchTime.now().uptimeNanoseconds + ms * 1_000_000)
+}
 
 @Suite struct WireAndTransportTests {
   @Test func codecRPCFramerHandshakeAndSocket() throws {
@@ -31,7 +33,9 @@ private func rl(_ fd: Int32, _ m: Int = 4096, _ ms: UInt64 = 2000) -> Result<(li
       (d(#"{"jsonrpc":"1.0","id":1,"method":"m"}"#), .invalid(id: .int(1), .invalidRequest())),
     ] { #expect(JSONRPCInbound.parse(line: raw) == exp) }
     let eD = JSONRPCOutbound.error(id: nil, .init(code: -32000, message: "a\nb", data: ["k": "v"]))
-    #expect(try JV.parse(JSONRPCOutbound.result(id: .int(3), ["ok": true]))["result"]?["ok"] == true && JV.parse(JSONRPCOutbound.result(id: .int(3), .double(.nan)))["error"]?["code"] == -32603 && !eD.contains(0x0A) && JV.parse(eD)["error"]?["data"]?["k"] == "v")
+    #expect(try JV.parse(JSONRPCOutbound.result(id: .int(3), ["ok": true]))["result"]?["ok"] == true)
+    #expect(try JV.parse(JSONRPCOutbound.result(id: .int(3), .double(.nan)))["error"]?["code"] == -32603)
+    #expect(try !eD.contains(0x0A) && JV.parse(eD)["error"]?["data"]?["k"] == "v")
     var f = LineFramer(maxLineBytes: 5)
     #expect(f.append(d("ab")) == [] && f.append(d("c\r\n\n12345\n1234567")) == [.line(d("abc")), .line(d("12345")), .tooLong] && f.append(d("x\nok\n")) == [.line(d("ok"))])
     let t1 = try MCPToken.generate(), t2 = try MCPToken.generate(), hi = MCPHello(token: t1, client: "c", protocolVersion: 1)
@@ -74,7 +78,8 @@ private func rl(_ fd: Int32, _ m: Int = 4096, _ ms: UInt64 = 2000) -> Result<(li
       defer { try? fm.removeItem(at: dir) }
       var ip: [Int32] = [0, 0], op: [Int32] = [0, 0], rx = Data(), closed = false
       precondition(pipe(&ip) == 0 && pipe(&op) == 0)
-      let done = DispatchSemaphore(value: 0), rc = OSAllocatedUnfairLock<Int32?>(initialState: nil), r = StdioRelay(handshakeURL: hs, input: ip[0], output: op[1], log: { _ in }, helloTimeoutMilliseconds: 500, drainTimeoutMilliseconds: drain)
+      let done = DispatchSemaphore(value: 0), rc = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+      let r = StdioRelay(handshakeURL: hs, input: ip[0], output: op[1], log: { _ in }, helloTimeoutMilliseconds: 500, drainTimeoutMilliseconds: drain)
       Thread {
         rc.withLock { $0 = r.run() }
         done.signal()
@@ -88,7 +93,11 @@ private func rl(_ fd: Int32, _ m: Int = 4096, _ ms: UInt64 = 2000) -> Result<(li
         defer { rx = p.leftover }
         return try JV.parse(rx + p.line)
       }
-      func closeIn() { if !closed { (closed, _) = (true, close(ip[1])) } }
+      func closeIn() {
+        guard !closed else { return }
+        closed = true
+        close(ip[1])
+      }
       try body(hs, sp, { _ = US.writeAll(ip[1], $0 + lf) }, read, closeIn, op[0])
       closeIn()
       _ = done.wait(timeout: .now() + 5)

@@ -47,15 +47,25 @@ private let repoRoot = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { u, _ in
   private func run(_ langs: String = "zh-Hans en", rel: Bool = false, hlp: Bool = true, pl: Bool = false, args: [String] = [], env: [String: String] = [:], post: String = "") throws -> (Int32, String, URL, URL) {
     let dir = fm.temporaryDirectory.p(UUID().uuidString), out = dir.p("build/ProxyWoman.app")
     let cmd = """
-    set -e; D=$1 R=$2 REL=$3 HLP=$4 PL=$5 LANGS=$6 POST=$7 B=ProxyWoman_Localization.bundle S=Localizable.strings RES=$1/Packages/Localization/Sources/Localization/Resources; RR=$D/bld/$B; [[ $REL == 1 ]] && RR=$RR/Contents/Resources
+    set -e
+    D=$1 R=$2 REL=$3 HLP=$4 PL=$5 LANGS=$6 POST=$7 B=ProxyWoman_Localization.bundle S=Localizable.strings
+    RES=$1/Packages/Localization/Sources/Localization/Resources; RR=$D/bld/$B; [[ $REL == 1 ]] && RR=$RR/Contents/Resources
     mkdir -p "$D/bin" "$D/bld" "$RES" "$RR/zh-hans.lproj" "$D/scripts" "$D/App/Resources" "$D/build/ProxyWoman.app"
     cp "$R/scripts/build-app.sh" "$D/scripts/"; cp "$R/App/Resources/"{AppIcon.icns,menubar-diamond*.png} "$D/App/Resources/"
     [[ $REL == 1 ]] && printf '<plist version="1.0"><dict><key>CFBundleDevelopmentRegion</key><string>zh-Hans</string></dict></plist>' > "$D/bld/$B/Contents/Info.plist"
     printf '"common.cancel"="取消";' > "$RR/zh-hans.lproj/$S"; printf e > "$D/bld/ProxyWoman"; [[ $HLP == 1 ]] && printf h > "$D/bld/proxywoman-mcp"
-    for l in $LANGS; do mkdir -p "$RES/$l.lproj"; printf '"common.cancel"="fx";' > "$RES/$l.lproj/$S"; [[ $PL == 1 && $l == en ]] && printf '<plist version="1.0"><dict/></plist>' > "$RES/$l.lproj/${S}dict"; [[ $l != zh-Hans ]] && cp -R "$RES/$l.lproj" "$RR/$l.lproj"; done
+    for l in $LANGS; do
+      mkdir -p "$RES/$l.lproj"; printf '"common.cancel"="fx";' > "$RES/$l.lproj/$S"
+      [[ $PL == 1 && $l == en ]] && printf '<plist version="1.0"><dict/></plist>' > "$RES/$l.lproj/${S}dict"
+      [[ $l != zh-Hans ]] && cp -R "$RES/$l.lproj" "$RR/$l.lproj"
+    done
     eval "$POST"
-    if [[ $REL == 1 ]]; then for a in arm64 x86_64; do mkdir -p "$D/bld/$a"; printf 'e %s\\n' "$a" > "$D/bld/$a/ProxyWoman"; [[ $HLP == 1 ]] && printf 'h %s\\n' "$a" > "$D/bld/$a/proxywoman-mcp"; cp -R "$D/bld/$B" "$D/bld/$a/"; done; fi
-    printf '#!/bin/bash\\nprintf "%%s\\\\n" "$@" >> "$FB/a"\\na="" p=""\\nfor x in "$@"; do [[ $p == --arch ]] && a=$x; p=$x; done\\n[[ " $* " == *" --show-bin-path "* ]] && echo "$FB${a:+/$a}" || true\\n' > "$D/bin/swift"
+    if [[ $REL == 1 ]]; then for a in arm64 x86_64; do
+      mkdir -p "$D/bld/$a"; printf 'e %s\\n' "$a" > "$D/bld/$a/ProxyWoman"
+      [[ $HLP == 1 ]] && printf 'h %s\\n' "$a" > "$D/bld/$a/proxywoman-mcp"; cp -R "$D/bld/$B" "$D/bld/$a/"
+    done; fi
+    printf '#!/bin/bash\\nprintf "%%s\\\\n" "$@" >> "$FB/a"\\na="" p=""\\nfor x in "$@"; do [[ $p == --arch ]] && a=$x; p=$x; done\\n' > "$D/bin/swift"
+    printf '[[ " $* " == *" --show-bin-path "* ]] && echo "$FB${a:+/$a}" || true\\n' >> "$D/bin/swift"
     printf '#!/bin/bash\\n' > "$D/bin/codesign"; printf '#!/bin/bash\\n[[ $1 == -create ]] && cat "$2" "$3" > "$5" || [[ $2 == -verify_arch ]] || exit 64\\n' > "$D/bin/lipo"
     chmod +x "$D/bin/"*; printf ok > "$D/build/ProxyWoman.app/ex"; export PATH="$D/bin:/usr/bin:/bin:/usr/sbin:/sbin" FB="$D/bld"; shift 7; exec bash "$D/scripts/build-app.sh" "$@"
     """

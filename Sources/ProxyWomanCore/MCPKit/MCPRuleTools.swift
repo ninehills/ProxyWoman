@@ -39,13 +39,15 @@ protocol MCPRecordingControl: Sendable { func setRecording(_ on: Bool) async -> 
 
 enum MCPRuleTools {
   static func make(rules: any MCPRulesAccess, recording: any MCPRecordingControl) -> [MCPTool] {
-    let upD = "Update rule (modify_url, modify_query or edit_cookies). Omitting or null never clears (use empty string); Renaming and enabling or disabling are allowed on unsupported_type/contains_non_creatable_action."
+    let listD = "List proxy rules with mode (all/any/none), multiple actions, group_id, and redacted sensitive values."
+    let createD = "Create a rule (disabled by default) using name, match or conditions, and action or actions."
+    let upD = "Update a rule by id (supports modify_url, modify_query or edit_cookies). Omitting or null never clears (use empty string); Renaming and enabling or disabling are allowed on unsupported_type/contains_non_creatable_action."
     return [
-      MCPTool("list_rules", "List rules", "List rules: mode (all/any/none), multiple actions, group_id; redacted.", schema: S.obj(S.sp("b:include_disabled"))) { a, c in
+      MCPTool("list_rules", "List rules", listD, schema: S.obj(S.sp("b:include_disabled"))) { a, c in
         try checkK(a, ["include_disabled"])
         return listRules(await rules.list(includeDisabled: try S.optBool(a, "include_disabled") ?? true), c.redactor)
       },
-      MCPTool("create_rule", "Create rule", "Create rule.", schema: wSchema(false), kind: .write(.createRule)) { a, c in
+      MCPTool("create_rule", "Create rule", createD, schema: wSchema(false), kind: .write(.createRule)) { a, c in
         let (sp, en) = try parseWrite(a, true, c)
         return try outJ(await rules.create(sp, enable: en ?? false), [.invalid])
       },
@@ -53,12 +55,12 @@ enum MCPRuleTools {
         let id = try reqID(a), (sp, en) = try parseWrite(a, false, c)
         return try outJ(await rules.update(id: id, sp, enable: en, allowEnabledRule: c.settings.allowEnablingRules), [.invalid, .notFound, .ruleIsEnabled])
       },
-      MCPTool("set_rule_enabled", "Toggle rule", "Toggle rule.", schema: S.obj(S.sp("s:id b:enabled"), req: ["id", "enabled"]), kind: .write(.setRuleEnabled)) { a, c in
+      MCPTool("set_rule_enabled", "Toggle rule", "Enable or disable a rule by UUID id from list_rules.", schema: S.obj(S.sp("s:id b:enabled"), req: ["id", "enabled"]), kind: .write(.setRuleEnabled)) { a, c in
         let en = try reqEn(a, ["id", "enabled"]), id = try reqID(a)
-        if en && !c.settings.allowEnablingRules { throw S.deny("Enabling disabled.") }
+        if en && !c.settings.allowEnablingRules { throw S.deny("Enabling rules via MCP is disabled in ProxyWoman Settings > MCP.") }
         return try outJ(await rules.setEnabled(id: id, en), [.invalid, .notFound])
       },
-      MCPTool("set_recording", "Toggle recording", "Toggle recording.", schema: S.obj(S.sp("b:enabled"), req: ["enabled"]), kind: .write(.setRecording)) { a, _ in
+      MCPTool("set_recording", "Toggle recording", "Start or pause ProxyWoman traffic recording.", schema: S.obj(S.sp("b:enabled"), req: ["enabled"]), kind: .write(.setRecording)) { a, _ in
         ["recording": j(await recording.setRecording(try reqEn(a, ["enabled"])))]
       },
     ]
@@ -81,11 +83,11 @@ private extension MCPRuleTools {
   static func pres(_ a: JObj, _ k: String) -> JV? { a[k].flatMap { $0 == .null ? nil : $0 } }
   static func reqEn(_ a: JObj, _ ks: Set<String>) throws -> Bool {
     try checkK(a, ks)
-    guard let en = try S.optBool(a, "enabled") else { throw S.bad("enabled") }
+    guard let en = try S.optBool(a, "enabled") else { throw S.bad("enabled must be a boolean.") }
     return en
   }
   static func reqID(_ a: JObj) throws -> UUID {
-    guard let s = pres(a, "id")?.s, s.utf8.count <= 64, let id = UUID(uuidString: s) else { throw S.bad("id") }
+    guard let s = pres(a, "id")?.s, s.utf8.count <= 64, let id = UUID(uuidString: s) else { throw S.bad("id must be a rule UUID from list_rules.") }
     return id
   }
   static func tok(_ s: String, _ lim: Int, _ ex: String, _ fb: String) -> String {
@@ -145,39 +147,48 @@ private extension MCPRuleTools {
     let base: Set<String> = ["name", "match", "conditions", "action", "actions", "enable"]
     try checkK(a, creating ? base : base.union(["id"]))
     let name: String? = try pres(a, "name").map { v in
-      guard let t = v.s.map(S.trim), !t.isEmpty, t.count <= 120, t.utf8.count <= 1024 else { throw S.bad("name") }
+      guard let t = v.s.map(S.trim), !t.isEmpty, t.count <= 120, t.utf8.count <= 1024 else { throw S.bad("name must be a non-empty string (<=120 chars).") }
       return t
     }
     let match: JObj? = try pres(a, "match").map { v in
       let p = try parseObj(v, mF, "match")
-      if let mode = p["mode"]?.s, !modes.contains(mode) { throw S.bad("match.mode") }
+      if let mode = p["mode"]?.s, !modes.contains(mode) { throw S.bad("match.mode must be all, any, or none.") }
       return p
     }
     let conds = try pres(a, "conditions").map(parseConds), single = pres(a, "action"), sev = pres(a, "actions")
-    guard !(match != nil && conds != nil), !(single != nil && sev != nil) else { throw S.bad("conflict") }
+    guard !(match != nil && conds != nil), !(single != nil && sev != nil) else {
+      throw S.bad("Specify either match or conditions, and either action or actions, not both.")
+    }
     let act = try single.map { try parseAction($0) }
     let acts: [JObj]? = try sev.map { v in
-      guard let items = v.a, (1...16).contains(items.count) else { throw S.bad("actions") }
+      guard let items = v.a, (1...16).contains(items.count) else { throw S.bad("actions must be an array of 1..16 action objects.") }
       return try items.enumerated().map { try parseAction($0.element, "actions[\($0.offset)]") }
     }
     let en = try S.optBool(a, "enable")
-    if creating { guard name != nil, match != nil || conds != nil, act != nil || acts != nil else { throw S.bad("missing") } }
-    else { guard match?.isEmpty != true, name != nil || match != nil || conds != nil || act != nil || acts != nil || en != nil else { throw S.bad("empty") } }
-    if en == true && !ctx.settings.allowEnablingRules { throw S.deny("Enabling disabled.") }
+    if creating {
+      guard name != nil, match != nil || conds != nil, act != nil || acts != nil else {
+        throw S.bad("create_rule requires name, match or conditions, and action or actions.")
+      }
+    } else {
+      guard match?.isEmpty != true, name != nil || match != nil || conds != nil || act != nil || acts != nil || en != nil else {
+        throw S.bad("update_rule requires at least one non-empty field to change.")
+      }
+    }
+    if en == true && !ctx.settings.allowEnablingRules { throw S.deny("Enabling rules via MCP is disabled in ProxyWoman Settings > MCP.") }
     return (MCPRuleSpec(name: name, match: match, action: act, actions: acts, conditions: conds), en)
   }
   static func outJ(_ o: MCPRuleWriteOutcome, _ allow: Set<Fail>) throws -> JV {
     if case .saved(let id, let en, let rev) = o { return ["id": j(id), "enabled": j(en), "revision": j(Int(clamping: rev)), "note": j(en ? "Saved and enabled." : "Saved disabled.")] }
     let (c, m, ex): (String, String, JV?) = switch o {
     case .invalid(let iss) where allow.contains(.invalid):
-      ("rule_invalid", iss.contains { $0.issue == "contains_non_creatable_action" } ? "Actions can only be edited in ProxyWoman." : "Invalid.",
+      ("rule_invalid", iss.contains { $0.issue == "contains_non_creatable_action" } ? "This rule's actions can only be edited in ProxyWoman." : "Rule validation failed.",
        ["issues": j(iss.prefix(50).map { ["field": j(tok($0.field, 64, "[]", "unknown")), "issue": j(tok($0.issue, 64, "[]", "unknown"))] })])
-    case .notFound where allow.contains(.notFound): ("not_found", "Not found", nil)
-    case .busy: ("busy", "Busy", nil)
-    case .beingEdited: ("rule_being_edited", "Editing", nil)
-    case .ruleIsEnabled where allow.contains(.ruleIsEnabled): ("rule_is_enabled", "Enabled", nil)
-    case .conflict: ("conflict", "Conflict", nil)
-    default: ("internal", "Internal", nil)
+    case .notFound where allow.contains(.notFound): ("not_found", "Rule was not found.", nil)
+    case .busy: ("busy", "ProxyWoman rules store is busy; retry shortly.", nil)
+    case .beingEdited: ("rule_being_edited", "Rule is currently being edited in ProxyWoman.", nil)
+    case .ruleIsEnabled where allow.contains(.ruleIsEnabled): ("rule_is_enabled", "Rule is enabled; disable it in Rules or allow AI enabling.", nil)
+    case .conflict: ("conflict", "Rule was modified concurrently; reload with list_rules.", nil)
+    default: ("internal", "Internal error.", nil)
     }
     throw MCPToolError(code: c, message: m, extra: ex)
   }
@@ -242,7 +253,8 @@ private extension MCPRuleTools {
         } : sc
       }
       let it = j(m)
-      guard let sz = (try? it.encoded())?.count, nb + sz <= 192 << 10 else { if items.isEmpty { continue } else { break } }
+      guard let sz = (try? it.encoded())?.count else { continue }
+      if nb + sz > 192 << 10 { break }
       nb += sz
       items.append(it)
     }

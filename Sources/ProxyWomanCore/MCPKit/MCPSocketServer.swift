@@ -210,7 +210,10 @@ private final class Run: @unchecked Sendable {
         if !closeFD { s.cancelled = true }
         if !s.closed {
           shutdown(fd, SHUT_RDWR)
-          if closeFD { (s.closed, _) = (true, Darwin.close(fd)) }
+          if closeFD {
+            s.closed = true
+            Darwin.close(fd)
+          }
         }
         defer { if !closeFD { s.call = nil } }
         return closeFD ? nil : s.call
@@ -231,7 +234,13 @@ private final class Run: @unchecked Sendable {
   }
   deinit { closeListen() }
   var isDown: Bool { lock.withLock { $0.down } }
-  private func closeListen() { lock.withLock { if $0.open { ($0.open, _) = (false, [fd, wR, wW].forEach { Darwin.close($0) }) } } }
+  private func closeListen() {
+    lock.withLock {
+      guard $0.open else { return }
+      $0.open = false
+      for d in [fd, wR, wW] { Darwin.close(d) }
+    }
+  }
   func spawn(_ name: String, _ work: @escaping @Sendable () -> Void) {
     threads.enter()
     let t = Thread { [threads] in

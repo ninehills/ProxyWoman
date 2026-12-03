@@ -13,10 +13,15 @@ private typealias SF = MCPSocketServer.StartFailure
       try fm.createDirectory(at: u, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
       return u
     }
-    func srv(_ u: URL, cr: Bool = true, to: Duration = .seconds(3), peer: (@Sendable (Int32) -> Bool)? = nil, tok: (@Sendable () throws -> String)? = nil, _ sess: @escaping @Sendable () -> MCPSession) -> MCPSocketServer {
+    func srv(
+      _ u: URL, cr: Bool = true, to: Duration = .seconds(3), peer: (@Sendable (Int32) -> Bool)? = nil,
+      tok: (@Sendable () throws -> String)? = nil, _ sess: @escaping @Sendable () -> MCPSession
+    ) -> MCPSocketServer {
       .init(configuration: .init(directory: u, createsDirectory: cr, maxConnections: 2, helloTimeout: to), makeSession: sess, peerCheck: peer ?? MCPSocketServer.peerIsCurrentUser, makeToken: tok ?? MCPToken.generate)
     }
-    func rl(_ fd: Int32, _ m: Int = 256, _ ms: UInt64 = 1500) -> Result<(line: Data, leftover: Data), US.LineReadError> { US.readTimedLine(fd: fd, maxLineBytes: m, deadlineUptimeNs: DispatchTime.now().uptimeNanoseconds + ms * 1_000_000) }
+    func rl(_ fd: Int32, _ m: Int = 256, _ ms: UInt64 = 1500) -> Result<(line: Data, leftover: Data), US.LineReadError> {
+      US.readTimedLine(fd: fd, maxLineBytes: m, deadlineUptimeNs: DispatchTime.now().uptimeNanoseconds + ms * 1_000_000)
+    }
     let dir = try tmp(), empty = MCPToolRunner(tools: [], policy: MCPPolicyProvider(mkCfg()), audit: MCPAuditLog()), mk: @Sendable () -> MCPSession = { MCPSession(runner: empty, app: tApp) }
     defer { try? fm.removeItem(at: dir) }
     let hi: (String, String) -> Data = { MCPHello(token: $0, client: "t", protocolVersion: 1).line() + d("\n" + $1) }

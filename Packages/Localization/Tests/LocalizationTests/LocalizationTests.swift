@@ -49,14 +49,18 @@ func runProc(_ exe: String, _ args: [String], _ env: [String: String] = [:]) thr
       #expect(ud.persistentDomain(forName: s)?[k] as? [String] == exp && pr.choice == c)
     }
     ud.set(["zh-Hans-CN", "en"], forKey: k)
-    #expect(pr.choice == .simplifiedChinese && sys.resolvedLanguageCode(systemLanguages: ["en-US"], bundle: lb) == "en" && !sys.changesLanguage(from: "en", systemLanguages: ["en-US"], bundle: lb) && sys.changesLanguage(from: "zh-Hans", systemLanguages: nil, bundle: lb))
+    #expect(pr.choice == .simplifiedChinese && sys.resolvedLanguageCode(systemLanguages: ["en-US"], bundle: lb) == "en")
+    #expect(!sys.changesLanguage(from: "en", systemLanguages: ["en-US"], bundle: lb) && sys.changesLanguage(from: "zh-Hans", systemLanguages: nil, bundle: lb))
   }
 }
 
 @Suite(.productionChinese) struct ProductionLanguageParityTests {
   @Test func parityLintQualityAndPlurals() throws {
     let sRe = /%(?:([0-9]+)\$)?[-+ #0-9.]*(?:hh|h|ll|l|q|L|z|j|t)?([@dDuUxXoOfeEgGcCsSp])/, pRe = /%(?:([0-9]+)\$)?#@([A-Za-z0-9_]+)@/
-    func sp(_ f: String) -> [String] { f.replacingOccurrences(of: "%%", with: "").matches(of: sRe).enumerated().map { "\($1.output.1.map(String.init) ?? "\($0 + 1)"):\($1.output.2 == "D" ? "d" : String($1.output.2))" }.sorted() }
+    func sp(_ f: String) -> [String] {
+      f.replacingOccurrences(of: "%%", with: "").matches(of: sRe).enumerated()
+        .map { "\($1.output.1.map(String.init) ?? "\($0 + 1)"):\($1.output.2 == "D" ? "d" : String($1.output.2))" }.sorted()
+    }
     let zh = loadStrings("zh-Hans"), en = loadStrings("en"), sdU = resURL("en", "stringsdict"), pl = NSDictionary(contentsOf: sdU) as! [String: [String: Any]]
     #expect(try Set(zh.keys) == Set(en.keys) && zh.count > 1000 && pl.count >= 13 && runProc("/usr/bin/plutil", ["-lint", resURL("en").path, resURL("zh-Hans").path, sdU.path]).0 == 0)
     for (k, v) in zh { if let ev = en[k] { #expect(sp(v) == sp(ev)) } }
