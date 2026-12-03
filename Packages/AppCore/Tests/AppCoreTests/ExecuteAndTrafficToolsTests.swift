@@ -1,10 +1,8 @@
 import AppKit
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import RulesEngine
 import Testing
-@testable import AppCore
 
 @MainActor @Suite(.productionChinese) struct ExecuteAndTrafficToolsTests {
     @Test func executeRunnerScopesUndoDiffAndBanners() async throws {

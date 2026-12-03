@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import os
-@testable import SystemProxy
+@testable import ProxyWomanCore
 
 private final class FakeRunner: CommandRunner {
     struct ServiceState {

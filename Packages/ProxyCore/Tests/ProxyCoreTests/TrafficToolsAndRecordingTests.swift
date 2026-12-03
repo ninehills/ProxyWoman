@@ -1,11 +1,9 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import NIOCore
 import NIOEmbedded
 import NIOHTTP1
 import os
-@testable import ProxyCore
-import RulesEngine
 import Testing
 
 @Suite struct TrafficToolsAndRecordingTests {

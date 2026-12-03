@@ -1,11 +1,10 @@
 import Compression
 import Darwin
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import os
 import Testing
 
-@testable import RulesEngine
 
 enum TestSupport {
     static func makeTempDir(_ prefix: String = "pw-rules") throws -> URL {

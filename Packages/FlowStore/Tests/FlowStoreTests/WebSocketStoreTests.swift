@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import os
-@testable import FlowStore
+@testable import ProxyWomanCore
 
 func wsStore(_ limits: WebSocketLimits = .init(), maxFlows: Int = 1000) -> FlowStore {
     FlowStore(bodyDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("WS-\(UUID().uuidString)"), maxFlows: maxFlows, webSocketLimits: limits)

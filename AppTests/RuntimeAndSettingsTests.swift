@@ -1,16 +1,10 @@
 import AppKit
 import Darwin
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import MCPKit
 import os
-import ProxyCore
-import RulesEngine
-import SystemProxy
 import Testing
-@testable import AppCore
-@testable import ProxyWoman
 
 private func dirTree(_ dir: URL) -> [String] {
     (FileManager.default.enumerator(atPath: dir.resolvingSymlinksInPath().path)?.compactMap { $0 as? String } ?? []).sorted()

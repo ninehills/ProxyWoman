@@ -1,10 +1,25 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
+let nio: [Target.Dependency] = [
+    .product(name: "NIOCore", package: "swift-nio"),
+    .product(name: "NIOPosix", package: "swift-nio"),
+    .product(name: "NIOHTTP1", package: "swift-nio"),
+]
+let nioFull: [Target.Dependency] = nio + [
+    .product(name: "NIOHTTP2", package: "swift-nio-http2"),
+    .product(name: "NIOHPACK", package: "swift-nio-http2"),
+    .product(name: "NIOSSL", package: "swift-nio-ssl"),
+    .product(name: "NIOTLS", package: "swift-nio"),
+]
+let crypto: [Target.Dependency] = [
+    .product(name: "X509", package: "swift-certificates"),
+    .product(name: "Crypto", package: "swift-crypto"),
+    .product(name: "SwiftASN1", package: "swift-asn1"),
+]
+
 let package = Package(
-    name: "ProxyWoman",
-    defaultLocalization: "zh-Hans",
-    platforms: [.macOS(.v14)],
+    name: "ProxyWoman", defaultLocalization: "zh-Hans", platforms: [.macOS(.v14)],
     products: [
         .executable(name: "ProxyWoman", targets: ["ProxyWoman"]),
         .executable(name: "proxywoman-mcp", targets: ["ProxyWomanMCPHelper"]),
@@ -19,189 +34,49 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-atomics.git", from: "1.2.0"),
     ],
     targets: [
-        .target(name: "CWebSocketZlib", path: "Packages/CWebSocketZlib", publicHeadersPath: "include",
-                linkerSettings: [.linkedLibrary("z")]),
-        .target(name: "CBodyCodec", path: "Packages/CBodyCodec", publicHeadersPath: "include",
-                linkerSettings: [.linkedLibrary("z")]),
+        .target(name: "CWebSocketZlib", path: "Packages/CWebSocketZlib", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z")]),
+        .target(name: "CBodyCodec", path: "Packages/CBodyCodec", publicHeadersPath: "include", linkerSettings: [.linkedLibrary("z")]),
+        .target(name: "Localization", path: "Packages/Localization/Sources/Localization", resources: [.process("Resources")]),
+        .target(name: "MCPWire", path: "Packages/MCPWire/Sources/MCPWire"),
+        .executableTarget(name: "ProxyWomanMCPHelper", dependencies: ["MCPWire"], path: "Packages/MCPHelper/Sources/ProxyWomanMCPHelper"),
         .target(
-            name: "Localization",
-            path: "Packages/Localization/Sources/Localization",
-            resources: [.process("Resources")]
-        ),
+            name: "ProxyWomanCore",
+            dependencies: ["CWebSocketZlib", "CBodyCodec", "Localization", "MCPWire", .product(name: "Atomics", package: "swift-atomics")] + crypto + nioFull,
+            path: "Sources/ProxyWomanCore"),
+        .executableTarget(name: "ProxyWoman", dependencies: ["ProxyWomanCore"], path: "App", exclude: ["Resources"]),
         .testTarget(
             name: "LocalizationTests",
-            dependencies: ["Localization", "AppCore", "Viewers", "FlowStore", "ProxyCore", "RulesEngine", "MCPKit"],
-            path: "Packages/Localization/Tests/LocalizationTests",
-            resources: [.copy("Fixtures")]
-        ),
-        .target(
-            name: "FlowStore",
-            path: "Packages/FlowStore/Sources/FlowStore"
-        ),
+            dependencies: ["Localization", "ProxyWomanCore"], path: "Packages/Localization/Tests/LocalizationTests", resources: [.copy("Fixtures")]),
         .testTarget(
             name: "FlowStoreTests",
-            dependencies: ["FlowStore"],
-            path: "Packages/FlowStore/Tests/FlowStoreTests"
-        ),
-        .target(
-            name: "RulesEngine",
-            dependencies: ["FlowStore", "CBodyCodec"],
-            path: "Packages/RulesEngine/Sources/RulesEngine"
-        ),
+            dependencies: ["ProxyWomanCore"], path: "Packages/FlowStore/Tests/FlowStoreTests"),
         .testTarget(
             name: "RulesEngineTests",
-            dependencies: ["RulesEngine", "FlowStore"],
-            path: "Packages/RulesEngine/Tests/RulesEngineTests"
-        ),
-        .target(
-            name: "AppCore",
-            dependencies: ["FlowStore", "Viewers", "Localization", "RulesEngine", "MCPKit", "MCPWire"],
-            path: "Packages/AppCore/Sources/AppCore"
-        ),
+            dependencies: ["ProxyWomanCore"], path: "Packages/RulesEngine/Tests/RulesEngineTests"),
         .testTarget(
             name: "AppCoreTests",
-            dependencies: ["AppCore", "FlowStore", "RulesEngine", "MCPKit", "MCPWire"],
-            path: "Packages/AppCore/Tests/AppCoreTests"
-        ),
-        .target(
-            name: "Viewers",
-            dependencies: ["Localization", "FlowStore"],
-            path: "Packages/Viewers/Sources/Viewers"
-        ),
+            dependencies: ["ProxyWomanCore", "Localization", "MCPWire"], path: "Packages/AppCore/Tests/AppCoreTests"),
         .testTarget(
             name: "ViewersTests",
-            dependencies: ["Viewers", "FlowStore", "Localization"],
-            path: "Packages/Viewers/Tests/ViewersTests"
-        ),
-        .target(
-            name: "SystemProxy",
-            path: "Packages/SystemProxy/Sources/SystemProxy"
-        ),
+            dependencies: ["ProxyWomanCore", "Localization"], path: "Packages/Viewers/Tests/ViewersTests"),
         .testTarget(
             name: "SystemProxyTests",
-            dependencies: ["SystemProxy"],
-            path: "Packages/SystemProxy/Tests/SystemProxyTests"
-        ),
-        .target(
-            name: "MCPWire",
-            path: "Packages/MCPWire/Sources/MCPWire"
-        ),
+            dependencies: ["ProxyWomanCore"], path: "Packages/SystemProxy/Tests/SystemProxyTests"),
         .testTarget(
             name: "MCPWireTests",
-            dependencies: ["MCPWire"],
-            path: "Packages/MCPWire/Tests/MCPWireTests"
-        ),
-        .target(
-            name: "MCPKit",
-            dependencies: ["MCPWire", "FlowStore", "RulesEngine", "Viewers"],
-            path: "Packages/MCPKit/Sources/MCPKit"
-        ),
+            dependencies: ["MCPWire"], path: "Packages/MCPWire/Tests/MCPWireTests"),
         .testTarget(
             name: "MCPKitTests",
-            dependencies: ["MCPKit", "MCPWire", "FlowStore", "RulesEngine"],
-            path: "Packages/MCPKit/Tests/MCPKitTests"
-        ),
-        .executableTarget(
-            name: "ProxyWomanMCPHelper",
-            dependencies: ["MCPWire"],
-            path: "Packages/MCPHelper/Sources/ProxyWomanMCPHelper"
-        ),
-        .target(
-            name: "CertKit",
-            dependencies: [
-                .product(name: "X509", package: "swift-certificates"),
-                .product(name: "Crypto", package: "swift-crypto"),
-                .product(name: "SwiftASN1", package: "swift-asn1"),
-            ],
-            path: "Packages/CertKit/Sources/CertKit"
-        ),
+            dependencies: ["ProxyWomanCore", "MCPWire"], path: "Packages/MCPKit/Tests/MCPKitTests"),
         .testTarget(
             name: "CertKitTests",
-            dependencies: [
-                "CertKit",
-                .product(name: "X509", package: "swift-certificates"),
-                .product(name: "Crypto", package: "swift-crypto"),
-            ],
-            path: "Packages/CertKit/Tests/CertKitTests"
-        ),
-        .target(
-            name: "ProxyCore",
-            dependencies: [
-                "CWebSocketZlib",
-                .product(name: "Crypto", package: "swift-crypto"),
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOPosix", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio"),
-                .product(name: "NIOHTTP2", package: "swift-nio-http2"),
-                .product(name: "NIOHPACK", package: "swift-nio-http2"),
-                .product(name: "NIOSSL", package: "swift-nio-ssl"),
-                .product(name: "NIOTLS", package: "swift-nio"),
-                .product(name: "Atomics", package: "swift-atomics"),
-                "CertKit",
-                "FlowStore",
-                "Localization",
-                "RulesEngine",
-            ],
-            path: "Packages/ProxyCore/Sources/ProxyCore"
-        ),
+            dependencies: ["ProxyWomanCore", .product(name: "X509", package: "swift-certificates"), .product(name: "Crypto", package: "swift-crypto")], path: "Packages/CertKit/Tests/CertKitTests"),
         .testTarget(
             name: "ProxyCoreTests",
-            dependencies: [
-                "CWebSocketZlib",
-                "Localization",
-                "ProxyCore",
-                "AppCore",
-                "CertKit",
-                "FlowStore",
-                "RulesEngine",
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOPosix", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio"),
-                .product(name: "NIOHTTP2", package: "swift-nio-http2"),
-                .product(name: "NIOHPACK", package: "swift-nio-http2"),
-                .product(name: "NIOSSL", package: "swift-nio-ssl"),
-                .product(name: "NIOTLS", package: "swift-nio"),
-                .product(name: "NIOEmbedded", package: "swift-nio"),
-            ],
-            path: "Packages/ProxyCore/Tests/ProxyCoreTests"
-        ),
+            dependencies: ["CWebSocketZlib", "Localization", "ProxyWomanCore", .product(name: "NIOEmbedded", package: "swift-nio")] + nioFull, path: "Packages/ProxyCore/Tests/ProxyCoreTests"),
         .testTarget(
             name: "ProxyWomanAppTests",
-            dependencies: [
-                "ProxyWoman",
-                "Localization",
-                "AppCore",
-                "ProxyCore",
-                "FlowStore",
-                "RulesEngine",
-                "CertKit",
-                "MCPKit",
-                "MCPWire",
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOPosix", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio"),
-            ],
-            path: "AppTests"
-        ),
-        .executableTarget(
-            name: "ProxyWoman",
-            dependencies: [
-                "Localization",
-                "FlowStore",
-                "AppCore",
-                "RulesEngine",
-                "Viewers",
-                "CertKit",
-                "ProxyCore",
-                "SystemProxy",
-                "MCPKit",
-                "MCPWire",
-            ],
-            path: "App",
-            // Icon assets (AppIcon.icns, menu bar PNGs) are copied into the .app by scripts/build-app.sh and read
-            // through Bundle.main, so SwiftPM must not treat them as target resources.
-            exclude: ["Resources"]
-        ),
+            dependencies: ["ProxyWomanCore", "Localization", "MCPWire"] + nio, path: "AppTests"),
     ],
     swiftLanguageModes: [.v6]
 )

@@ -1,9 +1,7 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import RulesEngine
 import Testing
-@testable import AppCore
 
 struct ProductionChineseTrait: SuiteTrait, TestTrait, TestScoping {
     var isRecursive: Bool { true }

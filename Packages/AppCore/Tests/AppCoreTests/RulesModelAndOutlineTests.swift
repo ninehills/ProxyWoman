@@ -1,9 +1,7 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import RulesEngine
 import Testing
-@testable import AppCore
 
 @MainActor @Suite(.productionChinese) struct RulesModelAndOutlineTests {
     @Test func loadRetryResetConflictAndRebase() async {
@@ -145,7 +143,7 @@ import Testing
         importer.cancel()
         #expect(importer.phase == .idle)
 
-        let packSrc = try String(contentsOfFile: "Packages/AppCore/Sources/AppCore/Rules/RulePresentationAndPack.swift", encoding: .utf8)
+        let packSrc = try String(contentsOfFile: "Sources/ProxyWomanCore/AppCore/Rules/RulePresentationAndPack.swift", encoding: .utf8)
         for forbidden in ["Process(", "URLSession", "NWConnection"] { #expect(!packSrc.contains(forbidden)) }
     }
 

@@ -3,7 +3,7 @@ import Foundation
 import Security
 import Testing
 import X509
-@testable import CertKit
+@testable import ProxyWomanCore
 
 @Suite struct CertKitTests {
     private static let p256FixtureDER: [UInt8] = Array(Data(base64Encoded: """

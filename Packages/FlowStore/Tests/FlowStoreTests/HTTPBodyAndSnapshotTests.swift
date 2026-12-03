@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import os
-@testable import FlowStore
+@testable import ProxyWomanCore
 
 @Suite struct HTTPBodyAndSnapshotTests {
     @Test func captureSpillCapAndMemoryBudget() throws {

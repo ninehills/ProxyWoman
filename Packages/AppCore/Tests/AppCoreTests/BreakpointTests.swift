@@ -1,8 +1,6 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
-import RulesEngine
 import Testing
-@testable import AppCore
 
 private actor MockBreakpointClient: BreakpointClient {
     var list: [BreakpointTicketSnapshot] = []

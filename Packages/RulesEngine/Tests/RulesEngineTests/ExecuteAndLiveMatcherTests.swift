@@ -1,8 +1,7 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Testing
 
-@testable import RulesEngine
 
 @Suite struct ExecuteAndLiveMatcherTests {
     private static let repoRoot = URL(fileURLWithPath: #filePath)
@@ -11,7 +10,7 @@ import Testing
 
     private static func executeSources() throws -> [(path: String, text: String)] {
         var found: [(String, String)] = []
-        let dirs = ["Packages/RulesEngine/Sources/RulesEngine/Execute", "Packages/AppCore/Sources/AppCore/Execute"]
+        let dirs = ["Sources/ProxyWomanCore/RulesEngine/Execute", "Sources/ProxyWomanCore/AppCore/Execute"]
         for (idx, rel) in dirs.enumerated() {
             let url = repoRoot.appendingPathComponent(rel)
             if idx == 1, !FileManager.default.fileExists(atPath: url.path) { continue }
@@ -25,7 +24,7 @@ import Testing
 
     @Test func executeSourcesRemainOfflineAndHitCounterFree() throws {
         let files = try Self.executeSources()
-        #expect(files.contains { $0.path.hasPrefix("Packages/RulesEngine/Sources/RulesEngine/Execute/") && $0.path.hasSuffix("ExecuteEngine.swift") })
+        #expect(files.contains { $0.path.hasPrefix("Sources/ProxyWomanCore/RulesEngine/Execute/") && $0.path.hasSuffix("ExecuteEngine.swift") })
         let forbidden = try NSRegularExpression(pattern: "NWConnection|URLSession|NIO|ProxyCore|ProxyServer|UpstreamConnector|Socket")
         let evalCall = try NSRegularExpression(pattern: #"RuleEvaluator\s*\.\s*(connect|request|response|completion)\s*\("#)
         var calls = 0

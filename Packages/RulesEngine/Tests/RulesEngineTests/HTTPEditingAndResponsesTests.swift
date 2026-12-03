@@ -1,8 +1,7 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Testing
 
-@testable import RulesEngine
 
 @Suite struct HTTPEditingAndResponsesTests {
     @Test func headerQueryCookieAndURLEditing() throws {

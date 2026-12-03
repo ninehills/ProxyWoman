@@ -1,9 +1,8 @@
 import Crypto
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import NIOCore
 import NIOHTTP1
-@testable import ProxyCore
 import Testing
 
 @Suite struct WebSocketTests {

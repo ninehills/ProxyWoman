@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import os
-@testable import FlowStore
+@testable import ProxyWomanCore
 
 struct TestEnv {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FS-\(UUID().uuidString)", isDirectory: true)

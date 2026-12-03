@@ -6,7 +6,8 @@ private let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent
 
 private func productionSwiftFiles() throws -> [String] {
     let pkgs = repoRoot.appendingPathComponent("Packages")
-    let roots = [repoRoot.appendingPathComponent("App")] + (try FileManager.default.contentsOfDirectory(atPath: pkgs.path)).map { pkgs.appendingPathComponent($0).appendingPathComponent("Sources") }
+    let roots = [repoRoot.appendingPathComponent("Sources/ProxyWomanCore"), repoRoot.appendingPathComponent("App")]
+        + (try FileManager.default.contentsOfDirectory(atPath: pkgs.path)).map { pkgs.appendingPathComponent($0).appendingPathComponent("Sources") }
     return roots.flatMap { dir -> [String] in
         guard let e = FileManager.default.enumerator(atPath: dir.path) else { return [] }
         return e.compactMap { ($0 as? String).flatMap { $0.hasSuffix(".swift") ? String(dir.appendingPathComponent($0).path.dropFirst(repoRoot.path.count + 1)) : nil } }
@@ -64,7 +65,7 @@ private func hanStringLiterals(in source: String) -> [(line: Int, literal: Strin
     @Test func hanScannerAndProductionHanAllowlist() throws {
         let sample = "// 注释 \"中文\"\n/* 块 /* 嵌套 */ 注释 */\nlet a = \"plain\"\nlet b = \"中文 \\(n) 字\"\nlet c = \"\"\"\n多行\n\"\"\"\n"
         #expect(hanStringLiterals(in: sample).map(\.line) == [4, 5])
-        let allowed = [("Packages/FlowStore/Sources/", "\"未知\""), ("Packages/Localization/Sources/", "\"简体中文\"")]
+        let allowed = [("Sources/ProxyWomanCore/FlowStore/", "\"未知\""), ("Packages/Localization/Sources/", "\"简体中文\"")]
         let files = try productionSwiftFiles()
         #expect(!files.isEmpty)
         var offenders: [String] = []

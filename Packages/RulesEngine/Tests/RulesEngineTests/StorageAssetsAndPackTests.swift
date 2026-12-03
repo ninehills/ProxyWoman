@@ -1,9 +1,8 @@
 import Darwin
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Testing
 
-@testable import RulesEngine
 
 @Suite struct StorageAssetsAndPackTests {
     @Test func ownedFilesBudgetsManagedAssetsAndDirectoryResolver() async throws {

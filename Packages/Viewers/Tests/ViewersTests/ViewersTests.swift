@@ -1,12 +1,11 @@
 import AppKit
 import Compression
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
 import os
 import SwiftUI
 import Testing
-@testable import Viewers
 
 struct ProductionChineseTrait: SuiteTrait, TestTrait, TestScoping {
     var isRecursive: Bool { true }
@@ -82,7 +81,7 @@ func compressData(_ input: Data, _ alg: compression_algorithm) -> Data {
     @Test func bodyContentRawWrapAndWebSocketPrepared() async throws {
         let json = Data(#"{"z":1,"a":{"m":[true,null]},"b":"x"}"#.utf8)
         let c = BodyContent.make(data: compressData(json, COMPRESSION_ZLIB), contentType: "application/json", contentEncoding: "deflate")
-        #expect(c.data == json && c.defaultMode == .json && c.modes == [.json, .text, .hex] && c.jsonRoots?.map(\.label) == ["z", "a", "b"] && BodyMode.allCases.map(\.title) == ["JSON", "原文", "Hex", "图片"])
+        #expect(c.data == json && c.defaultMode == .json && c.modes == [.json, .text, .hex] && c.jsonRoots?.map(\.label) == ["z", "a", "b"] && ViewerBodyMode.allCases.map(\.title) == ["JSON", "原文", "Hex", "图片"])
         for s in ["true", "42", "\"hi\"", "null"] { #expect(BodyContent.make(data: Data(s.utf8), contentType: "application/json", contentEncoding: nil).jsonRoots?.first?.summary == s) }
         #expect(try PreparedBody.prepare(data: Data("42".utf8), contentType: "application/json", contentEncoding: nil).hasJSONTree && !PreparedBody.prepare(data: Data("42".utf8), contentType: nil, contentEncoding: nil, isCaptureTruncated: true).hasJSONTree)
         await #expect(throws: CancellationError.self) { _ = try await Task.detached { withUnsafeCurrentTask { $0?.cancel() }

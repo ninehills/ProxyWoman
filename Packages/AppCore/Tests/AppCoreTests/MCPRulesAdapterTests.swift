@@ -1,11 +1,8 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import MCPKit
 import MCPWire
-import RulesEngine
 import Testing
-@testable import AppCore
 
 @MainActor @Suite(.productionChinese) struct MCPRulesAdapterTests {
     @Test func createListUpdateEnableAndValidationGuards() async {

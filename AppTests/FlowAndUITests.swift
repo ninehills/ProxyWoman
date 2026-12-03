@@ -1,11 +1,9 @@
-import AppCore
+@testable import ProxyWomanCore
 import AppKit
-import FlowStore
 import Foundation
 import Localization
 import SwiftUI
 import Testing
-@testable import ProxyWoman
 
 @MainActor private func allViews<T: NSView>(_ type: T.Type, in v: NSView) -> [T] {
     ((v as? T).map { [$0] } ?? []) + v.subviews.flatMap { allViews(type, in: $0) }

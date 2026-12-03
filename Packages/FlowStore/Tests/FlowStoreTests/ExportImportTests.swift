@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import FlowStore
+@testable import ProxyWomanCore
 
 @Suite struct ExportImportTests {
     @Test func harExportAnnotationsBoundariesAndWebSocketSummary() throws {

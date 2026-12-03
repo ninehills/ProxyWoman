@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 import os
-@testable import FlowStore
+@testable import ProxyWomanCore
 
 private enum ExportFault: Error, Sendable, Hashable { case write, truncate, seek, close }
 

@@ -1,11 +1,9 @@
 import AppKit
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
 import os
-import RulesEngine
 import Testing
-@testable import AppCore
 
 @MainActor @Suite(.productionChinese) struct ShellAndUtilitiesTests {
     private func publishWS(_ store: FlowStore, _ token: WebSocketSessionToken, _ id: UInt64, kind: WebSocketEventKind = .text, bytes: Data? = nil) throws {

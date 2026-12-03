@@ -1,5 +1,5 @@
 import Foundation
-@testable import MCPKit
+@testable import ProxyWomanCore
 import MCPWire
 import Testing
 

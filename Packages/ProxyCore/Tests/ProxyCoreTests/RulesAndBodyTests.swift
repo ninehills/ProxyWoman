@@ -1,11 +1,9 @@
 import CWebSocketZlib
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import NIOCore
 import NIOHTTP1
 import NIOPosix
-@testable import ProxyCore
-import RulesEngine
 import Testing
 
 private func gzipData(_ input: Data) -> Data {

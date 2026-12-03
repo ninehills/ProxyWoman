@@ -1,6 +1,5 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
-@testable import MCPKit
 import MCPWire
 import os
 import Testing
@@ -136,15 +135,15 @@ import Testing
             return try e.compactMap { $0 as? String }.filter { $0.hasSuffix(".swift") }.sorted().map { ("\(rel)/\($0)", try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8)) }
         }
         func imports(_ t: String) -> [String] { importRe.matches(in: t, range: NSRange(t.startIndex..., in: t)).map { (t as NSString).substring(with: $0.range(at: 1)) } }
-        for (target, files) in try ["Packages/MCPWire/Sources", "Packages/MCPHelper/Sources", "Packages/MCPKit/Sources"].map({ ($0, try swiftFiles($0)) }) {
+        for (target, files) in try ["Packages/MCPWire/Sources", "Packages/MCPHelper/Sources", "Sources/ProxyWomanCore/MCPKit"].map({ ($0, try swiftFiles($0)) }) {
             #expect(!files.isEmpty)
             for f in files {
-                for m in imports(f.text) { #expect(!forbiddenImports.contains(where: m.hasPrefix) && (target == "Packages/MCPKit/Sources" || wireAllowed.contains(m)), "\(f.path) imports \(m)") }
+                for m in imports(f.text) { #expect(!forbiddenImports.contains(where: m.hasPrefix) && (target == "Sources/ProxyWomanCore/MCPKit" || wireAllowed.contains(m)), "\(f.path) imports \(m)") }
                 for w in forbiddenWords { #expect(!f.text.contains(w), "\(f.path) contains \(w)") }
-                if target == "Packages/MCPKit/Sources" { #expect(f.text.range(of: #"\b(store|flows)\.flow(s)?\b"#, options: .regularExpression) == nil, "\(f.path)") }
+                if target == "Sources/ProxyWomanCore/MCPKit" { #expect(f.text.range(of: #"\b(store|flows)\.flow(s)?\b"#, options: .regularExpression) == nil, "\(f.path)") }
             }
         }
-        for f in try swiftFiles("Packages/AppCore/Sources") {
+        for f in try swiftFiles("Sources/ProxyWomanCore/AppCore") {
             for m in imports(f.text) { #expect(!forbiddenImports.contains(where: m.hasPrefix), "\(f.path) imports \(m)") }
         }
     }

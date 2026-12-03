@@ -1,9 +1,7 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import RulesEngine
 import Testing
-@testable import AppCore
 
 private actor MockComposeClient: ComposeClient {
     var sent: [ComposeOutgoingRequest] = []

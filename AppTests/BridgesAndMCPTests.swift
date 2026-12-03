@@ -1,15 +1,9 @@
-import CertKit
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import Localization
-import MCPKit
 import MCPWire
 import os
-import ProxyCore
-import RulesEngine
 import Testing
-@testable import AppCore
-@testable import ProxyWoman
 
 @MainActor @Suite(.serialized, .timeLimit(.minutes(1)), .productionChinese) struct ProxyBreakpointClientBridgeTests {
     @Test func editContinueClearCancelAndReplaceBodyFromFile() async throws {

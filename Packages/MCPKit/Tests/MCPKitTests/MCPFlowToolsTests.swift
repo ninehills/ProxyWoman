@@ -1,6 +1,5 @@
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
-@testable import MCPKit
 import MCPWire
 import Testing
 

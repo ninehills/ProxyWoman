@@ -1,11 +1,9 @@
-import CertKit
-import FlowStore
+@testable import ProxyWomanCore
 import Foundation
 import NIOCore
 import NIOEmbedded
 import NIOHTTP1
 import NIOPosix
-@testable import ProxyCore
 import Testing
 
 @Suite struct HTTPProxyAndTransportTests {

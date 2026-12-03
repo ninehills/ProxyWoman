@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import FlowStore
+@testable import ProxyWomanCore
 
 @Suite struct FilterGroupingAndParsingTests {
     @Test(arguments: [
