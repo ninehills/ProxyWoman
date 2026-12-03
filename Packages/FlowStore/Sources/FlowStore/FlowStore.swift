@@ -1,422 +1,258 @@
 import Foundation
 import os
 
-/// 一个批次。应用顺序：先 `cleared`，再删除 `removed`（被淘汰的旧记录，id 升序），最后 `upserted`。
 public struct FlowChange: Sendable {
     public var cleared: Bool
     public var removed: [Int]
     public var upserted: [Flow]
+    public init(cleared: Bool, removed: [Int] = [], upserted: [Flow]) { (self.cleared, self.removed, self.upserted) = (cleared, removed, upserted) }
+}
+public struct FlowChangeStamp: Sendable, Equatable { public let flows, webSocketLifecycle: UInt64 }
 
-    public init(cleared: Bool, removed: [Int] = [], upserted: [Flow]) {
-        self.cleared = cleared
-        self.removed = removed
-        self.upserted = upserted
+struct PeriodicSubscriber<Element: Sendable>: Sendable {
+    let id: UUID, continuation: AsyncStream<Element>.Continuation, task: Task<Void, Never>, charge: WebSocketCharge?
+    func finish() {
+        task.cancel()
+        continuation.finish()
     }
 }
 
-/// 抓包数据层。代理引擎从任意线程写入，界面通过 `changes()` 订阅批量变更。
-/// 用加锁的 `Sendable` 类而不是 actor，保证来自 NIO 线程的事件严格按调用顺序生效。
-///
-/// 最多保留 `maxFlows` 条记录、`maxSpilledBytes` 字节的落盘 body、`maxResidentBodyBytes` 字节的内存 body；
-/// 超出时淘汰最旧的记录（id 最小）
-/// 并删除它们的落盘文件，订阅者通过 `FlowChange.removed` 得知。
-/// `maxActiveBodyBytes` 限制同一 store 的活动 capture 缓冲。两项内存预算只约束记录层保留量，
-/// 不涵盖订阅者、UI、导出持有的副本、解码及网络缓冲，也不限制整个进程 RSS。
 public final class FlowStore: Sendable {
-    public static let defaultMaxFlows = 100_000
-    public static let defaultMaxSpilledBytes = 2 * 1024 * 1024 * 1024
-    public static let defaultMaxResidentBodyBytes = 128 * 1_048_576
-    public static let defaultMaxActiveBodyBytes = 32 * 1_048_576
-
+    public static let defaultMaxFlows = 100_000, defaultMaxSpilledBytes = 2 * 1024 * 1024 * 1024
+    public static let defaultMaxResidentBodyBytes = 128 * 1_048_576, defaultMaxActiveBodyBytes = 32 * 1_048_576
     struct State {
-        var webSockets = WebSocketStore()
-        var nextID = 1
-        /// 现存记录的 id 是连续区间 `lowestID..<nextID`：只从最旧的一端淘汰，`clear()` 全部清掉。
-        var lowestID = 1
-        var flows: [Int: Flow] = [:]
-        var removalActions: [Int: [@Sendable () -> Void]] = [:]
-        /// 现存记录引用的落盘 body 的总字节数。
-        var spilledBytes = 0
-        /// 现存记录的请求和响应 `.memory` body 的总字节数。
-        var residentBodyBytes = 0
-        var pending: Set<Int> = []
-        /// 已建档、但尚未向订阅者发布的 id（`begin(deferringPublication:)`）。
-        var held: Set<Int> = []
-        /// 已淘汰、尚未通知订阅者的 id，升序。
-        var removed: [Int] = []
-        var cleared = false
-        /// 现存记录中 `isHidden` 的条数。
-        var hiddenCount = 0
-        var subscriber: Subscriber?
-        /// Bumped by every change to the retained flows (begin, update, clear, eviction); see `changeStamp`.
-        var mutationCount: UInt64 = 0
+        var webSockets = WebSocketStore(), nextID = 1, lowestID = 1, spilledBytes = 0, residentBodyBytes = 0, hiddenCount = 0
+        var flows: [Int: Flow] = [:], removalActions: [Int: [@Sendable () -> Void]] = [:]
+        var pending: Set<Int> = [], held: Set<Int> = [], removed: [Int] = [], cleared = false
+        var subscriber: PeriodicSubscriber<FlowChange>?, mutationCount: UInt64 = 0
     }
-
-    struct Subscriber {
-        let id: UUID
-        let continuation: AsyncStream<FlowChange>.Continuation
-        let task: Task<Void, Never>
-    }
-
-    private let bodyDirectory: URL
-    private let batchInterval: Duration
-    private let maxFlows: Int
-    private let maxSpilledBytes: Int
-    private let maxCapturedBodyBytes: Int
-    private let maxResidentBodyBytes: Int
-    private let activeBodyBudget: BodyMemoryBudget
-    /// Ownership table of the bodies this store created; the only source of deletion authority.
-    let bodies = HTTPBodyRegistry()
-    let state = OSAllocatedUnfairLock(initialState: State())
-
+    private let bodyDirectory: URL, batchInterval: Duration, maxFlows, maxSpilledBytes, maxCapturedBodyBytes, maxResidentBodyBytes: Int, activeBodyBudget: BodyMemoryBudget
+    let bodies = HTTPBodyRegistry(), state = OSAllocatedUnfairLock(initialState: State())
     public let webSocketLimits: WebSocketLimits
     public let webSocketBudget: WebSocketMemoryBudget
-
     public init(
-        bodyDirectory: URL,
-        batchInterval: Duration = .milliseconds(100),
-        maxFlows: Int = FlowStore.defaultMaxFlows,
-        maxSpilledBytes: Int = FlowStore.defaultMaxSpilledBytes,
+        bodyDirectory: URL, batchInterval: Duration = .milliseconds(100),
+        maxFlows: Int = FlowStore.defaultMaxFlows, maxSpilledBytes: Int = FlowStore.defaultMaxSpilledBytes,
         maxCapturedBodyBytes: Int = BodyCapture.defaultMaxCapturedBytes,
         maxResidentBodyBytes: Int = FlowStore.defaultMaxResidentBodyBytes,
         maxActiveBodyBytes: Int = FlowStore.defaultMaxActiveBodyBytes,
         webSocketLimits: WebSocketLimits = .init()
     ) {
-        self.webSocketLimits = webSocketLimits
-        self.webSocketBudget = WebSocketMemoryBudget(limits: webSocketLimits)
-        self.bodyDirectory = bodyDirectory
-        self.batchInterval = batchInterval
-        self.maxFlows = max(0, maxFlows)
-        self.maxSpilledBytes = max(0, maxSpilledBytes)
-        self.maxCapturedBodyBytes = maxCapturedBodyBytes
-        self.maxResidentBodyBytes = max(0, maxResidentBodyBytes)
-        self.activeBodyBudget = BodyMemoryBudget(limit: maxActiveBodyBytes)
+        (self.webSocketLimits, self.webSocketBudget, self.bodyDirectory, self.batchInterval) =
+            (webSocketLimits, WebSocketMemoryBudget(limits: webSocketLimits), bodyDirectory, batchInterval)
+        (self.maxFlows, self.maxSpilledBytes, self.maxCapturedBodyBytes, self.maxResidentBodyBytes, self.activeBodyBudget) =
+            (max(0, maxFlows), max(0, maxSpilledBytes), maxCapturedBodyBytes, max(0, maxResidentBodyBytes), BodyMemoryBudget(limit: maxActiveBodyBytes))
     }
-
     deinit {
-        let old = state.withLock { state in
-            let sessions = Array(state.webSockets.sessions.values)
-            for token in state.webSockets.sessions.values.map(\.token) { state.webSockets.invalidateExportToken(token) }
-            state.webSockets.sessions.removeAll()
-            return (sessions, state.webSockets.subscriber, state.subscriber)
+        let (sessions, wsSub, sub) = state.withLock { s in
+            let sessions = Array(s.webSockets.sessions.values)
+            sessions.forEach { s.webSockets.invalidateExportToken($0.token) }
+            s.webSockets.sessions.removeAll()
+            return (sessions, s.webSockets.subscriber, s.subscriber)
         }
-        old.0.forEach { $0.cancel() }; old.1?.finish(); old.2?.continuation.finish()
+        sessions.forEach { $0.cancel() }
+        wsSub?.finish()
+        sub?.finish()
     }
 
-    /// `make` 收到新分配的 id，必须返回使用该 id 的 Flow。它在锁内执行，不要在里面回调 store。
-    ///
-    /// `deferringPublication: true`：记录照常建立，直接读取都读得到，但不进入给订阅者的批次，
-    /// 直到 `publish(_:)`，或它的 `state` 离开 `.inProgress`。
+    private func mutateFlows<T>(includeInvalid: Bool = false, _ body: (inout State, inout [WebSocketStoredSession], inout [@Sendable () -> Void], inout [URL]) -> T) -> T {
+        var revoked: [WebSocketStoredSession] = [], actions: [@Sendable () -> Void] = [], reclaims: [URL] = []
+        let (result, invalidated) = mutateWebSocketState { body(&$0, &revoked, &actions, &reclaims) }
+        actions.forEach { $0() }
+        drainWebSocketExports(invalidated, includeInvalid: includeInvalid)
+        revoked.forEach { $0.cancel() }
+        HTTPBodyRegistry.discard(reclaims)
+        return result
+    }
     @discardableResult
     public func begin(deferringPublication: Bool = false, _ make: (Int) -> Flow) -> Int {
-        var revoked: [WebSocketStoredSession] = []
-        var removalActions: [@Sendable () -> Void] = []
-        let ((id, evictedFiles), invalidated) = mutateWebSocketState { state in
-            let id = state.nextID
-            state.nextID += 1
+        mutateFlows { s, revoked, actions, reclaims in
+            let id = s.nextID
+            s.nextID += 1
             var flow = make(id)
             precondition(flow.id == id, "begin(_:) must return a Flow with the id it was given")
-            retainBodies(of: &flow, in: &state)
-            state.flows[id] = flow
-            state.mutationCount &+= 1
-            if flow.isHidden { state.hiddenCount += 1 }
-            if deferringPublication { state.held.insert(id) } else { state.pending.insert(id) }
-            return (id, evict(&state, revoked: &revoked, removalActions: &removalActions))
+            retainBodies(of: &flow, in: &s)
+            (s.flows[id], s.mutationCount) = (flow, s.mutationCount &+ 1)
+            if flow.isHidden { s.hiddenCount += 1 }
+            if deferringPublication { s.held.insert(id) } else { s.pending.insert(id) }
+            reclaims += evict(&s, revoked: &revoked, actions: &actions)
+            return id
         }
-        // Plain HTTP progress drains only exports this call invalidated (flow eviction).
-        removalActions.forEach { $0() }
-        drainWebSocketExports(invalidated)
-        revoked.forEach { $0.cancel() }
-        HTTPBodyRegistry.discard(evictedFiles)
-        return id
     }
-
-    /// 对不存在的 id（已被 `clear()` 清掉或被淘汰）不记录，只放弃这次更新带来的、store 自己创建的 body。
-    /// 借用的 `.file` 永远不会被删除。`mutate` 在锁内执行。
-    /// 返回 true 表示记录存在且已更新；false 表示记录已不存在（行为同上，仍放弃带来的 body）。
     @discardableResult
     public func update(_ id: Int, _ mutate: (inout Flow) -> Void) -> Bool {
-        var found = true
-        var revoked: [WebSocketStoredSession] = []
-        var removalActions: [@Sendable () -> Void] = []
-        let (reclaims, invalidated) = mutateWebSocketState { state -> [HTTPBodyRegistry.Reclaim] in
-            guard var flow = state.flows[id] else {
-                found = false
+        mutateFlows { s, revoked, actions, reclaims in
+            guard var flow = s.flows[id] else {
                 var scratch = Flow(id: id, scheme: "", method: "", host: "", port: 0, path: "")
                 mutate(&scratch)
-                return abandonRejectedBodies(of: scratch)
+                reclaims += Self.bodies(of: scratch).compactMap { if case .managed(let h) = $0, h.registry === bodies { bodies.abandonProducer(h.id) } else { nil } }
+                return false
             }
             let old = flow
             mutate(&flow)
-            // Acquire the new references before dropping the old ones so an unchanged alias never dips to zero.
-            retainBodies(of: &flow, in: &state)
-            state.flows[id] = flow
-            state.mutationCount &+= 1
-            if old.isHidden != flow.isHidden { state.hiddenCount += flow.isHidden ? 1 : -1 }
-            var reclaims = releaseBodies(of: old, in: &state)
-            if state.held.contains(id), flow.state != .inProgress { state.held.remove(id) }
-            if !state.held.contains(id) { state.pending.insert(id) }
-            reclaims += evict(&state, revoked: &revoked, removalActions: &removalActions)
-            return reclaims
-        }
-        removalActions.forEach { $0() }
-        drainWebSocketExports(invalidated)
-        revoked.forEach { $0.cancel() }
-        HTTPBodyRegistry.discard(reclaims)
-        return found
-    }
-
-    /// 解除发布闸，让这条记录以当前状态进入下一批。未知 id、没被扣住的 id 是空操作；幂等。
-    public func publish(_ id: Int) {
-        state.withLock { state in
-            guard state.held.remove(id) != nil, state.flows[id] != nil else { return }
-            state.pending.insert(id)
-        }
-    }
-
-    /// Registers once against a retained flow. Removal extracts callbacks under S and invokes
-    /// them after unlocking, before any export drain or file cleanup can block.
-    public func registerFlowRemoval(flowID: Int, action: @escaping @Sendable () -> Void) -> Bool {
-        state.withLock { state in
-            guard state.flows[flowID] != nil else { return false }
-            state.removalActions[flowID, default: []].append(action)
+            retainBodies(of: &flow, in: &s)
+            (s.flows[id], s.mutationCount) = (flow, s.mutationCount &+ 1)
+            if old.isHidden != flow.isHidden { s.hiddenCount += flow.isHidden ? 1 : -1 }
+            reclaims += releaseBodies(of: old, in: &s)
+            if s.held.contains(id), flow.state != .inProgress { s.held.remove(id) }
+            if !s.held.contains(id) { s.pending.insert(id) }
+            reclaims += evict(&s, revoked: &revoked, actions: &actions)
             return true
         }
     }
 
-    public func flow(_ id: Int) -> Flow? {
-        state.withLock { $0.flows[id] }
+    public func publish(_ id: Int) { state.withLock { if $0.held.remove(id) != nil, $0.flows[id] != nil { $0.pending.insert(id) } } }
+    public func registerFlowRemoval(flowID: Int, action: @escaping @Sendable () -> Void) -> Bool {
+        state.withLock { s in
+            guard s.flows[flowID] != nil else { return false }
+            s.removalActions[flowID, default: []].append(action)
+            return true
+        }
     }
-
-    /// 按 id 升序。
-    public func allFlows() -> [Flow] {
-        // Copy under the lock, sort outside it: capture's begin/update take the same lock.
-        let flows = state.withLock { Array($0.flows.values) }
-        return flows.sorted { $0.id < $1.id }
+    public func flow(_ id: Int) -> Flow? { state.withLock { $0.flows[id] } }
+    public func allFlows() -> [Flow] { state.withLock { Array($0.flows.values) }.sorted { $0.id < $1.id } }
+    public var flowCount: Int { state.withLock { $0.flows.count } }
+    public func visibleFlow(_ id: Int) -> Flow? { state.withLock { $0.flows[id].flatMap { $0.isHidden ? nil : $0 } } }
+    public func visibleFlows() -> [Flow] { state.withLock { $0.flows.values.filter { !$0.isHidden } }.sorted { $0.id < $1.id } }
+    public var visibleFlowCount: Int { state.withLock { $0.flows.count - $0.hiddenCount } }
+    public var changeStamp: FlowChangeStamp { state.withLock { FlowChangeStamp(flows: $0.mutationCount, webSocketLifecycle: $0.webSockets.lifecycleRevision) } }
+    public func openWebSocketFlowIDs() -> Set<Int> { state.withLock { Set($0.webSockets.sessions.compactMap { $0.value.summary.lifecycle == .open ? $0.key : nil }) } }
+    public func visibleFlowIDs() -> [Int] { state.withLock { s in (s.lowestID..<s.nextID).filter { s.flows[$0].map { !$0.isHidden } ?? false } } }
+    public func setComment(_ text: String?, for id: Int) { update(id) { $0.comment = Flow.limitedComment(text) } }
+    public func setManualMark(_ mark: FlowMark?, for id: Int) {
+        var stored = mark
+        stored?.source = .manual
+        update(id) { $0.manualMark = stored }
     }
-
-    /// Number of retained flows; O(1).
-    public var flowCount: Int {
-        state.withLock { $0.flows.count }
+    public func recentFlows(limit: Int, includeHidden: Bool = false) -> [Flow] {
+        guard limit > 0 else { return [] }
+        return state.withLock { s -> [Flow] in
+            var result: [Flow] = [], id = s.nextID - 1
+            while id >= s.lowestID, result.count < limit {
+                if let f = s.flows[id], includeHidden || !f.isHidden { result.append(f) }
+                id -= 1
+            }
+            return result
+        }.reversed()
     }
-
-    /// 清空记录，并在解锁后删除只由这些记录拥有的、store 自己登记的 body 文件（读取者读完后回收）。
-    /// 调用方借用的 `.file` 永不删除；新记录和活动 capture 的文件不受影响；旧 id 迟到更新的 body 由 update 放弃。id 不回绕。
     public func clear() {
-        clear(beforeRemovingFiles: {})
-    }
-
-    /// Internal cleanup barrier: invoked after resetting state, outside all locks.
-    /// The public path uses a no-op; tests can hold cleanup while captures progress.
-    func clear(beforeRemovingFiles: @Sendable () -> Void) {
-        let ((clearedFiles, revoked, removalActions), invalidated) = mutateWebSocketState { state in
-            let oldFlows = Array(state.flows.values)
-            var files: [HTTPBodyRegistry.Reclaim] = []
-            for flow in oldFlows { files += releaseBodies(of: flow, in: &state) }
-            state.flows.removeAll()
-            state.mutationCount &+= 1
-            state.lowestID = state.nextID
-            state.spilledBytes = 0
-            state.residentBodyBytes = 0
-            state.hiddenCount = 0
-            state.pending.removeAll()
-            state.held.removeAll()
-            state.removed.removeAll()
-            state.cleared = true
-            let revoked = Array(state.webSockets.sessions.values)
-            for token in state.webSockets.sessions.values.map(\.token) { state.webSockets.invalidateExportToken(token) }
-            state.webSockets.sessions.removeAll(); state.webSockets.retainedEventCount = 0
-            if state.webSockets.generation < .max { state.webSockets.generation += 1 }
-            state.webSockets.changed()
-            let actions = state.removalActions.values.flatMap { $0 }
-            state.removalActions.removeAll()
-            return (files, revoked, actions)
-        }
-        removalActions.forEach { $0() }
-        drainAllInvalidatedWebSocketExports(including: invalidated)
-        revoked.forEach { $0.cancel() }
-        beforeRemovingFiles()
-        HTTPBodyRegistry.discard(clearedFiles)
-    }
-
-    public func makeBodyCapture() -> BodyCapture {
-        BodyCapture(
-            directory: bodyDirectory, maxCapturedBytes: maxCapturedBodyBytes, budget: activeBodyBudget,
-            registry: bodies)
-    }
-
-    /// Opens a bounded, revocable read lease. Managed bodies are revoked when the store drops them;
-    /// borrowed `.memory`/`.file` inputs are read-only and never owned.
-    public func acquireBody(_ body: BodyRef) throws -> HTTPBodyReadLease {
-        switch body {
-        case .managed(let handle):
-            return try handle.registry.acquire(handle)
-        case .memory(let data):
-            return HTTPBodyReadLease(size: data.count, source: .memory(data), owner: nil)
-        case .file(let url, let size):
-            let descriptor = try HTTPBodyReadLease.openBorrowedFile(url)
-            return HTTPBodyReadLease(size: max(0, size), source: .file(descriptor), owner: nil)
+        mutateFlows(includeInvalid: true) { s, revoked, actions, reclaims in
+            reclaims += s.flows.values.flatMap { releaseBodies(of: $0, in: &s) }
+            revoked += s.webSockets.sessions.values
+            actions += s.removalActions.values.flatMap { $0 }
+            revoked.forEach { s.webSockets.invalidateExportToken($0.token) }
+            (s.flows, s.pending, s.held, s.removed, s.removalActions) = ([:], [], [], [], [:])
+            (s.lowestID, s.spilledBytes, s.residentBodyBytes, s.hiddenCount, s.cleared, s.mutationCount) = (s.nextID, 0, 0, 0, true, s.mutationCount &+ 1)
+            (s.webSockets.sessions, s.webSockets.retainedEventCount) = ([:], 0)
+            if s.webSockets.generation < .max { s.webSockets.generation += 1 }
+            s.webSockets.changed()
         }
     }
-
-    /// Wraps bytes the caller produced as a store-owned body. Nothing is charged until a flow
-    /// stores it; a handle nobody stores is discarded when its last copy dies.
-    public func makeManagedBody(_ data: Data) -> BodyRef {
-        .managed(bodies.registerMemory(data))
-    }
-
+    public func makeBodyCapture() -> BodyCapture { BodyCapture(directory: bodyDirectory, maxCapturedBytes: maxCapturedBodyBytes, budget: activeBodyBudget, registry: bodies) }
+    public func acquireBody(_ body: BodyRef) throws -> HTTPBodyReadLease { try body.openReadLease() }
+    public func makeManagedBody(_ data: Data) -> BodyRef { .managed(bodies.registerMemory(data)) }
     func bodyOwnershipSnapshot() -> HTTPBodyRegistry.OwnershipSnapshot { bodies.snapshot() }
-
-    /// 单订阅者：再次调用会结束旧的流并替换它。
-    public func changes() -> AsyncStream<FlowChange> {
-        let (stream, continuation) = AsyncStream<FlowChange>.makeStream()
-        let interval = batchInterval
-        let subscriberID = UUID()
+    func makePeriodicStream<T: Sendable>(
+        slot: WritableKeyPath<State, PeriodicSubscriber<T>?> & Sendable, interval: Duration, buffering: AsyncStream<T>.Continuation.BufferingPolicy = .unbounded,
+        charge: WebSocketCharge? = nil, onInstall: @Sendable (inout State) -> Void = { _ in }, poll: @escaping @Sendable (inout State, UUID) -> T?
+    ) -> AsyncStream<T> {
+        let (stream, cont) = AsyncStream<T>.makeStream(bufferingPolicy: buffering), id = UUID()
         let task = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
                 guard !Task.isCancelled, let self else { return }
-                self.flush(subscriberID: subscriberID, to: continuation)
+                if let item = self.state.withLock({ poll(&$0, id) }) { cont.yield(item) }
             }
         }
-
-        let previous = state.withLock { state in
-            let previous = state.subscriber
-            state.subscriber = Subscriber(id: subscriberID, continuation: continuation, task: task)
-            // 重新同步：新订阅者（空的 FlowCollection）的第一个批次包含全部现有记录，
-            // 也覆盖旧订阅者被取消时丢失的批次。
-            state.pending.formUnion(Set(state.flows.keys).subtracting(state.held))
-            return previous
-        }
-        previous?.task.cancel()
-        previous?.continuation.finish()
-
-        continuation.onTermination = { [weak self] _ in
+        let sub = PeriodicSubscriber(id: id, continuation: cont, task: task, charge: charge)
+        state.withLock { s -> PeriodicSubscriber<T>? in
+            let prev = s[keyPath: slot]
+            s[keyPath: slot] = sub
+            onInstall(&s)
+            return prev
+        }?.finish()
+        cont.onTermination = { [weak self] _ in
             task.cancel()
-            self?.state.withLock { state in
-                // 只清理自己；已被新订阅替换时不要动新的。
-                if state.subscriber?.id == subscriberID { state.subscriber = nil }
+            let old = self?.state.withLock { s -> PeriodicSubscriber<T>? in
+                guard s[keyPath: slot]?.id == id else { return nil }
+                defer { s[keyPath: slot] = nil }
+                return s[keyPath: slot]
             }
+            withExtendedLifetime(old) {}
         }
         return stream
     }
-
-    private func flush(subscriberID: UUID, to continuation: AsyncStream<FlowChange>.Continuation) {
-        let change: FlowChange? = state.withLock { state in
-            // 只有当前订阅者的任务可以取走批次。
-            guard state.subscriber?.id == subscriberID else { return nil }
-            guard state.cleared || !state.pending.isEmpty || !state.removed.isEmpty else { return nil }
-            let upserted = state.pending.sorted().compactMap { state.flows[$0] }
-            let change = FlowChange(cleared: state.cleared, removed: state.removed, upserted: upserted)
-            state.pending.removeAll()
-            state.removed.removeAll()
-            state.cleared = false
+    public func changes() -> AsyncStream<FlowChange> {
+        makePeriodicStream(slot: \.subscriber, interval: batchInterval, onInstall: { $0.pending.formUnion(Set($0.flows.keys).subtracting($0.held)) }) { s, id in
+            guard s.subscriber?.id == id, s.cleared || !s.pending.isEmpty || !s.removed.isEmpty else { return nil }
+            let change = FlowChange(cleared: s.cleared, removed: s.removed, upserted: s.pending.sorted().compactMap { s.flows[$0] })
+            (s.pending, s.removed, s.cleared) = ([], [], false)
             return change
         }
-        if let change { continuation.yield(change) }
     }
 
-    // MARK: - Limits
-
-    /// Drops the oldest flows while a limit is exceeded; returns the owned files to unlink
-    /// once the lock is released.
-    private func evict(_ state: inout State, revoked: inout [WebSocketStoredSession],
-                       removalActions: inout [@Sendable () -> Void]) -> [HTTPBodyRegistry.Reclaim] {
-        var files: [HTTPBodyRegistry.Reclaim] = []
-        while !state.flows.isEmpty,
-            state.flows.count > maxFlows || state.spilledBytes > maxSpilledBytes
-                || state.residentBodyBytes > maxResidentBodyBytes
-        {
-            let id = state.lowestID
-            state.lowestID += 1
-            guard let flow = state.flows.removeValue(forKey: id) else { continue }
-            if flow.isHidden { state.hiddenCount -= 1 }
-            removalActions += state.removalActions.removeValue(forKey: id) ?? []
-            files += releaseBodies(of: flow, in: &state)
-            state.pending.remove(id)
-            state.held.remove(id)
-            state.removed.append(id)
-            if let session = state.webSockets.sessions.removeValue(forKey: id) {
-                state.webSockets.retainedEventCount -= session.events.count
-                state.webSockets.invalidateExportToken(session.token)
-                revoked.append(session); state.webSockets.changed()
+    private func evict(_ s: inout State, revoked: inout [WebSocketStoredSession], actions: inout [@Sendable () -> Void]) -> [URL] {
+        var files: [URL] = []
+        while !s.flows.isEmpty, s.flows.count > maxFlows || s.spilledBytes > maxSpilledBytes || s.residentBodyBytes > maxResidentBodyBytes {
+            let id = s.lowestID
+            s.lowestID += 1
+            guard let flow = s.flows.removeValue(forKey: id) else { continue }
+            if flow.isHidden { s.hiddenCount -= 1 }
+            actions += s.removalActions.removeValue(forKey: id) ?? []
+            files += releaseBodies(of: flow, in: &s)
+            s.pending.remove(id)
+            s.held.remove(id)
+            s.removed.append(id)
+            if let ws = s.webSockets.sessions.removeValue(forKey: id) {
+                s.webSockets.retainedEventCount -= ws.events.count
+                s.webSockets.invalidateExportToken(ws.token)
+                revoked.append(ws)
+                s.webSockets.changed()
             }
         }
         return files
     }
-
-    // MARK: - Body ownership (called under lock S; the registry does no disk I/O)
-
-    /// Every body slot of a flow: the legacy request/response fields and the boundary slices.
     private static func bodies(of flow: Flow) -> [BodyRef] {
         [flow.requestBody, flow.responseBody].compactMap { $0 } + flow.messages.values.compactMap { $0.body?.ref }
             + [flow.executeOverlay?.request?.body?.ref, flow.executeOverlay?.response?.body?.ref].compactMap { $0 }
     }
-
-    /// Charges borrowed bodies per slot and managed bodies once per unique body. A managed handle
-    /// the store refuses (dead or foreign) is dropped from its slot instead of being stored uncharged.
-    private func retainBodies(of flow: inout Flow, in state: inout State) {
+    private static func adjustBytes(_ s: inout State, onDisk: Bool, _ delta: Int) { if onDisk { s.spilledBytes += delta } else { s.residentBodyBytes += delta } }
+    private func retainBodies(of flow: inout Flow, in s: inout State) {
         let id = flow.id
-        flow.requestBody = retained(flow.requestBody, flowID: id, in: &state)
-        flow.responseBody = retained(flow.responseBody, flowID: id, in: &state)
-        for (boundary, snapshot) in flow.messages {
-            guard let slice = snapshot.body else { continue }
-            if retained(slice.ref, flowID: id, in: &state) == nil {
-                flow.messages[boundary]?.body = nil
-                flow.messages[boundary]?.bodyState = .unavailable
-            }
-        }
-        if let slice = flow.executeOverlay?.request?.body, retained(slice.ref, flowID: id, in: &state) == nil {
-            flow.executeOverlay?.request?.body = nil
-            flow.executeOverlay?.request?.bodyState = .unavailable
-        }
-        if let slice = flow.executeOverlay?.response?.body, retained(slice.ref, flowID: id, in: &state) == nil {
-            flow.executeOverlay?.response?.body = nil
-            flow.executeOverlay?.response?.bodyState = .unavailable
+        (flow.requestBody, flow.responseBody) = (retained(flow.requestBody, flowID: id, in: &s), retained(flow.responseBody, flowID: id, in: &s))
+        for b in flow.messages.keys { retainSlice(of: &flow.messages[b], flowID: id, in: &s) }
+        if flow.executeOverlay != nil {
+            retainSlice(of: &flow.executeOverlay!.request, flowID: id, in: &s)
+            retainSlice(of: &flow.executeOverlay!.response, flowID: id, in: &s)
         }
     }
-
-    /// Borrowed `.memory`/`.file` inputs are charged per slot (a caller that puts the same borrowed
-    /// value in two slots pays twice); only managed bodies are shared and charged once.
-    private func retained(_ body: BodyRef?, flowID: Int, in state: inout State) -> BodyRef? {
+    private func retainSlice(of snap: inout HTTPMessageSnapshot?, flowID: Int, in s: inout State) {
+        guard let slice = snap?.body, retained(slice.ref, flowID: flowID, in: &s) == nil else { return }
+        (snap!.body, snap!.bodyState) = (nil, .unavailable)
+    }
+    private func retained(_ body: BodyRef?, flowID: Int, in s: inout State) -> BodyRef? {
         guard let body else { return nil }
         switch body {
-        case .memory(let data): state.residentBodyBytes += data.count
-        case .file(_, let size): state.spilledBytes += size
-        case .managed(let handle):
-            switch bodies.retainForFlow(handle, flowID: flowID) {
-            case .rejected: return nil
-            case .first:
-                if handle.isOnDisk { state.spilledBytes += handle.size } else { state.residentBodyBytes += handle.size }
-            case .alias: break
-            }
+        case .memory(let d): Self.adjustBytes(&s, onDisk: false, d.count)
+        case .file(_, let size): Self.adjustBytes(&s, onDisk: true, size)
+        case .managed(let h):
+            let out = bodies.retainForFlow(h, flowID: flowID)
+            guard out != .rejected else { return nil }
+            if out == .first { Self.adjustBytes(&s, onDisk: h.isOnDisk, h.size) }
         }
         return body
     }
-
-    private func releaseBodies(of flow: Flow, in state: inout State) -> [HTTPBodyRegistry.Reclaim] {
-        var reclaims: [HTTPBodyRegistry.Reclaim] = []
-        for body in Self.bodies(of: flow) {
+    private func releaseBodies(of flow: Flow, in s: inout State) -> [URL] {
+        Self.bodies(of: flow).compactMap { body in
             switch body {
-            case .memory(let data): state.residentBodyBytes -= data.count
-            case .file(_, let size): state.spilledBytes -= size
-            case .managed(let handle):
-                let outcome = bodies.releaseForFlow(handle, flowID: flow.id)
-                if let reclaim = outcome.reclaim { reclaims.append(reclaim) }
-                guard outcome.unreferenced else { continue }
-                if handle.isOnDisk { state.spilledBytes -= handle.size } else { state.residentBodyBytes -= handle.size }
+            case .memory(let d): Self.adjustBytes(&s, onDisk: false, -d.count)
+            case .file(_, let size): Self.adjustBytes(&s, onDisk: true, -size)
+            case .managed(let h):
+                let (unref, reclaim) = bodies.releaseForFlow(h, flowID: flow.id)
+                if unref { Self.adjustBytes(&s, onDisk: h.isOnDisk, -h.size) }
+                return reclaim
             }
+            return nil
         }
-        return reclaims
-    }
-
-    /// Managed bodies brought by a write to a removed flow: release the producer's claim so a
-    /// store-created file is reclaimed. Borrowed files are untouched.
-    private func abandonRejectedBodies(of flow: Flow) -> [HTTPBodyRegistry.Reclaim] {
-        var reclaims: [HTTPBodyRegistry.Reclaim] = []
-        for case .managed(let handle) in Self.bodies(of: flow) where handle.registry === bodies {
-            if let reclaim = bodies.abandonProducer(handle.id) { reclaims.append(reclaim) }
-        }
-        return reclaims
     }
 }

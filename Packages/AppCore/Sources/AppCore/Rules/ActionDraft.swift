@@ -2,243 +2,287 @@ import FlowStore
 import Foundation
 import RulesEngine
 
-/// The input an action form error belongs to.
+public enum ActionType: String, CaseIterable, Sendable, Identifiable, Hashable {
+    case modifyURL, modifyQuery, editRequestHeaders, editRequestCookies, rewriteRequestBody, mapRemote, requestBreakpoint, delay
+    case rewriteStatus, editResponseHeaders, editResponseCookies, rewriteResponseBody, responseBreakpoint
+    case returnFile, returnDirectory, returnHandwritten, returnPreset
+    case closeConnectionGraceful, closeConnectionReset, returnConnectTunnel, noDecrypt
+    case hide, mark, comment, magicString
+    public enum Side: Sendable { case request, response, both, none }
+    public enum Reason: String, Equatable, Sendable {
+        case requestSideAtResponsePoint, onlyAnnotationAtCompletion, needsConnectPointConditions, connectOnlyMixed
+    }
+    public enum Availability: Equatable, Sendable { case available, unavailable(Reason) }
+    public struct Traits: Equatable, Sendable {
+        public var isConnectOnly, canRunAtConnect, isAnnotation: Bool
+    }
+    public var id: String { rawValue }
+    public var titleKey: String { "rules.actionType.\(rawValue)" }
+    public var hintKey: String { "rules.actionType.\(rawValue).hint" }
+    public var side: Side {
+        switch self {
+        case .modifyURL, .modifyQuery, .editRequestHeaders, .editRequestCookies, .rewriteRequestBody, .mapRemote,
+            .requestBreakpoint, .returnDirectory, .returnConnectTunnel, .noDecrypt: .request
+        case .rewriteStatus, .editResponseHeaders, .editResponseCookies, .rewriteResponseBody, .responseBreakpoint: .response
+        case .hide, .mark, .comment: .none
+        default: .both
+        }
+    }
+    public var isIntrinsicallyFinal: Bool {
+        switch self {
+        case .returnFile, .returnDirectory, .hide, .returnHandwritten, .returnPreset, .closeConnectionGraceful,
+            .closeConnectionReset, .returnConnectTunnel, .noDecrypt: true
+        default: false
+        }
+    }
+    public var isConnectOnly: Bool { self == .noDecrypt || self == .returnConnectTunnel }
+    public var canRunAtConnect: Bool {
+        switch self {
+        case .closeConnectionGraceful, .closeConnectionReset, .mark, .comment, .hide, .noDecrypt, .returnConnectTunnel: true
+        default: false
+        }
+    }
+    public var isAnnotation: Bool { self == .hide || self == .mark || self == .comment }
+    public var traits: Traits { Traits(isConnectOnly: isConnectOnly, canRunAtConnect: canRunAtConnect, isAnnotation: isAnnotation) }
+    public init?(_ kind: ActionKind) {
+        self = switch kind {
+        case .modifyURL: .modifyURL
+        case .modifyQuery: .modifyQuery
+        case .editHeaders(let d, _): d == .request ? .editRequestHeaders : .editResponseHeaders
+        case .editCookies(let d, _): d == .request ? .editRequestCookies : .editResponseCookies
+        case .rewriteBody(let d, _): d == .request ? .rewriteRequestBody : .rewriteResponseBody
+        case .mapRemote: .mapRemote
+        case .breakpoint(let d, _): d == .request ? .requestBreakpoint : .responseBreakpoint
+        case .delay: .delay
+        case .rewriteStatus: .rewriteStatus
+        case .returnFile: .returnFile
+        case .returnDirectory: .returnDirectory
+        case .returnHandwritten: .returnHandwritten
+        case .returnPreset: .returnPreset
+        case .closeConnection(let m): m == .graceful ? .closeConnectionGraceful : .closeConnectionReset
+        case .returnConnectTunnel: .returnConnectTunnel
+        case .noDecrypt: .noDecrypt
+        case .hide: .hide
+        case .mark: .mark
+        case .comment: .comment
+        case .magicString: .magicString
+        }
+    }
+    public func traits(of kind: ActionKind?) -> Traits {
+        guard self == .magicString, case .magicString(let text)? = kind,
+            case .success(let r) = MagicStringAction.resolve(text)
+        else { return traits }
+        return Traits(isConnectOnly: r.isConnectOnly, canRunAtConnect: r.canRunAtConnect, isAnnotation: r.isAnnotation)
+    }
+    public func availability(at point: EvaluationPoint, conditionsAreConnectOnly: Bool, siblings: [ActionType]) -> Availability {
+        availability(of: traits, at: point, conditionsAreConnectOnly: conditionsAreConnectOnly, siblings: siblings.map(\.traits))
+    }
+    public func availability(of traits: Traits, at point: EvaluationPoint, conditionsAreConnectOnly: Bool, siblings: [Traits]) -> Availability {
+        if point == .completion, !traits.isAnnotation { return .unavailable(.onlyAnnotationAtCompletion) }
+        if traits.isConnectOnly, !conditionsAreConnectOnly { return .unavailable(.needsConnectPointConditions) }
+        if (!traits.canRunAtConnect && siblings.contains(where: \.isConnectOnly))
+            || (traits.isConnectOnly && siblings.contains(where: { !$0.canRunAtConnect }))
+        {
+            return .unavailable(.connectOnlyMixed)
+        }
+        return .available
+    }
+    public static func explanationKey(_ reason: Reason) -> String { "rules.unavailable.\(reason.rawValue)" }
+}
+
+public enum ActionCardState: Equatable, Sendable {
+    case active, final, unreachable, requestVisibleOnly, requestSkippedAtResponse, blocked(ActionType.Reason)
+    public var labelKey: String? { self == .final ? "rules.card.final" : (self == .unreachable ? "rules.card.unreachable" : nil) }
+    public var explanationKey: String? {
+        switch self {
+        case .active, .final: nil
+        case .requestVisibleOnly: "rules.card.requestVisibleOnly"
+        case .requestSkippedAtResponse: "rules.card.requestSkippedAtResponse"
+        case .unreachable: "rules.card.afterFinal"
+        case .blocked(let reason): ActionType.explanationKey(reason)
+        }
+    }
+}
+
+public struct ActionCardNotice: Equatable, Hashable, Sendable {
+    public var warning: ActionExecutionWarning
+    public var isError: Bool { warning.isError }
+    public var textKey: String
+}
+
+public enum ActionBanner: Equatable, Sendable {
+    case errors, warnings
+    public var textKey: String { self == .errors ? "rules.banner.actionsErrors" : "rules.banner.actionsWarnings" }
+}
+
+public enum ActionCardAnalysis {
+    public struct Result: Equatable, Sendable {
+        public var states: [ActionCardState]
+        public var notices: [[ActionCardNotice]]
+        public var banner: ActionBanner?
+    }
+    public static func analyze(rule: Rule, types: [ActionType], conditionsAreConnectOnly: Bool) -> Result {
+        let (point, found) = (rule.conditions.judgmentPoint, RuleValidation.executionWarnings(rule))
+        let traits = zip(types, rule.actions).map { $0.traits(of: $1.kind) }
+        var states: [ActionCardState] = []
+        var notices: [[ActionCardNotice]] = []
+        for (i, action) in rule.actions.enumerated() {
+            let warnings = found[i] ?? []
+            let resolved = resolvedKind(of: action)
+            notices.append(warnings.map { ActionCardNotice(warning: $0, textKey: textKey($0, resolved: resolved)) })
+            guard types.indices.contains(i) else {
+                states.append(.active)
+                continue
+            }
+            var siblings = traits
+            siblings.remove(at: i)
+            if case .unavailable(let r) = types[i].availability(of: traits[i], at: point, conditionsAreConnectOnly: conditionsAreConnectOnly, siblings: siblings) {
+                states.append(.blocked(r))
+            } else if warnings.contains(.afterFinalAction) { states.append(.unreachable) }
+            else if warnings.contains(.requestActionVisibleOnly) {
+                states.append(RecordedRequestEditing.appliesToRecord(resolved) ? .requestVisibleOnly : .requestSkippedAtResponse)
+            } else {
+                states.append(isEffectivelyFinal(action) ? .final : .active)
+            }
+        }
+        let all = notices.joined()
+        return Result(states: states, notices: notices, banner: all.contains(where: \.isError) ? .errors : (all.isEmpty ? nil : .warnings))
+    }
+    static func resolvedKind(of action: RuleAction) -> ActionKind {
+        guard case .magicString(let text) = action.kind, case .success(let kind) = MagicStringAction.resolve(text) else { return action.kind }
+        return kind
+    }
+    private static func isEffectivelyFinal(_ action: RuleAction) -> Bool {
+        if case .magicString(let text) = action.kind, MagicStringAction.isExit(text) { return true }
+        return RuleAction(resolvedKind(of: action), isFinal: action.isFinal).isFinalEffective
+    }
+    static func textKey(_ warning: ActionExecutionWarning, resolved: ActionKind) -> String {
+        switch warning {
+        case .requestActionVisibleOnly: RecordedRequestEditing.appliesToRecord(resolved) ? "rules.card.requestVisibleOnly" : "rules.card.requestSkippedAtResponse"
+        case .matchPointUncertain: "rules.notice.matchPointUncertain"
+        case .requestActionAfterResponseAction: "rules.notice.requestAfterResponse"
+        case .noDecryptNeedsSimpleConditions: "rules.notice.noDecryptConditions"
+        case .multipleManualResponses: "rules.notice.multipleManualResponses"
+        case .afterFinalAction: "rules.card.afterFinal"
+        }
+    }
+}
+
 public enum ActionField: Hashable, Sendable {
     case urlFind, urlReplacement, queryRow(UUID), cookieRow(UUID), headerRow(UUID), bodyStreamJSONPath, bodyFind, bodyReplacement
     case targetScheme, targetHost, targetPort, targetPath, status, delay
-    case magicString, handwritten, presetLocation, presetChallenge, presetBody, directory, file, directoryPrefix, markColor, markForeground, markText, commentText, commentFind, commentReplacement
-    /// The card as a whole: its type is ruled out by the judgment point or by the other cards.
-    case type
-    /// The "make this action final" tick.
-    case final
+    case magicString, handwritten, presetLocation, presetChallenge, presetBody, directory, file, directoryPrefix
+    case markColor, markForeground, markText, commentText, commentFind, commentReplacement, type, final
 }
 
-/// Valid but probably unintended input.
 public enum ActionWarning: Equatable, Sendable { case contentLengthCorrected, hideCutsLowerRules, markTextColorNeedsBackground }
 
-/// What one action form produces: the action when every field is fine, else the issue of each field that is not.
 public struct ActionBuildResult: Equatable, Sendable {
     public var action: RuleAction?
-    public var issues: [ActionField: RuleDraftIssue]
-    public var warnings: [ActionWarning]
-
-    public init(action: RuleAction? = nil, issues: [ActionField: RuleDraftIssue] = [:], warnings: [ActionWarning] = []) {
-        self.action = action
-        self.issues = issues
-        self.warnings = warnings
-    }
-
+    public var issues: [ActionField: RuleDraftIssue] = [:]
+    public var warnings: [ActionWarning] = []
 }
 
-/// How one header edit changes the field. The six of the reference come first, in its order; `append` (add a second
-/// field of the same name) is an old-style method a saved rule can still hold.
-public enum HeaderMethod: String, CaseIterable, Sendable {
-    case set, findReplace, regex, addIfMissing, appendToValue, remove, append
+enum KeyedMethod: String, Equatable, Sendable {
+    case set, findReplace, regex, addIfMissing, appendToValue, remove, append, add
+    static let standard: [Self] = [.set, .findReplace, .regex, .addIfMissing, .appendToValue, .remove]
+    var isLegacy: Bool { self == .append || self == .add }
+    var allowsEmptyName: Bool { self != .addIfMissing && !isLegacy }
+}
 
-    public var titleKey: String {
-        switch self {
-        case .set: "rules.headerMethod.set"
-        case .addIfMissing: "rules.headerMethod.addIfMissing"
-        case .append: "rules.headerMethod.append"
-        case .appendToValue: "rules.headerMethod.appendToValue"
-        case .findReplace: "rules.headerMethod.findReplace"
-        case .regex: "rules.headerMethod.regex"
-        case .remove: "rules.headerMethod.remove"
+struct KeyedRow: Identifiable, Equatable, Sendable {
+    var id = UUID()
+    var method: KeyedMethod = .set
+    var name = ""
+    var value = ""
+    var replacement = ""
+    var caseSensitive = false
+    var nameCaseSensitive: Bool?
+    var isPristine: Bool { method == .set && name.isEmpty && value.isEmpty && replacement.isEmpty && !caseSensitive && nameCaseSensitive == nil }
+    func nameCaseOn(defaultOn: Bool) -> Bool { nameCaseSensitive ?? defaultOn }
+    init(method: KeyedMethod = .set, name: String = "", value: String = "", replacement: String = "", caseSensitive: Bool = false, nameCaseSensitive: Bool? = nil) {
+        (self.method, self.name, self.value, self.replacement, self.caseSensitive, self.nameCaseSensitive) = (method, name, value, replacement, caseSensitive, nameCaseSensitive)
+    }
+    init(_ e: HeaderEdit) {
+        let f = e.nameCaseSensitive
+        switch e {
+        case .set(let n, let v, _): self.init(method: .set, name: n, value: v, nameCaseSensitive: f)
+        case .addIfMissing(let n, let v, _): self.init(method: .addIfMissing, name: n, value: v, nameCaseSensitive: f)
+        case .append(let n, let v, _): self.init(method: .append, name: n, value: v, nameCaseSensitive: f)
+        case .appendToValue(let n, let t, _): self.init(method: .appendToValue, name: n, value: t, nameCaseSensitive: f)
+        case .findReplace(let n, let x, let r, let cs, _): self.init(method: .findReplace, name: n, value: x, replacement: r, caseSensitive: cs, nameCaseSensitive: f)
+        case .regex(let n, let p, let r, let cs, _): self.init(method: .regex, name: n, value: p, replacement: r, caseSensitive: cs, nameCaseSensitive: f)
+        case .remove(let n, _): self.init(method: .remove, name: n, nameCaseSensitive: f)
         }
     }
-
-    public var isLegacy: Bool { self == .append }
-}
-
-public enum QueryMethod: String, CaseIterable, Sendable {
-    case set, findReplace, regex, addIfMissing, appendToValue, remove, add
-
-    public var titleKey: String {
-        switch self {
-        case .set: "rules.queryMethod.set"
-        case .add: "rules.queryMethod.add"
-        case .remove: "rules.queryMethod.remove"
-        case .findReplace: "rules.queryMethod.findReplace"
-        case .regex: "rules.queryMethod.regex"
-        case .addIfMissing: "rules.queryMethod.addIfMissing"
-        case .appendToValue: "rules.queryMethod.appendToValue"
+    init(_ e: QueryEdit) {
+        let f = e.nameCaseSensitive
+        switch e {
+        case .set(let n, let v, _): self.init(method: .set, name: n, value: v, nameCaseSensitive: f)
+        case .add(let n, let v, _): self.init(method: .add, name: n, value: v, nameCaseSensitive: f)
+        case .remove(let n, _): self.init(method: .remove, name: n, nameCaseSensitive: f)
+        case .addIfMissing(let n, let v, _): self.init(method: .addIfMissing, name: n, value: v, nameCaseSensitive: f)
+        case .appendToValue(let n, let t, _): self.init(method: .appendToValue, name: n, value: t, nameCaseSensitive: f)
+        case .findReplace(let n, let x, let r, let cs, _): self.init(method: .findReplace, name: n ?? "", value: x, replacement: r, caseSensitive: cs, nameCaseSensitive: f)
+        case .regex(let n, let p, let r, let cs, _): self.init(method: .regex, name: n ?? "", value: p, replacement: r, caseSensitive: cs, nameCaseSensitive: f)
         }
     }
-
-    /// `add` (a second parameter of the same name) is the old-style method.
-    public var isLegacy: Bool { self == .add }
-}
-
-public enum CookieMethod: String, CaseIterable, Sendable {
-    case set, findReplace, regex, addIfMissing, appendToValue, remove
-
-    public var titleKey: String {
-        switch self {
-        case .set: "rules.cookieMethod.set"
-        case .addIfMissing: "rules.cookieMethod.addIfMissing"
-        case .remove: "rules.cookieMethod.remove"
-        case .findReplace: "rules.cookieMethod.findReplace"
-        case .regex: "rules.cookieMethod.regex"
-        case .appendToValue: "rules.cookieMethod.appendToValue"
+    init(_ e: CookieEdit) {
+        let f = e.nameCaseSensitive
+        switch e {
+        case .set(let n, let v, _): self.init(method: .set, name: n, value: v, nameCaseSensitive: f)
+        case .addIfMissing(let n, let v, _): self.init(method: .addIfMissing, name: n, value: v, nameCaseSensitive: f)
+        case .remove(let n, _): self.init(method: .remove, name: n, nameCaseSensitive: f)
+        case .appendToValue(let n, let t, _): self.init(method: .appendToValue, name: n, value: t, nameCaseSensitive: f)
+        case .findReplace(let n, let x, let r, let cs, _): self.init(method: .findReplace, name: n ?? "", value: x, replacement: r, caseSensitive: cs, nameCaseSensitive: f)
+        case .regex(let n, let p, let r, let cs, _): self.init(method: .regex, name: n ?? "", value: p, replacement: r, caseSensitive: cs, nameCaseSensitive: f)
         }
     }
-
-    public var isLegacy: Bool { false }
-}
-
-extension URLEditAction.Mode {
-    public var titleKey: String {
-        switch self {
-        case .set: "rules.urlMode.set"
-        case .findReplace: "rules.urlMode.findReplace"
-        case .regex: "rules.urlMode.regex"
-        case .append: "rules.urlMode.append"
+    func headerEdit() -> HeaderEdit {
+        switch method {
+        case .set, .add: .set(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .addIfMissing: .addIfMissing(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .append: .append(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .appendToValue: .appendToValue(name: name, text: value, nameCaseSensitive: nameCaseSensitive)
+        case .findReplace: .findReplace(name: name, find: value, replacement: replacement, caseSensitive: caseSensitive, nameCaseSensitive: nameCaseSensitive)
+        case .regex: .regex(name: name, pattern: value, replacement: replacement, caseSensitive: caseSensitive, nameCaseSensitive: nameCaseSensitive)
+        case .remove: .remove(name: name, nameCaseSensitive: nameCaseSensitive)
+        }
+    }
+    func queryEdit() -> QueryEdit {
+        switch method {
+        case .set, .append: .set(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .add: .add(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .remove: .remove(name: name, nameCaseSensitive: nameCaseSensitive)
+        case .addIfMissing: .addIfMissing(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .appendToValue: .appendToValue(name: name, text: value, nameCaseSensitive: nameCaseSensitive)
+        case .findReplace: .findReplace(name: name.nilIfEmpty, find: value, replacement: replacement, caseSensitive: caseSensitive, nameCaseSensitive: nameCaseSensitive)
+        case .regex: .regex(name: name.nilIfEmpty, pattern: value, replacement: replacement, caseSensitive: caseSensitive, nameCaseSensitive: nameCaseSensitive)
+        }
+    }
+    func cookieEdit() -> CookieEdit {
+        switch method {
+        case .set, .add, .append: .set(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .addIfMissing: .addIfMissing(name: name, value: value, nameCaseSensitive: nameCaseSensitive)
+        case .remove: .remove(name: name, nameCaseSensitive: nameCaseSensitive)
+        case .appendToValue: .appendToValue(name: name, text: value, nameCaseSensitive: nameCaseSensitive)
+        case .findReplace: .findReplace(name: name.nilIfEmpty, find: value, replacement: replacement, caseSensitive: caseSensitive, nameCaseSensitive: nameCaseSensitive)
+        case .regex: .regex(name: name.nilIfEmpty, pattern: value, replacement: replacement, caseSensitive: caseSensitive, nameCaseSensitive: nameCaseSensitive)
         }
     }
 }
 
-/// One row of a header edit table. `value` is the value to write, the text to append, or what to find;
-/// `replacement` is only read by the two look-up methods.
-public struct HeaderEditRow: Identifiable, Equatable, Sendable {
-    public var id: UUID
-    public var method: HeaderMethod
-    public var name: String
-    public var value: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    /// The key's "Aa" as the file stores it: nil is the original behaviour (see `nameCaseOn`), true is exact case,
-    /// false ignores case. A card opened from a saved rule keeps nil until the user flips the switch.
-    public var nameCaseSensitive: Bool?
-
-    public init(
-        id: UUID = UUID(), method: HeaderMethod = .set, name: String = "", value: String = "", replacement: String = "",
-        caseSensitive: Bool = false, nameCaseSensitive: Bool? = nil
-    ) {
-        self.id = id
-        self.method = method
-        self.name = name
-        self.value = value
-        self.replacement = replacement
-        self.caseSensitive = caseSensitive
-        self.nameCaseSensitive = nameCaseSensitive
-    }
-
-    /// Nothing typed, the first method, no choice made for the key: a row nobody has touched.
-    var isPristine: Bool {
-        method == .set && name.isEmpty && value.isEmpty && replacement.isEmpty && !caseSensitive && nameCaseSensitive == nil
-    }
-
-    /// What the "Aa" switch shows: names match in exact case. Without a stored choice that is the original behaviour
-    /// (header names ignore case).
-    public var nameCaseOn: Bool {
-        get { nameCaseSensitive == true }
-        set { nameCaseSensitive = newValue }
-    }
-}
-
-/// One row of a query edit table; `value` is the value to write or what to find. An empty name on a find and
-/// replace means every parameter.
-public struct QueryEditRow: Identifiable, Equatable, Sendable {
-    public var id: UUID
-    public var method: QueryMethod
-    public var name: String
-    public var value: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    /// The key's "Aa" as the file stores it: nil is the original behaviour (see `nameCaseOn`), true is exact case,
-    /// false ignores case. A card opened from a saved rule keeps nil until the user flips the switch.
-    public var nameCaseSensitive: Bool?
-
-    public init(
-        id: UUID = UUID(), method: QueryMethod = .set, name: String = "", value: String = "", replacement: String = "",
-        caseSensitive: Bool = false, nameCaseSensitive: Bool? = nil
-    ) {
-        self.id = id
-        self.method = method
-        self.name = name
-        self.value = value
-        self.replacement = replacement
-        self.caseSensitive = caseSensitive
-        self.nameCaseSensitive = nameCaseSensitive
-    }
-
-    /// Nothing typed, the first method, no choice made for the key: a row nobody has touched.
-    var isPristine: Bool {
-        method == .set && name.isEmpty && value.isEmpty && replacement.isEmpty && !caseSensitive && nameCaseSensitive == nil
-    }
-
-    /// What the "Aa" switch shows: names match in exact case. Without a stored choice that is the original behaviour
-    /// (names match in exact case).
-    public var nameCaseOn: Bool {
-        get { nameCaseSensitive != false }
-        set { nameCaseSensitive = newValue }
-    }
-}
-
-/// One row of a cookie edit table; `value` is the value to write or what to find. An empty name on a look-up
-/// means every cookie.
-public struct CookieEditRow: Identifiable, Equatable, Sendable {
-    public var id: UUID
-    public var method: CookieMethod
-    public var name: String
-    public var value: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    /// The key's "Aa" as the file stores it: nil is the original behaviour (see `nameCaseOn`), true is exact case,
-    /// false ignores case. A card opened from a saved rule keeps nil until the user flips the switch.
-    public var nameCaseSensitive: Bool?
-
-    public init(
-        id: UUID = UUID(), method: CookieMethod = .set, name: String = "", value: String = "", replacement: String = "",
-        caseSensitive: Bool = false, nameCaseSensitive: Bool? = nil
-    ) {
-        self.id = id
-        self.method = method
-        self.name = name
-        self.value = value
-        self.replacement = replacement
-        self.caseSensitive = caseSensitive
-        self.nameCaseSensitive = nameCaseSensitive
-    }
-
-    /// Nothing typed, the first method, no choice made for the key: a row nobody has touched.
-    var isPristine: Bool {
-        method == .set && name.isEmpty && value.isEmpty && replacement.isEmpty && !caseSensitive && nameCaseSensitive == nil
-    }
-
-    /// What the "Aa" switch shows: names match in exact case. Without a stored choice that is the original behaviour
-    /// (names match in exact case).
-    public var nameCaseOn: Bool {
-        get { nameCaseSensitive != false }
-        set { nameCaseSensitive = newValue }
-    }
-}
+extension URLEditAction.Mode { public var titleKey: String { "rules.urlMode.\(rawValue)" } }
+extension PresetResponse.Preset { public var titleKey: String { "rules.preset.\(rawValue)" } }
 
 public struct URLEditDraft: Equatable, Sendable {
-    public var mode: URLEditAction.Mode
-    public var find: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    public var preserveCredentials: Bool
-
-    public init(
-        mode: URLEditAction.Mode = .set, find: String = "", replacement: String = "", caseSensitive: Bool = false,
-        preserveCredentials: Bool = false
-    ) {
-        self.mode = mode
-        self.find = find
-        self.replacement = replacement
-        self.caseSensitive = caseSensitive
-        self.preserveCredentials = preserveCredentials
-    }
+    public var mode: URLEditAction.Mode = .set
+    public var find = "", replacement = ""
+    public var caseSensitive = false, preserveCredentials = false
 }
 
-/// The ways of editing a message body: set the whole text, find and replace, regular expression,
-/// stream replacement (response only: buffers streaming responses, reassembles text along a JSON
-/// field path across frames, regex replaces, and writes back), and remove.
 public enum BodyMode: String, CaseIterable, Sendable {
     case setValue, findReplace, regex, streamReplace, remove
-
     public var titleKey: String {
         switch self {
         case .setValue: "rules.bodyOperation.setValue"
@@ -251,35 +295,13 @@ public enum BodyMode: String, CaseIterable, Sendable {
 }
 
 public struct BodyEditDraft: Equatable, Sendable {
-    public var operation: BodyRewriteOperation
-    public var syntax: BodyFindSyntax
-    public var find: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    public var scope: BodyReplaceScope
-    /// The highlighting language of the big editor (`BodyEditorLanguage` ids), nil: plain text. Never changes traffic.
+    public var operation: BodyRewriteOperation = .findReplace
+    public var syntax: BodyFindSyntax = .text
+    public var find = "", replacement = ""
+    public var caseSensitive = true
+    public var scope: BodyReplaceScope = .all
     public var editorLanguage: String?
-    /// JSON field path for `.streamReplace` (for example `response.candidates[].content.parts[].text`).
-    public var streamJSONPath: String
-
-    public init(
-        operation: BodyRewriteOperation = .findReplace, syntax: BodyFindSyntax = .text, find: String = "",
-        replacement: String = "", caseSensitive: Bool = true, scope: BodyReplaceScope = .all,
-        editorLanguage: String? = nil, streamJSONPath: String = ""
-    ) {
-        self.operation = operation
-        self.syntax = syntax
-        self.find = find
-        self.replacement = replacement
-        self.caseSensitive = caseSensitive
-        self.scope = scope
-        self.editorLanguage = editorLanguage
-        self.streamJSONPath = streamJSONPath
-    }
-
-    /// Where the operation and the syntax meet: a regular expression is a find and replace in `regex` syntax,
-    /// and a stream replacement buffers text streams (such as SSE or NDJSON) and regex-replaces the reassembled
-    /// JSON field text.
+    public var streamJSONPath = ""
     public var mode: BodyMode {
         get {
             switch operation {
@@ -290,52 +312,33 @@ public struct BodyEditDraft: Equatable, Sendable {
             }
         }
         set {
-            switch newValue {
-            case .setValue: operation = .setValue
-            case .remove: operation = .clear
-            case .findReplace:
-                operation = .findReplace
-                syntax = .text
-            case .regex:
-                operation = .findReplace
-                syntax = .regex
-            case .streamReplace:
-                operation = .streamReplace
-                syntax = .regex
+            operation = switch newValue {
+            case .setValue: .setValue
+            case .remove: .clear
+            case .findReplace, .regex: .findReplace
+            case .streamReplace: .streamReplace
             }
+            if newValue == .findReplace { syntax = .text } else if newValue == .regex || newValue == .streamReplace { syntax = .regex }
         }
     }
 }
 
-/// One action card as the editor holds it: every form's texts stay in the draft, so changing the type back and
-/// forth loses nothing; `build` reads only the form of the current type.
-///
-/// A header, cookie or query card holds one edit (the reference's one operation per card). A stored action with
-/// several edits is split into consecutive cards by `cards(for:)`; the cards remember where they came from, so a rule
-/// nobody edited is saved as the action it was (R8F2-9).
 public struct ActionDraft: Identifiable, Equatable, Sendable {
-    /// What a card was opened from: the stored action and what the form built from it, so the form can hand the
-    /// stored action back whenever it still builds the same thing (kinds the form cannot show exactly survive).
     struct Baseline: Equatable, Sendable {
         var original: RuleAction
         var built: RuleAction?
     }
-
-    /// The card is one share of a stored multi-edit action.
     struct SplitOrigin: Equatable, Sendable {
         var group: UUID
         var index: Int
         var count: Int
         var original: RuleAction
     }
-
     public var id: UUID
     public private(set) var type: ActionType
-    public var isFinal: Bool
+    public var isFinal = false
     public var url = URLEditDraft()
-    public var queryRows: [QueryEditRow] = [QueryEditRow()]
-    public var cookieRows: [CookieEditRow] = [CookieEditRow()]
-    public var headerRows: [HeaderEditRow] = [HeaderEditRow()]
+    var keyedRows: [KeyedRow] = [KeyedRow()]
     public var body = BodyEditDraft()
     public var remote = MapRemoteDraft()
     public var status = RewriteStatusDraft()
@@ -346,43 +349,23 @@ public struct ActionDraft: Identifiable, Equatable, Sendable {
     public var directoryPrefix = "/"
     public var handwrittenText = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"
     public var preset = PresetResponse.Preset.notFound404
-    /// The redirect presets' `Location`; a new card starts at the reference's default address (R8F2-7).
     public var presetLocation = MagicStringAction.defaultRedirectLocation
     public var presetChallenge = ""
     public var presetBody = ""
-    /// A new card marks nothing: both colours unchanged.
     public var mark = MarkDraft()
     public var comment = CommentDraft()
     public var magicText = ""
-    /// A stored action no form can show (a defence: every kind has a form today). It is kept as it is, read-only,
-    /// until the user picks another type.
     public private(set) var opaque: RuleAction?
     private(set) var baseline: Baseline?
     private(set) var split: SplitOrigin?
-
     public var isOpaque: Bool { opaque != nil }
-
-    /// Where the card can run. A magic string card takes it from what its text resolves to.
     public var traits: ActionType.Traits { type.traits(of: type == .magicString ? .magicString(magicText) : nil) }
-
-    public init(type: ActionType, id: UUID = UUID()) {
-        self.id = id
-        self.type = type
-        self.isFinal = false
-    }
-
-    /// The editable form of a stored action (the other direction's forms keep their defaults). An action with several
-    /// edits keeps all of them as rows; `cards(for:)` is what splits them.
-    public init(action: RuleAction) {
-        self.init(action: action, typeOf: { ActionType($0) })
-    }
-
-    /// `typeOf` names the type of a kind; a kind it cannot name is kept untouched as `opaque`.
+    public init(type: ActionType, id: UUID = UUID()) { (self.id, self.type) = (id, type) }
+    public init(action: RuleAction) { self.init(action: action, typeOf: { ActionType($0) }) }
     init(action: RuleAction, typeOf: (ActionKind) -> ActionType?) {
         guard let type = typeOf(action.kind) else {
             self.init(type: .modifyURL)
-            isFinal = action.isFinal
-            opaque = action
+            (isFinal, opaque) = (action.isFinal, action)
             return
         }
         self.init(type: type)
@@ -390,284 +373,437 @@ public struct ActionDraft: Identifiable, Equatable, Sendable {
         load(action.kind)
         baseline = Baseline(original: action, built: buildForm(limits: RulesLimits()).action)
     }
-
     private mutating func load(_ kind: ActionKind) {
         switch kind {
-        case .modifyURL(let edit):
-            url = URLEditDraft(
-                mode: edit.mode, find: edit.find, replacement: edit.replacement, caseSensitive: edit.caseSensitive,
-                preserveCredentials: edit.preserveCredentials)
-        case .modifyQuery(let edit):
-            queryRows = edit.operations.isEmpty ? [QueryEditRow()] : edit.operations.map(QueryEditRow.init)
-        case .editCookies(_, let operations):
-            cookieRows = operations.isEmpty ? [CookieEditRow()] : operations.map(CookieEditRow.init)
-        case .editHeaders(_, let operations):
-            headerRows = operations.isEmpty ? [HeaderEditRow()] : operations.map(HeaderEditRow.init)
-        case .rewriteBody(_, let rewrite):
-            body = BodyEditDraft(
-                operation: rewrite.operation, syntax: rewrite.syntax, find: rewrite.find, replacement: rewrite.replacement,
-                caseSensitive: rewrite.caseSensitive, scope: rewrite.scope, editorLanguage: rewrite.editorLanguage,
-                streamJSONPath: rewrite.streamJSONPath ?? "")
-        case .mapRemote(let target):
-            remote.targetScheme = RuleTargetScheme(rawValue: target.targetScheme.lowercased()) ?? .https
-            remote.targetHost = target.targetHost
-            remote.targetPort = String(target.targetPort)
-            switch target.path {
-            case .preserve: remote.pathChoice = .preserve
-            case .replace(let path):
-                remote.pathChoice = .replace
-                remote.replacementPath = path
-            }
-            remote.preserveCredentials = target.preserveCredentials
-        case .breakpoint(_, let mode):
-            breakpointMode = mode
-        case .delay(let milliseconds):
-            delayText = String(milliseconds)
-        case .rewriteStatus(let rewrite):
-            status = RewriteStatusDraft(status: rewrite.text, includeLocalResponses: rewrite.includeLocalResponses)
-        case .returnFile(let local):
-            file.asset = ManagedAsset(id: local.assetID, size: 0, displayName: "", importedAt: .distantPast)
-            file.status = String(local.status)
-            file.headers = local.headers.map { HeaderFieldRow(name: $0.name, value: $0.value) }
-        case .returnDirectory(let served, let prefix):
-            directory.bookmark = served.bookmark
-            directory.displayName = served.displayName
-            directory.servesIndex = served.servesIndex
-            directory.missing = served.missing
-            directory.headers = served.headers.map { HeaderFieldRow(name: $0.name, value: $0.value) }
+        case .modifyURL(let e):
+            url = URLEditDraft(mode: e.mode, find: e.find, replacement: e.replacement, caseSensitive: e.caseSensitive, preserveCredentials: e.preserveCredentials)
+        case .modifyQuery(let e): keyedRows = e.operations.isEmpty ? [KeyedRow()] : e.operations.map(KeyedRow.init)
+        case .editCookies(_, let ops): keyedRows = ops.isEmpty ? [KeyedRow()] : ops.map(KeyedRow.init)
+        case .editHeaders(_, let ops): keyedRows = ops.isEmpty ? [KeyedRow()] : ops.map(KeyedRow.init)
+        case .rewriteBody(_, let r):
+            body = BodyEditDraft(operation: r.operation, syntax: r.syntax, find: r.find, replacement: r.replacement, caseSensitive: r.caseSensitive, scope: r.scope, editorLanguage: r.editorLanguage, streamJSONPath: r.streamJSONPath ?? "")
+        case .mapRemote(let t):
+            let repl: String? = if case .replace(let p) = t.path { p } else { nil }
+            remote = MapRemoteDraft(targetScheme: RuleTargetScheme(rawValue: t.targetScheme.lowercased()) ?? .https, targetHost: t.targetHost, targetPort: String(t.targetPort), pathChoice: repl == nil ? .preserve : .replace, replacementPath: repl ?? "", preserveCredentials: t.preserveCredentials)
+        case .breakpoint(_, let mode): breakpointMode = mode
+        case .delay(let ms): delayText = String(ms)
+        case .rewriteStatus(let r): status = RewriteStatusDraft(status: r.text, includeLocalResponses: r.includeLocalResponses)
+        case .returnFile(let l):
+            file = MapLocalDraft(asset: ManagedAsset(id: l.assetID, size: 0, displayName: "", importedAt: .distantPast), status: String(l.status), headers: l.headers.rows)
+        case .returnDirectory(let s, let prefix):
+            directory = MapLocalDirectoryDraft(bookmark: s.bookmark, displayName: s.displayName, servesIndex: s.servesIndex, missing: s.missing, headers: s.headers.rows)
             directoryPrefix = prefix
-        case .returnHandwritten(let response):
-            handwrittenText = response.text
-        case .returnPreset(let stored):
-            preset = stored.preset
-            presetLocation = stored.location ?? MagicStringAction.defaultRedirectLocation
-            presetChallenge = stored.challenge ?? ""
-            presetBody = stored.body ?? ""
-        case .mark(let stored):
-            mark = MarkDraft(background: stored.background, foreground: stored.foreground, text: stored.text ?? "")
-        case .comment(let stored):
-            comment = CommentDraft(
-                mode: CommentModeChoice(stored.mode), text: stored.text, replacement: stored.replacement,
-                caseSensitive: stored.caseSensitive)
-        case .magicString(let text):
-            magicText = text
-        case .closeConnection, .returnConnectTunnel, .noDecrypt, .hide:
-            break  // the type says it all
+        case .returnHandwritten(let r): handwrittenText = r.text
+        case .returnPreset(let s):
+            (preset, presetLocation, presetChallenge, presetBody) = (s.preset, s.location ?? MagicStringAction.defaultRedirectLocation, s.challenge ?? "", s.body ?? "")
+        case .mark(let s): mark = MarkDraft(background: s.background, foreground: s.foreground, text: s.text ?? "")
+        case .comment(let s): comment = CommentDraft(mode: s.mode, text: s.text, replacement: s.replacement, caseSensitive: s.caseSensitive)
+        case .magicString(let text): magicText = text
+        case .closeConnection, .returnConnectTunnel, .noDecrypt, .hide: break
         }
     }
-
-    /// The cards a stored action opens as: one, except a header, cookie or query action with several edits, which
-    /// becomes one card per edit in the same order (they ran in that order anyway). The "stop" tick stays on the last.
     public static func cards(for action: RuleAction) -> [ActionDraft] {
-        func cards<Edit>(
-            _ edits: [Edit], _ make: (Edit) -> ActionKind
-        ) -> [ActionDraft] {
+        func split<Edit>(_ edits: [Edit], _ make: (Edit) -> ActionKind) -> [ActionDraft] {
             let group = UUID()
-            return edits.enumerated().map { index, edit in
-                var card = ActionDraft(action: RuleAction(make(edit), isFinal: index == edits.count - 1 ? action.isFinal : false))
-                card.split = SplitOrigin(group: group, index: index, count: edits.count, original: action)
+            return edits.enumerated().map { i, edit in
+                var card = ActionDraft(action: RuleAction(make(edit), isFinal: i == edits.count - 1 ? action.isFinal : false))
+                card.split = SplitOrigin(group: group, index: i, count: edits.count, original: action)
                 return card
             }
         }
-        switch action.kind {
-        case .editHeaders(let direction, let operations) where operations.count > 1:
-            return cards(operations) { .editHeaders(direction: direction, operations: [$0]) }
-        case .editCookies(let direction, let operations) where operations.count > 1:
-            return cards(operations) { .editCookies(direction: direction, operations: [$0]) }
-        case .modifyQuery(let edit) where edit.operations.count > 1:
-            return cards(edit.operations) { .modifyQuery(QueryEditAction(operations: [$0])) }
-        default:
-            return [ActionDraft(action: action)]
+        return switch action.kind {
+        case .editHeaders(let d, let ops) where ops.count > 1: split(ops) { .editHeaders(direction: d, operations: [$0]) }
+        case .editCookies(let d, let ops) where ops.count > 1: split(ops) { .editCookies(direction: d, operations: [$0]) }
+        case .modifyQuery(let e) where e.operations.count > 1: split(e.operations) { .modifyQuery(QueryEditAction(operations: [$0])) }
+        default: [ActionDraft(action: action)]
         }
     }
-
-    /// Whether the form still builds what it built when the card was opened (the type and every text are as they were;
-    /// the stop tick is separate, it is the user's to change either way).
     func isUnchanged(since result: ActionBuildResult) -> Bool {
         guard let baseline, let built = baseline.built, let now = result.action, result.issues.isEmpty else { return false }
         return now.kind == built.kind
     }
-
-    /// Whether the form still reads what it read when the card was opened. This compares the form with its own earlier
-    /// reading, not with the stored action `build` hands back, so an edit the form cannot show exactly (a name stored
-    /// as an empty text) still counts as untouched.
     func isUntouched(limits: RulesLimits) -> Bool { isUnchanged(since: buildForm(limits: limits)) }
-
-    /// The managed files the action this card builds points at.
     public func referencedAssetIDs() -> Set<UUID> {
-        if let opaque {
-            if case .returnFile(let local) = opaque.kind { return [local.assetID] }
-            return []
-        }
-        guard type == .returnFile, let asset = file.asset else { return [] }
-        return [asset.id]
+        if let opaque { return if case .returnFile(let l) = opaque.kind { [l.assetID] } else { [] } }
+        return type == .returnFile ? (file.asset.map { [$0.id] } ?? []) : []
     }
-
-    /// Switches the card to another type. The final tick and every form's content stay, so changing between
-    /// the two directions of one family only changes the direction.
     public mutating func setType(_ newType: ActionType) {
-        type = newType
-        opaque = nil
-        if newType == .rewriteRequestBody, body.mode == .streamReplace {
-            body.mode = .regex
-        }
+        (type, opaque) = (newType, nil)
+        if newType == .rewriteRequestBody, body.mode == .streamReplace { body.mode = .regex }
         defaultKeyCaseOff()
     }
-
-    /// A card that is new (or has just become a header, cookie or query card with an empty table) starts with the key's
-    /// "Aa" off: names ignore case, as in the reference. A table that holds anything keeps what it has.
+    private var isKeyed: Bool { ActionEditorDescriptor.hasKey(type) }
+    var activeRow: KeyedRow? { isKeyed ? keyedRows.first : nil }
+    mutating func mutateFirstRow(_ change: (inout KeyedRow) -> Void) {
+        guard isKeyed else { return }
+        if keyedRows.isEmpty { keyedRows = [KeyedRow()] }
+        change(&keyedRows[0])
+    }
     mutating func defaultKeyCaseOff() {
-        // A card opened from a saved rule keeps what the rule says.
-        guard baseline == nil else { return }
-        switch type {
-        case .editRequestHeaders, .editResponseHeaders:
-            if headerRows.count == 1, headerRows[0].isPristine { headerRows[0].nameCaseSensitive = false }
-        case .modifyQuery:
-            if queryRows.count == 1, queryRows[0].isPristine { queryRows[0].nameCaseSensitive = false }
-        case .editRequestCookies, .editResponseCookies:
-            if cookieRows.count == 1, cookieRows[0].isPristine { cookieRows[0].nameCaseSensitive = false }
-        default:
-            break
-        }
+        if baseline == nil, isKeyed, keyedRows.count == 1, keyedRows[0].isPristine { keyedRows[0].nameCaseSensitive = false }
     }
-
-    /// The key's "Aa" of a header, cookie or query card as the switch shows it (nil: the type has no key).
-    public var keyCaseOn: Bool? {
-        switch type {
-        case .editRequestHeaders, .editResponseHeaders: (headerRows.first ?? HeaderEditRow()).nameCaseOn
-        case .modifyQuery: (queryRows.first ?? QueryEditRow()).nameCaseOn
-        case .editRequestCookies, .editResponseCookies: (cookieRows.first ?? CookieEditRow()).nameCaseOn
-        default: nil
-        }
-    }
-
-    /// Flips the key's "Aa" of the card (every edit it holds; a card holds one).
+    public var keyCaseOn: Bool? { isKeyed ? (activeRow ?? KeyedRow()).nameCaseOn(defaultOn: type != .editRequestHeaders && type != .editResponseHeaders) : nil }
     public mutating func setKeyCase(_ on: Bool) {
-        switch type {
-        case .editRequestHeaders, .editResponseHeaders: for index in headerRows.indices { headerRows[index].nameCaseOn = on }
-        case .modifyQuery: for index in queryRows.indices { queryRows[index].nameCaseOn = on }
-        case .editRequestCookies, .editResponseCookies: for index in cookieRows.indices { cookieRows[index].nameCaseOn = on }
-        default: break
-        }
+        if isKeyed { for i in keyedRows.indices { keyedRows[i].nameCaseSensitive = on } }
     }
-
-    /// A copy that is a new card of its own: nothing ties it to a stored action any more.
     func detachedCopy() -> ActionDraft {
         var copy = self
-        copy.id = UUID()
-        copy.split = nil
+        (copy.id, copy.split) = (UUID(), nil)
         return copy
     }
-}
-
-extension HeaderEditRow {
-    init(_ edit: HeaderEdit) {
-        let flag = edit.nameCaseSensitive
-        switch edit {
-        case .set(let name, let value, _): self.init(method: .set, name: name, value: value, nameCaseSensitive: flag)
-        case .addIfMissing(let name, let value, _):
-            self.init(method: .addIfMissing, name: name, value: value, nameCaseSensitive: flag)
-        case .append(let name, let value, _): self.init(method: .append, name: name, value: value, nameCaseSensitive: flag)
-        case .appendToValue(let name, let text, _):
-            self.init(method: .appendToValue, name: name, value: text, nameCaseSensitive: flag)
-        case .findReplace(let name, let find, let replacement, let caseSensitive, _):
-            self.init(
-                method: .findReplace, name: name, value: find, replacement: replacement, caseSensitive: caseSensitive,
-                nameCaseSensitive: flag)
-        case .regex(let name, let pattern, let replacement, let caseSensitive, _):
-            self.init(
-                method: .regex, name: name, value: pattern, replacement: replacement, caseSensitive: caseSensitive,
-                nameCaseSensitive: flag)
-        case .remove(let name, _): self.init(method: .remove, name: name, nameCaseSensitive: flag)
+    public var usesFindBox: Bool { modeID == "findReplace" || modeID == "regex" || modeID == "streamReplace" }
+    public var keyText: String {
+        get { activeRow?.name ?? "" }
+        set { mutateFirstRow { $0.name = newValue } }
+    }
+    public var findText: String {
+        get {
+            switch type {
+            case .modifyURL: url.find
+            case .rewriteRequestBody, .rewriteResponseBody: body.find
+            case .comment: comment.text
+            default: activeRow?.value ?? ""
+            }
+        }
+        set {
+            switch type {
+            case .modifyURL: url.find = newValue
+            case .rewriteRequestBody, .rewriteResponseBody: body.find = newValue
+            case .comment: comment.text = newValue
+            default: mutateFirstRow { $0.value = newValue }
+            }
         }
     }
-}
-
-extension QueryEditRow {
-    init(_ edit: QueryEdit) {
-        let flag = edit.nameCaseSensitive
-        switch edit {
-        case .set(let name, let value, _): self.init(method: .set, name: name, value: value, nameCaseSensitive: flag)
-        case .add(let name, let value, _): self.init(method: .add, name: name, value: value, nameCaseSensitive: flag)
-        case .remove(let name, _): self.init(method: .remove, name: name, nameCaseSensitive: flag)
-        case .findReplace(let name, let find, let replacement, let caseSensitive, _):
-            self.init(
-                method: .findReplace, name: name ?? "", value: find, replacement: replacement, caseSensitive: caseSensitive,
-                nameCaseSensitive: flag)
-        case .regex(let name, let pattern, let replacement, let caseSensitive, _):
-            self.init(
-                method: .regex, name: name ?? "", value: pattern, replacement: replacement, caseSensitive: caseSensitive,
-                nameCaseSensitive: flag)
-        case .addIfMissing(let name, let value, _):
-            self.init(method: .addIfMissing, name: name, value: value, nameCaseSensitive: flag)
-        case .appendToValue(let name, let text, _):
-            self.init(method: .appendToValue, name: name, value: text, nameCaseSensitive: flag)
+    public var valueText: String {
+        get {
+            switch type {
+            case .modifyURL: url.replacement
+            case .rewriteRequestBody, .rewriteResponseBody: body.replacement
+            case .comment: usesFindBox ? comment.replacement : comment.text
+            case .rewriteStatus: status.status
+            case .delay: delayText
+            case .magicString: magicText
+            default: usesFindBox ? (activeRow?.replacement ?? "") : (activeRow?.value ?? "")
+            }
+        }
+        set {
+            switch type {
+            case .modifyURL: url.replacement = newValue
+            case .rewriteRequestBody, .rewriteResponseBody: body.replacement = newValue
+            case .comment: if usesFindBox { comment.replacement = newValue } else { comment.text = newValue }
+            case .rewriteStatus: status.status = String(newValue.prefix(RewriteStatusAction.maxTextCharacters))
+            case .delay: delayText = newValue
+            case .magicString: magicText = newValue
+            default:
+                let usesFind = usesFindBox
+                mutateFirstRow { if usesFind { $0.replacement = newValue } else { $0.value = newValue } }
+            }
         }
     }
-}
-
-extension CookieEditRow {
-    init(_ edit: CookieEdit) {
-        let flag = edit.nameCaseSensitive
-        switch edit {
-        case .set(let name, let value, _): self.init(method: .set, name: name, value: value, nameCaseSensitive: flag)
-        case .addIfMissing(let name, let value, _):
-            self.init(method: .addIfMissing, name: name, value: value, nameCaseSensitive: flag)
-        case .remove(let name, _): self.init(method: .remove, name: name, nameCaseSensitive: flag)
-        case .findReplace(let name, let find, let replacement, let caseSensitive, _):
-            self.init(
-                method: .findReplace, name: name ?? "", value: find, replacement: replacement, caseSensitive: caseSensitive,
-                nameCaseSensitive: flag)
-        case .regex(let name, let pattern, let replacement, let caseSensitive, _):
-            self.init(
-                method: .regex, name: name ?? "", value: pattern, replacement: replacement, caseSensitive: caseSensitive,
-                nameCaseSensitive: flag)
-        case .appendToValue(let name, let text, _):
-            self.init(method: .appendToValue, name: name, value: text, nameCaseSensitive: flag)
+    public var matchCase: Bool {
+        get {
+            switch type {
+            case .modifyURL: url.caseSensitive
+            case .rewriteRequestBody, .rewriteResponseBody: body.caseSensitive
+            case .comment: comment.caseSensitive
+            default: activeRow?.caseSensitive ?? false
+            }
+        }
+        set {
+            switch type {
+            case .modifyURL: url.caseSensitive = newValue
+            case .rewriteRequestBody, .rewriteResponseBody: body.caseSensitive = newValue
+            case .comment: comment.caseSensitive = newValue
+            default: mutateFirstRow { $0.caseSensitive = newValue }
+            }
         }
     }
-}
-
-extension PresetResponse.Preset {
-    public var titleKey: String {
-        switch self {
-        case .emptyHTML200: "rules.preset.emptyHTML200"
-        case .gif200: "rules.preset.gif200"
-        case .noContent204: "rules.preset.noContent204"
-        case .movedPermanently301: "rules.preset.movedPermanently301"
-        case .found302: "rules.preset.found302"
-        case .seeOther303: "rules.preset.seeOther303"
-        case .notModified304: "rules.preset.notModified304"
-        case .temporaryRedirect307: "rules.preset.temporaryRedirect307"
-        case .permanentRedirect308: "rules.preset.permanentRedirect308"
-        case .badRequest400: "rules.preset.badRequest400"
-        case .unauthorized401: "rules.preset.unauthorized401"
-        case .forbidden403: "rules.preset.forbidden403"
-        case .notFound404: "rules.preset.notFound404"
-        case .proxyAuthRequired407: "rules.preset.proxyAuthRequired407"
-        case .tooManyRequests429: "rules.preset.tooManyRequests429"
-        case .internalError500: "rules.preset.internalError500"
-        case .serviceUnavailable503: "rules.preset.serviceUnavailable503"
-        case .transparentPixel200: "rules.preset.transparentPixel200"
-        case .digestAuth401: "rules.preset.digestAuth401"
-        case .unreachable502: "rules.preset.unreachable502"
+    public var editFields: (key: ActionField?, find: ActionField?, value: ActionField?, list: ActionField?) {
+        func keyed(_ make: (UUID) -> ActionField) -> (ActionField?, ActionField?, ActionField?, ActionField?) {
+            let r = keyedRows.first.map { make($0.id) }
+            return (r, r, r, make(id))
         }
+        return switch type {
+        case .modifyURL: (nil, .urlFind, .urlReplacement, nil)
+        case .rewriteRequestBody, .rewriteResponseBody: (nil, .bodyFind, .bodyReplacement, nil)
+        case .comment: (nil, .commentFind, usesFindBox ? .commentReplacement : .commentText, nil)
+        case .editRequestHeaders, .editResponseHeaders: keyed(ActionField.headerRow)
+        case .editRequestCookies, .editResponseCookies: keyed(ActionField.cookieRow)
+        case .modifyQuery: keyed(ActionField.queryRow)
+        case .rewriteStatus: (nil, nil, .status, nil)
+        case .delay: (nil, nil, .delay, nil)
+        case .magicString: (nil, nil, .magicString, nil)
+        default: (nil, nil, nil, nil)
+        }
+    }
+    public func build(limits: RulesLimits = RulesLimits()) -> ActionBuildResult {
+        var result = buildForm(limits: limits)
+        if let baseline, isUnchanged(since: result) { result.action = RuleAction(baseline.original.kind, isFinal: isFinal) }
+        return result
+    }
+    struct Outcome {
+        var kind: ActionKind?
+        var issues: [ActionField: RuleDraftIssue] = [:]
+        var warnings: [ActionWarning] = []
+        mutating func check(_ field: ActionField, _ kind: ActionKind, _ limits: RulesLimits) {
+            if issues[field] == nil, let found = ActionDraft.issue(kind, limits) { issues[field] = found }
+        }
+        mutating func number(_ text: String, _ field: ActionField) -> Int? {
+            let trimmed = text.trimmed
+            guard !trimmed.isEmpty else {
+                issues[field] = .required
+                return nil
+            }
+            guard let value = Int(trimmed) else {
+                issues[field] = .notANumber
+                return nil
+            }
+            return value
+        }
+    }
+    func buildForm(limits: RulesLimits) -> ActionBuildResult {
+        if let opaque { return ActionBuildResult(action: opaque) }
+        var o = Outcome()
+        switch type {
+        case .modifyURL:
+            let kind = ActionKind.modifyURL(URLEditAction(mode: url.mode, find: url.find, replacement: url.replacement, caseSensitive: url.caseSensitive, preserveCredentials: url.preserveCredentials))
+            if (url.mode == .set || url.mode == .append), url.replacement.isEmpty { o.issues[.urlReplacement] = .required }
+            else if let err = Self.verdict(kind, limits) {
+                o.issues[[.emptyEditFind, .findTooLong, .invalidRegex, .regexTooComplex].contains(err.code) ? .urlFind : .urlReplacement] = RuleDraftIssue(err)
+            }
+            o.kind = kind
+        case .modifyQuery:
+            o = buildKeyed(
+                field: ActionField.queryRow, listField: .queryRow(id), empty: .invalidQueryEdit, blank: .invalidQueryEdit, limits: limits,
+                single: { .modifyQuery(QueryEditAction(operations: [$0.queryEdit()])) }, whole: .modifyQuery(QueryEditAction(operations: keyedRows.map { $0.queryEdit() })))
+        case .editRequestHeaders, .editResponseHeaders:
+            let d: HTTPMessageDirection = type == .editRequestHeaders ? .request : .response
+            o = buildKeyed(
+                field: ActionField.headerRow, listField: .headerRow(id), empty: .required, blank: .headerNameInvalid, limits: limits,
+                single: { .editHeaders(direction: d, operations: [$0.headerEdit()]) }, whole: .editHeaders(direction: d, operations: keyedRows.map { $0.headerEdit() }))
+        case .editRequestCookies, .editResponseCookies:
+            let d: HTTPMessageDirection = type == .editRequestCookies ? .request : .response
+            o = buildKeyed(
+                field: ActionField.cookieRow, listField: .cookieRow(id), empty: .invalidCookieEdit, blank: .invalidCookieEdit, limits: limits,
+                single: { .editCookies(direction: d, operations: [$0.cookieEdit()]) }, whole: .editCookies(direction: d, operations: keyedRows.map { $0.cookieEdit() }))
+        case .rewriteRequestBody, .rewriteResponseBody: o = buildBody(type == .rewriteRequestBody ? .request : .response, limits)
+        case .mapRemote: o = buildMapRemote(limits)
+        case .requestBreakpoint, .responseBreakpoint: o.kind = .breakpoint(direction: type == .requestBreakpoint ? .request : .response, mode: breakpointMode)
+        case .delay:
+            if let v = o.number(delayText, .delay) {
+                o.kind = .delay(milliseconds: v)
+                o.check(.delay, o.kind!, limits)
+            }
+        case .rewriteStatus:
+            let text = status.status.trimmed
+            if text.isEmpty { o.issues[.status] = .required }
+            else if let parsed = RewriteStatusAction.parse(text, includeLocalResponses: status.includeLocalResponses) {
+                o.kind = .rewriteStatus(parsed)
+                o.check(.status, o.kind!, limits)
+            } else {
+                o.issues[.status] = text.utf8.first.map { $0 >= 48 && $0 <= 57 } == true ? .invalidStatus : .notANumber
+            }
+        case .returnFile: o = buildFile(limits)
+        case .returnDirectory: o = buildDirectory(limits)
+        case .returnHandwritten:
+            let response = HandwrittenResponse(text: handwrittenText)
+            let kind = ActionKind.returnHandwritten(response)
+            if let found = Self.issue(kind, limits) { o.issues[.handwritten] = found }
+            else {
+                if case .success(let p) = response.parse(limits: limits), p.warnings.contains(.contentLengthCorrected) { o.warnings = [.contentLengthCorrected] }
+                o.kind = kind
+            }
+        case .returnPreset: o = buildPreset(limits)
+        case .closeConnectionGraceful, .closeConnectionReset: o.kind = .closeConnection(type == .closeConnectionGraceful ? .graceful : .reset)
+        case .returnConnectTunnel: o.kind = .returnConnectTunnel
+        case .noDecrypt: o.kind = .noDecrypt
+        case .hide: (o.kind, o.warnings) = (.hide, [.hideCutsLowerRules])
+        case .mark: o = buildMark(limits)
+        case .comment: o = buildComment(limits)
+        case .magicString:
+            if magicText.isEmpty { o.issues[.magicString] = .required }
+            else {
+                let kind = ActionKind.magicString(magicText)
+                if let found = Self.issue(kind, limits) {
+                    o.issues[.magicString] = if case .failure(.localFilePath) = MagicStringAction.resolve(magicText) { .magicStringLocalFile } else { found }
+                }
+                o.kind = kind
+            }
+        }
+        guard o.issues.isEmpty, let kind = o.kind else { return ActionBuildResult(action: nil, issues: o.issues, warnings: o.warnings) }
+        return ActionBuildResult(action: RuleAction(kind, isFinal: isFinal), issues: [:], warnings: o.warnings)
+    }
+    func standInAction() -> RuleAction {
+        if let opaque { return opaque }
+        let kind: ActionKind = switch type {
+        case .modifyURL: .modifyURL(URLEditAction(mode: .set, replacement: "https://a.invalid/"))
+        case .modifyQuery: .modifyQuery(QueryEditAction(operations: [.remove(name: "a")]))
+        case .editRequestHeaders: .editHeaders(direction: .request, operations: [.remove(name: "X-A")])
+        case .editResponseHeaders: .editHeaders(direction: .response, operations: [.remove(name: "X-A")])
+        case .editRequestCookies: .editCookies(direction: .request, operations: [.remove(name: "a")])
+        case .editResponseCookies: .editCookies(direction: .response, operations: [.remove(name: "a")])
+        case .rewriteRequestBody: .rewriteBody(direction: .request, BodyRewriteAction(find: "", replacement: "", operation: .clear))
+        case .rewriteResponseBody: .rewriteBody(direction: .response, BodyRewriteAction(find: "", replacement: "", operation: .clear))
+        case .mapRemote: .mapRemote(MapRemoteAction(targetScheme: "https", targetHost: "a.invalid", targetPort: 443, path: .preserve))
+        case .requestBreakpoint: .breakpoint(direction: .request, mode: breakpointMode)
+        case .responseBreakpoint: .breakpoint(direction: .response, mode: breakpointMode)
+        case .delay: .delay(milliseconds: 0)
+        case .rewriteStatus: .rewriteStatus(RewriteStatusAction(status: 200))
+        case .returnFile: .returnFile(MapLocalAction(assetID: UUID(), headers: []))
+        case .returnDirectory: .returnDirectory(MapLocalDirectoryAction(bookmark: Data([0]), displayName: ""), pathPrefix: "/")
+        case .returnHandwritten: .returnHandwritten(HandwrittenResponse(text: "HTTP/1.1 200 OK\r\n\r\n"))
+        case .returnPreset: .returnPreset(PresetResponse(preset: .notFound404))
+        case .closeConnectionGraceful: .closeConnection(.graceful)
+        case .closeConnectionReset: .closeConnection(.reset)
+        case .returnConnectTunnel: .returnConnectTunnel
+        case .noDecrypt: .noDecrypt
+        case .hide: .hide
+        case .mark: .mark(MarkAction(background: MarkAction.unchangedColor))
+        case .comment: .comment(CommentAction(mode: .clear))
+        case .magicString: .magicString(magicText)
+        }
+        return RuleAction(kind, isFinal: isFinal)
+    }
+    private static func verdict(_ kind: ActionKind, _ limits: RulesLimits) -> RuleValidationError? {
+        do {
+            try Rule(name: "", actions: [RuleAction(kind)]).validate(limits: limits)
+            return nil
+        } catch let error as RuleValidationError { return error }
+        catch { return RuleValidationError(code: .invalidHeaderEdit, field: .name) }
+    }
+    static func issue(_ kind: ActionKind, _ limits: RulesLimits) -> RuleDraftIssue? { verdict(kind, limits).map { RuleDraftIssue($0) } }
+    private func buildKeyed(
+        field: (UUID) -> ActionField, listField: ActionField, empty: RuleDraftIssue, blank: RuleDraftIssue,
+        limits: RulesLimits, single: (KeyedRow) -> ActionKind, whole: ActionKind
+    ) -> Outcome {
+        guard !keyedRows.isEmpty else { return Outcome(kind: whole, issues: [listField: empty]) }
+        var issues: [ActionField: RuleDraftIssue] = [:]
+        for row in keyedRows {
+            if row.name.isEmpty, !row.method.allowsEmptyName { issues[field(row.id)] = blank }
+            else if let found = Self.issue(single(row), limits) { issues[field(row.id)] = found }
+        }
+        if issues.isEmpty, let found = Self.issue(whole, limits) { issues[listField] = found }
+        return Outcome(kind: whole, issues: issues)
+    }
+    private func buildBody(_ d: HTTPMessageDirection, _ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        let r: BodyRewriteAction
+        switch body.operation {
+        case .clear: r = BodyRewriteAction(find: "", replacement: "", operation: .clear)
+        case .setValue:
+            r = BodyRewriteAction(find: "", replacement: body.replacement, operation: .setValue, editorLanguage: body.editorLanguage)
+            o.check(.bodyReplacement, .rewriteBody(direction: d, r), limits)
+        case .findReplace:
+            r = BodyRewriteAction(find: body.find, replacement: body.replacement, syntax: body.syntax, caseSensitive: body.caseSensitive, scope: body.scope, editorLanguage: body.syntax == .text ? body.editorLanguage : nil)
+            var f = r
+            f.replacement = ""
+            o.check(.bodyFind, .rewriteBody(direction: d, f), limits)
+            o.check(.bodyReplacement, .rewriteBody(direction: d, BodyRewriteAction(find: "x", replacement: body.replacement)), limits)
+        case .streamReplace:
+            let path = body.streamJSONPath.trimmedLines
+            func stream(_ f: String, _ rep: String, _ p: String) -> ActionKind {
+                .rewriteBody(direction: d, BodyRewriteAction(find: f, replacement: rep, syntax: .regex, caseSensitive: body.caseSensitive, scope: body.scope, operation: .streamReplace, streamJSONPath: p))
+            }
+            r = BodyRewriteAction(find: body.find, replacement: body.replacement, syntax: .regex, caseSensitive: body.caseSensitive, scope: body.scope, operation: .streamReplace, editorLanguage: nil, streamJSONPath: path)
+            if path.isEmpty { o.issues[.bodyStreamJSONPath] = .required } else { o.check(.bodyStreamJSONPath, stream("x", "", path), limits) }
+            o.check(.bodyFind, stream(body.find, "", "text"), limits)
+            o.check(.bodyReplacement, stream("x", body.replacement, "text"), limits)
+        }
+        o.kind = .rewriteBody(direction: d, r)
+        return o
+    }
+    private func buildMapRemote(_ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        let host = remote.targetHost.trimmed
+        let port = o.number(remote.targetPort, .targetPort)
+        let path: RemotePathPolicy = remote.pathChoice == .preserve ? .preserve : .replace(remote.replacementPath)
+        func probe(host: String = "a.invalid", port: Int = 443, path: RemotePathPolicy = .preserve) -> ActionKind {
+            .mapRemote(MapRemoteAction(targetScheme: "https", targetHost: host, targetPort: port, path: path))
+        }
+        o.check(.targetHost, probe(host: host), limits)
+        if let port { o.check(.targetPort, probe(port: port), limits) }
+        o.check(.targetPath, probe(path: path), limits)
+        o.kind = .mapRemote(MapRemoteAction(targetScheme: remote.targetScheme.rawValue, targetHost: host, targetPort: port ?? 443, path: path, preserveCredentials: remote.preserveCredentials))
+        return o
+    }
+    private static func checkHeaders(_ rows: [HeaderFieldRow], limits: RulesLimits, probe: (HeaderField) -> ActionKind, into o: inout Outcome) {
+        for row in rows { o.check(.headerRow(row.id), probe(HeaderField(name: row.name, value: row.value)), limits) }
+    }
+    private func buildFile(_ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        let (status, ph) = (o.number(file.status, .status), UUID())
+        if let status { o.check(.status, .returnFile(MapLocalAction(assetID: ph, status: status, headers: [])), limits) }
+        Self.checkHeaders(file.headers, limits: limits, probe: { .returnFile(MapLocalAction(assetID: ph, headers: [$0])) }, into: &o)
+        guard let asset = file.asset else {
+            o.issues[.file] = .assetRequired
+            return o
+        }
+        o.kind = .returnFile(MapLocalAction(assetID: asset.id, status: status ?? 200, headers: file.headers.fields))
+        return o
+    }
+    private func buildDirectory(_ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        let bm = directory.bookmark ?? Data([0])
+        func served(name: String = "", headers: [HeaderField] = []) -> MapLocalDirectoryAction { MapLocalDirectoryAction(bookmark: bm, displayName: name, headers: headers) }
+        if Self.issue(.returnDirectory(served(), pathPrefix: directoryPrefix), limits) == .directoryNeedsPrefix { o.issues[.directoryPrefix] = .directoryNeedsPrefix }
+        o.check(.directory, .returnDirectory(served(name: directory.displayName), pathPrefix: "/"), limits)
+        Self.checkHeaders(directory.headers, limits: limits, probe: { .returnDirectory(served(headers: [$0]), pathPrefix: "/") }, into: &o)
+        guard let bookmark = directory.bookmark else {
+            o.issues[.directory] = .directoryRequired
+            return o
+        }
+        o.kind = .returnDirectory(MapLocalDirectoryAction(bookmark: bookmark, displayName: directory.displayName, servesIndex: directory.servesIndex, missing: directory.missing, headers: directory.headers.fields), pathPrefix: directoryPrefix)
+        return o
+    }
+    private func buildPreset(_ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        let shape = PresetResponse(preset: preset)
+        let loc = shape.requiresLocation ? presetLocation : nil
+        let chal = (preset == .unauthorized401 || preset == .proxyAuthRequired407) ? presetChallenge.nilIfEmpty : nil
+        let body = shape.acceptsBody ? presetBody.nilIfEmpty : nil
+        let kind = ActionKind.returnPreset(PresetResponse(preset: preset, body: body, location: loc, challenge: chal))
+        guard Self.issue(kind, limits) != nil else {
+            o.kind = kind
+            return o
+        }
+        let goodLoc = shape.requiresLocation ? "/x" : nil
+        if let loc { o.check(.presetLocation, .returnPreset(PresetResponse(preset: preset, location: loc)), limits) }
+        if let chal { o.check(.presetChallenge, .returnPreset(PresetResponse(preset: preset, location: goodLoc, challenge: chal)), limits) }
+        if let body { o.check(.presetBody, .returnPreset(PresetResponse(preset: preset, body: body, location: goodLoc)), limits) }
+        if o.issues.isEmpty { o.check(.presetLocation, kind, limits) }
+        return o
+    }
+    private func buildMark(_ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        let (bg, fg, text, valid) = (mark.background.trimmed, mark.foreground?.trimmed.nilIfEmpty, mark.text.nilIfEmpty, MarkPalette.presets[0].lightHex)
+        o.check(.markColor, .mark(MarkAction(background: bg)), limits)
+        if let fg { o.check(.markForeground, .mark(MarkAction(background: valid, foreground: fg)), limits) }
+        if let text { o.check(.markText, .mark(MarkAction(background: valid, text: text)), limits) }
+        if MarkAction.isNoColorChoice(bg), let fg, FlowMark.normalizedHex(fg) != nil { o.warnings = [.markTextColorNeedsBackground] }
+        o.kind = .mark(MarkAction(background: FlowMark.normalizedHex(bg) ?? bg, foreground: fg.map { FlowMark.normalizedHex($0) ?? $0 }, text: text))
+        return o
+    }
+    private func buildComment(_ limits: RulesLimits) -> Outcome {
+        var o = Outcome()
+        if comment.mode == .clear {
+            o.kind = .comment(CommentAction(mode: .clear))
+            return o
+        }
+        let isReplace = comment.mode == .findReplace || comment.mode == .regex
+        o.check(isReplace ? .commentFind : .commentText, .comment(CommentAction(mode: comment.mode, text: comment.text)), limits)
+        if isReplace { o.check(.commentReplacement, .comment(CommentAction(mode: .findReplace, text: "x", replacement: comment.replacement)), limits) }
+        o.kind = .comment(CommentAction(mode: comment.mode, text: comment.text, replacement: isReplace ? comment.replacement : "", caseSensitive: comment.caseSensitive))
+        return o
     }
 }
 
 extension ActionKind {
-    /// This action with the edits of `other` after its own, when both are the same kind of header, cookie or query action
-    /// (same direction); nil otherwise.
     func appendingEdits(of other: ActionKind) -> ActionKind? {
         switch (self, other) {
-        case (.editHeaders(let direction, let mine), .editHeaders(let otherDirection, let theirs)) where direction == otherDirection:
-            return .editHeaders(direction: direction, operations: mine + theirs)
-        case (.editCookies(let direction, let mine), .editCookies(let otherDirection, let theirs)) where direction == otherDirection:
-            return .editCookies(direction: direction, operations: mine + theirs)
-        case (.modifyQuery(let mine), .modifyQuery(let theirs)):
-            return .modifyQuery(QueryEditAction(operations: mine.operations + theirs.operations))
-        default:
-            return nil
+        case (.editHeaders(let d1, let m), .editHeaders(let d2, let t)) where d1 == d2: .editHeaders(direction: d1, operations: m + t)
+        case (.editCookies(let d1, let m), .editCookies(let d2, let t)) where d1 == d2: .editCookies(direction: d1, operations: m + t)
+        case (.modifyQuery(let m), .modifyQuery(let t)): .modifyQuery(QueryEditAction(operations: m.operations + t.operations))
+        default: nil
         }
     }
 }
