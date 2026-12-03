@@ -1,254 +1,180 @@
 import Foundation
 import os
 
+private typealias US = UnixSocket
+private typealias Out = JSONRPCOutbound
+private typealias R = StdioRelay
+private let lf = Data([0x0A])
+private func pfd(_ fd: Int32) -> pollfd { .init(fd: fd, events: Int16(POLLIN), revents: 0) }
+
 public struct StdioRelay: Sendable {
-    public static let appUnavailableMessage = "ProxyWoman is not running, or MCP is not enabled in ProxyWoman Settings."
-    public static let connectionClosedMessage = "ProxyWoman closed the connection."
-    public static let clientName = "proxywoman-mcp"
-    public static let maxInputLineBytes = 1_048_576
-    static let maxServerLineBytes = 8 * 1024 * 1024
-
-    let handshakeURL: URL
-    let input, output, helloTimeoutMilliseconds, drainTimeoutMilliseconds: Int32
-    let log: @Sendable (String) -> Void
-    let connect: @Sendable (String) throws -> Int32
-    var forwardWrite: @Sendable (Int32, Data) -> Bool = UnixSocket.writeAll
-
-    public init(
-        handshakeURL: URL, input: Int32, output: Int32, log: @escaping @Sendable (String) -> Void,
-        connect: @escaping @Sendable (String) throws -> Int32 = UnixSocket.connect(path:),
-        helloTimeoutMilliseconds: Int32 = 3000, drainTimeoutMilliseconds: Int32 = 5000
-    ) {
-        (self.handshakeURL, self.input, self.output, self.log, self.connect, self.helloTimeoutMilliseconds, self.drainTimeoutMilliseconds)
-            = (handshakeURL, input, output, log, connect, helloTimeoutMilliseconds, drainTimeoutMilliseconds)
-    }
-    public func run() -> Int32 { RelaySession(self).run() }
-}
-
-private final class RelayLink: @unchecked Sendable {
-    let fd: Int32, finished = DispatchSemaphore(value: 0)
-    init(fd: Int32) { self.fd = fd }
-    deinit { close(fd) }
-    func shutdownBoth() { shutdown(fd, SHUT_RDWR) }
+  public static let appUnavailableMessage = "ProxyWoman is not running, or MCP is not enabled in ProxyWoman Settings."
+  public static let connectionClosedMessage = "ProxyWoman closed the connection."
+  public static let clientName = "proxywoman-mcp", maxInputLineBytes = 1 << 20
+  let hsURL: URL, input, output, helloMs, drainMs: Int32
+  let log: @Sendable (String) -> Void, connect: @Sendable (String) throws -> Int32
+  public init(
+    handshakeURL: URL, input: Int32, output: Int32, log: @escaping @Sendable (String) -> Void,
+    connect: @escaping @Sendable (String) throws -> Int32 = UnixSocket.connect(path:), helloTimeoutMilliseconds: Int32 = 3000, drainTimeoutMilliseconds: Int32 = 5000
+  ) {
+    (hsURL, self.input, self.output, self.log, self.connect, helloMs, drainMs) = (handshakeURL, input, output, log, connect, helloTimeoutMilliseconds, drainTimeoutMilliseconds)
+  }
+  public func run() -> Int32 { RelaySession(self).run() }
 }
 
 private final class RelaySession: @unchecked Sendable {
-    private struct Unavailable: Error { let message: String }
-    private let cfg: StdioRelay, cond = NSCondition()
-    private var link, lastLink: RelayLink?, pending: [JSONRPCID] = []
-    private let outState = OSAllocatedUnfairLock(initialState: (broken: false, finished: false))
-    private var wakeRead: Int32 = -1, wakeWrite: Int32 = -1
-
-    init(_ cfg: StdioRelay) { self.cfg = cfg }
-    private var isOutputBroken: Bool { outState.withLock { $0.broken } }
-    private func withState<T>(_ body: () -> T) -> T {
-        cond.lock()
-        defer { cond.unlock() }
-        return body()
+  private struct Unavail: Error { let msg: String }
+  private final class Link: @unchecked Sendable {
+    let fd: Int32, done = DispatchSemaphore(value: 0)
+    init(_ fd: Int32) { self.fd = fd }
+    deinit { close(fd) }
+    func stop() { shutdown(fd, SHUT_RDWR) }
+  }
+  private let cfg: R, cond = NSCondition(), outSt = OSAllocatedUnfairLock(initialState: (broken: false, done: false))
+  private var link, lastLink: Link?, pending: [JSONRPCID] = [], wR: Int32 = -1, wW: Int32 = -1
+  init(_ c: R) { cfg = c }
+  private var broken: Bool { outSt.withLock { $0.broken } }
+  func run() -> Int32 {
+    _ = fcntl(cfg.output, F_SETNOSIGPIPE, 1)
+    guard let w = US.makeWakePipe() else { return 1 }
+    (wR, wW) = w
+    defer {
+      outSt.withLock { $0.done = true }
+      [w.read, w.write].forEach { close($0) }
     }
-
-    func run() -> Int32 {
-        _ = fcntl(cfg.output, F_SETNOSIGPIPE, 1)
-        guard let wake = UnixSocket.makeWakePipe() else {
-            cfg.log("cannot create wake pipe: errno \(errno)")
-            return 1
-        }
-        (wakeRead, wakeWrite) = wake
-        defer {
-            outState.withLock { $0.finished = true }
-            close(wake.read)
-            close(wake.write)
-        }
-        var framer = LineFramer(maxLineBytes: StdioRelay.maxInputLineBytes), buf = [UInt8](repeating: 0, count: 65_536), status: Int32 = 0
-        loop: while !isOutputBroken {
-            var fds = [pollfd(fd: cfg.input, events: Int16(POLLIN), revents: 0), pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0)]
-            let ready = poll(&fds, 2, -1)
-            if ready < 0 {
-                if errno == EINTR { continue }
-                cfg.log("poll failed: errno \(errno)")
-                status = 1
-                break
-            }
-            if fds[1].revents != 0 {
-                var scratch = [UInt8](repeating: 0, count: 64)
-                while UnixSocket.readRetry(wakeRead, into: &scratch, maxCount: 64) > 0 {}
-                continue
-            }
-            guard fds[0].revents != 0 else { continue }
-            let n = UnixSocket.readRetry(cfg.input, into: &buf, maxCount: buf.count)
-            if n < 0 {
-                if errno == EAGAIN { continue }
-                cfg.log("stdin read failed: errno \(errno)")
-                status = 1
-                break
-            }
-            if n == 0 { break }
-            for event in framer.append(Data(buf[0..<n])) {
-                switch event {
-                case .tooLong:
-                    cfg.log("dropped an input line longer than \(StdioRelay.maxInputLineBytes) bytes")
-                    _ = writeOutput(JSONRPCOutbound.error(id: nil, .invalidRequest("Request line exceeds the 1 MiB limit.")))
-                case .line(let line): process(line)
-                }
-                if isOutputBroken { break loop }
-            }
-        }
-        if !isOutputBroken {
-            let deadline = Date(timeIntervalSinceNow: TimeInterval(cfg.drainTimeoutMilliseconds) / 1000)
-            withState {
-                while link != nil && !pending.isEmpty {
-                    if !cond.wait(until: deadline) {
-                        cfg.log("gave up waiting for \(pending.count) unanswered request(s)")
-                        return
-                    }
-                }
-            }
-        }
-        let (cur, last) = withState { () -> (RelayLink?, RelayLink?) in
-            let p = (link, lastLink)
-            (link, pending) = (nil, [])
-            return p
-        }
-        cur?.shutdownBoth()
-        _ = last?.finished.wait(timeout: .now() + 2)
-        return isOutputBroken ? 1 : status
+    var fr = LineFramer(maxLineBytes: R.maxInputLineBytes), buf = [UInt8](repeating: 0, count: 65_536), st: Int32 = 0
+    loop: while !broken {
+      var fds = [pfd(cfg.input), pfd(wR)]
+      let r = poll(&fds, 2, -1)
+      if r < 0 {
+        if errno == EINTR { continue }
+        st = 1
+        break
+      }
+      if fds[1].revents != 0 {
+        var s = [UInt8](repeating: 0, count: 64)
+        while US.readRetry(wR, into: &s, maxCount: 64) > 0 {}
+        continue
+      }
+      guard fds[0].revents != 0 else { continue }
+      let n = US.readRetry(cfg.input, into: &buf, maxCount: 65_536)
+      if n <= 0 {
+        if n < 0 && errno == EAGAIN { continue }
+        if n < 0 { st = 1 }
+        break
+      }
+      for ev in fr.append(Data(buf[0..<n])) {
+        if case .line(let l) = ev { process(l) } else { _ = writeOut(Out.error(id: nil, .invalidRequest("Line >1 MiB"))) }
+        if broken { break loop }
+      }
     }
-
-    private func process(_ line: Data) {
-        var parsed = JSONRPCInbound.parse(line: line)
-        if case .invalid = parsed, let obj = try? JSONValue.parse(line), obj.objectValue != nil, obj["method"] == nil, obj["result"] != nil || obj["error"] != nil {
-            parsed = .notification(method: "", params: nil)
-        }
-        let id: JSONRPCID? = switch parsed { case .request(let r, _, _): r case .invalid(let i, _): i case .notification: nil }
-        for _ in 0..<2 {
-            let link: RelayLink
-            do { link = try withState { self.link } ?? connectNew() }
-            catch let err as Unavailable {
-                replyUnavailable(parsed, message: err.message)
-                return
-            } catch {
-                replyUnavailable(parsed, message: StdioRelay.appUnavailableMessage)
-                return
-            }
-            guard withState({
-                guard self.link === link else { return false }
-                if let id { pending.append(id) }
-                return true
-            }) else { continue }
-            if cfg.forwardWrite(link.fd, line + Data([0x0A])) { return }
-            cfg.log("write to the ProxyWoman socket failed")
-            let stillPending = withState {
-                guard let id else { return true }
-                guard let idx = pending.firstIndex(of: id) else { return false }
-                pending.remove(at: idx)
-                cond.broadcast()
-                return true
-            }
-            guard stillPending else { return }
-            retire(link, message: StdioRelay.connectionClosedMessage)
-        }
-        replyUnavailable(parsed, message: StdioRelay.appUnavailableMessage)
+    if !broken {
+      let dl = Date(timeIntervalSinceNow: TimeInterval(cfg.drainMs) / 1000)
+      cond.withLock { while link != nil && !pending.isEmpty { if !cond.wait(until: dl) { return } } }
     }
-
-    private func replyUnavailable(_ parsed: JSONRPCInbound, message: String) {
-        switch parsed {
-        case .request(let id, _, _): _ = writeOutput(JSONRPCOutbound.error(id: id, .appUnavailable(message)))
-        case .invalid(let id, let err): _ = writeOutput(JSONRPCOutbound.error(id: id, err))
-        case .notification: cfg.log("dropped a line that needs no reply: ProxyWoman unavailable")
-        }
+    let (cur, last) = cond.withLock { () -> (Link?, Link?) in
+      defer { (link, pending) = (nil, []) }
+      return (link, lastLink)
     }
-
-    private func retire(_ link: RelayLink, message: String) {
-        let orphaned: [JSONRPCID]? = withState {
-            guard self.link === link else { return nil }
-            let copy = pending
-            (self.link, pending) = (nil, [])
-            cond.broadcast()
-            return copy
-        }
-        guard let orphaned else { return }
-        link.shutdownBoth()
-        orphaned.forEach { _ = writeOutput(JSONRPCOutbound.error(id: $0, .appUnavailable(message))) }
+    cur?.stop()
+    _ = last?.done.wait(timeout: .now() + 2)
+    return broken ? 1 : st
+  }
+  private func process(_ line: Data) {
+    var p = JSONRPCInbound.parse(line: line)
+    if case .invalid = p, let o = try? JSONValue.parse(line), o.objectValue != nil, o["method"] == nil, o["result"] != nil || o["error"] != nil { p = .notification(method: "", params: nil) }
+    let id: JSONRPCID? = switch p { case .request(let r, _, _): r case .invalid(let i, _): i case .notification: nil }
+    func reply(_ msg: String) {
+      switch p {
+      case .request(let i, _, _): _ = writeOut(Out.error(id: i, .appUnavailable(msg)))
+      case .invalid(let i, let e): _ = writeOut(Out.error(id: i, e))
+      case .notification: cfg.log("drop")
+      }
     }
-
-    private func writeOutput(_ line: Data) -> Bool {
-        outState.withLock { s in
-            guard !s.broken, !s.finished else { return false }
-            if UnixSocket.writeAll(cfg.output, line + Data([0x0A])) { return true }
-            s.broken = true
-            cfg.log("stdout is closed; stopping")
-            var b: UInt8 = 1
-            _ = write(wakeWrite, &b, 1)
-            return false
-        }
-    }
-
-    private func connectNew() throws(Unavailable) -> RelayLink {
-        let base = StdioRelay.appUnavailableMessage
-        func fail(_ logMsg: String, _ userMsg: String? = nil) -> Unavailable {
-            cfg.log(logMsg)
-            return Unavailable(message: userMsg ?? base)
-        }
-        let handshake: MCPHandshake
-        do { handshake = try HandshakeFile.read(at: cfg.handshakeURL) }
-        catch let f as HandshakeFile.Failure { throw fail("handshake file \(cfg.handshakeURL.path) rejected: \(f)", f == .missing ? base : "\(base) (handshake file: \(f))") }
-        catch { throw fail("handshake file \(cfg.handshakeURL.path) unreadable: \(error)") }
-        let fd: Int32
-        do { fd = try cfg.connect(handshake.socketPath) }
-        catch { throw fail("cannot connect to \(handshake.socketPath): \(error)") }
-        var on: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        let link = RelayLink(fd: fd)
-        let hello = MCPHello(token: handshake.token, client: StdioRelay.clientName, protocolVersion: 1).line() + Data([0x0A])
-        guard UnixSocket.writeAll(fd, hello) else { throw fail("cannot send hello to \(handshake.socketPath)") }
-        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, cfg.helloTimeoutMilliseconds)) * 1_000_000
-        let leftover: Data
-        switch UnixSocket.readTimedLine(fd: fd, maxLineBytes: 4096, deadlineUptimeNs: deadline) {
-        case .success(let pair) where (try? JSONValue.parse(pair.line))?["ok"]?.boolValue == true: leftover = pair.leftover
-        case .success: throw fail("the server refused the hello")
-        case .failure(let err): throw fail("hello failed: \(err)")
-        }
-        withState { (self.link, lastLink) = (link, link) }
-        let thread = Thread { [self] in readSocket(link, initial: leftover) }
-        thread.name = "proxywoman-mcp.socket-reader"
-        thread.start()
-        return link
-    }
-
-    private func readSocket(_ link: RelayLink, initial: Data) {
-        var framer = LineFramer(maxLineBytes: StdioRelay.maxServerLineBytes), healthy = deliver(framer.append(initial), from: link)
-        var buf = [UInt8](repeating: 0, count: 65_536)
-        while healthy {
-            let n = UnixSocket.readRetry(link.fd, into: &buf, maxCount: buf.count)
-            if n < 0 { cfg.log("socket read failed: errno \(errno)") }
-            if n <= 0 { break }
-            healthy = deliver(framer.append(Data(buf[0..<n])), from: link)
-        }
-        retire(link, message: StdioRelay.connectionClosedMessage)
-        cfg.log("connection to ProxyWoman closed")
-        link.finished.signal()
-    }
-
-    private func deliver(_ events: [LineFramer.Event], from link: RelayLink) -> Bool {
-        for event in events {
-            switch event {
-            case .tooLong:
-                cfg.log("dropping the connection: the server sent an oversized line")
-                return false
-            case .line(let line):
-                if withState({ !pending.isEmpty }), let v = try? JSONValue.parse(line), v["method"] == nil {
-                    let id: JSONRPCID? = switch v["id"] { case .int(let n): .int(n) case .string(let s): .string(s) default: nil }
-                    if let id {
-                        withState {
-                            guard self.link === link, let idx = pending.firstIndex(of: id) else { return }
-                            pending.remove(at: idx)
-                            cond.broadcast()
-                        }
-                    }
-                }
-                if !writeOutput(line) { return false }
-            }
-        }
+    for _ in 0..<2 {
+      let lnk: Link
+      do { lnk = try cond.withLock { link } ?? connectNew() }
+      catch let e as Unavail { return reply(e.msg) }
+      catch { return reply(R.appUnavailableMessage) }
+      guard cond.withLock({
+        guard link === lnk else { return false }
+        if let id { pending.append(id) }
         return true
+      }) else { continue }
+      if US.writeAll(lnk.fd, line + lf) { return }
+      if !cond.withLock({
+        guard let id else { return true }
+        guard let i = pending.firstIndex(of: id) else { return false }
+        pending.remove(at: i)
+        cond.broadcast()
+        return true
+      }) { return }
+      retire(lnk, R.connectionClosedMessage)
     }
+    reply(R.appUnavailableMessage)
+  }
+  private func retire(_ lnk: Link, _ msg: String) {
+    guard let orphans: [JSONRPCID] = cond.withLock({
+      guard link === lnk else { return nil }
+      defer { cond.broadcast() }
+      defer { (link, pending) = (nil, []) }
+      return pending
+    }) else { return }
+    lnk.stop()
+    orphans.forEach { _ = writeOut(Out.error(id: $0, .appUnavailable(msg))) }
+  }
+  private func writeOut(_ line: Data) -> Bool {
+    outSt.withLock { s in
+      guard !s.broken, !s.done else { return false }
+      if US.writeAll(cfg.output, line + lf) { return true }
+      s.broken = true
+      var b: UInt8 = 1
+      _ = write(wW, &b, 1)
+      return false
+    }
+  }
+  private func connectNew() throws(Unavail) -> Link {
+    let base = R.appUnavailableMessage
+    func fail(_ l: String, _ u: String? = nil) -> Unavail {
+      cfg.log(l)
+      return Unavail(msg: u ?? base)
+    }
+    let hs: MCPHandshake
+    do { hs = try HandshakeFile.read(at: cfg.hsURL) }
+    catch let f as HandshakeFile.Failure { throw fail("hs:\(f)", f == .missing ? base : "\(base) (\(f))") }
+    catch { throw fail("hs:\(error)") }
+    let fd: Int32
+    do { fd = try cfg.connect(hs.socketPath) } catch { throw fail("conn:\(error)") }
+    US.configureFD(fd, noSigPipe: true)
+    let lnk = Link(fd)
+    guard US.writeAll(fd, MCPHello(token: hs.token, client: R.clientName, protocolVersion: 1).line() + lf) else { throw fail("hello w") }
+    let dl = DispatchTime.now().uptimeNanoseconds + UInt64(max(0, cfg.helloMs)) * 1_000_000
+    guard case .success(let p) = US.readTimedLine(fd: fd, maxLineBytes: 4096, deadlineUptimeNs: dl), (try? JSONValue.parse(p.line))?["ok"]?.boolValue == true else { throw fail("hello") }
+    cond.withLock { (link, lastLink) = (lnk, lnk) }
+    let t = Thread { [self] in readSocket(lnk, p.leftover) }
+    t.name = "proxywoman-mcp.socket-reader"
+    t.start()
+    return lnk
+  }
+  private func readSocket(_ lnk: Link, _ initD: Data) {
+    var fr = LineFramer(maxLineBytes: 8 << 20), buf = [UInt8](repeating: 0, count: 65_536), chunk = initD
+    loop: while true {
+      for ev in fr.append(chunk) {
+        guard case .line(let l) = ev else { break loop }
+        if cond.withLock({ !pending.isEmpty }), let v = try? JSONValue.parse(l), v["method"] == nil, let id = JSONRPCID.from(v["id"]) {
+          cond.withLock {
+            guard link === lnk, let i = pending.firstIndex(of: id) else { return }
+            pending.remove(at: i)
+            cond.broadcast()
+          }
+        }
+        if !writeOut(l) { break loop }
+      }
+      let n = US.readRetry(lnk.fd, into: &buf, maxCount: 65_536)
+      if n <= 0 { break }
+      chunk = Data(buf[0..<n])
+    }
+    retire(lnk, R.connectionClosedMessage)
+    lnk.done.signal()
+  }
 }

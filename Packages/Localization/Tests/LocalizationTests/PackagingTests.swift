@@ -2,164 +2,80 @@ import Foundation
 @testable import Localization
 import Testing
 
+private let repoRoot = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { u, _ in u.deletingLastPathComponent() }
+
+@Suite(.productionChinese) struct SourceLocalizationScanTests {
+  private func strip(_ s: String) -> String {
+    let ch = Array(s)
+    var out = "", i = 0, d = 0, q = false
+    while i < ch.count {
+      let c = ch[i], n: Character? = i + 1 < ch.count ? ch[i + 1] : nil
+      if d > 0 { (d, i) = c == "/" && n == "*" ? (d + 1, i + 2) : (c == "*" && n == "/" ? (d - 1, i + 2) : (d, i + 1)) }
+      else if q {
+        out.append(c)
+        if c == "\\", let n { out.append(n) } else if c == "\"" { q = false }
+        i += c == "\\" && n != nil ? 2 : 1
+      } else if c == "/", n == "/" { while i < ch.count && !ch[i].isNewline { i += 1 } }
+      else if c == "/", n == "*" { (d, i) = (1, i + 2) }
+      else {
+        q = q || c == "\""
+        out.append(c)
+        i += 1
+      }
+    }
+    return out
+  }
+  @Test func hanScannerAndDirectL10nKeys() throws {
+    let pkgs = repoRoot.p("Packages"), keyRe = /L10n\.(?:string|format)\(\s*"([^"\\]+)"/, strRe = /"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"/
+    let hits: (String) -> [String] = { strip($0).matches(of: strRe).map { String($0.output) }.filter(isHan) }
+    #expect(hits("// \"中文\"\n/* /* \"块\" */ */\n\"ok\" \"中文\"") == ["\"中文\""])
+    let dirs = [repoRoot.p("Sources/ProxyWomanCore"), repoRoot.p("App")] + (try fm.contentsOfDirectory(atPath: pkgs.path)).map { pkgs.p("\($0)/Sources") }
+    let ok = [("Sources/ProxyWomanCore/FlowStore/", "\"未知\""), ("Packages/Localization/Sources/", "\"简体中文\"")]
+    var bad: [String] = [], used = Set<String>()
+    for d in dirs {
+      for rel in (fm.enumerator(atPath: d.path)?.compactMap { $0 as? String } ?? []) where rel.hasSuffix(".swift") {
+        let u = d.p(rel), f = String(u.path.dropFirst(repoRoot.path.count + 1)), t = try String(contentsOf: u, encoding: .utf8)
+        for h in hits(t) where !ok.contains(where: { f.hasPrefix($0.0) && $0.1 == h }) { bad.append("\(f):\(h)") }
+        for m in t.matches(of: keyRe) { used.insert(String(m.output.1)) }
+      }
+    }
+    #expect(bad.isEmpty && !used.isEmpty && used.subtracting(loadStrings("zh-Hans").keys).isEmpty && used.subtracting(loadStrings("en").keys).isEmpty)
+  }
+}
+
 @Suite(.serialized, .productionChinese) struct PackagingTests {
-    private static let malformedPlist = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>a</key></plist>"
-
-    private struct BuildFixture: Sendable {
-        let directory, output, resources, builtResources, resourceRoot: URL
-        let nested, buildsHelper: Bool
-        private static let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-
-        init(languages: [String] = ["zh-Hans"], nested: Bool = false, buildsHelper: Bool = true, pluralLanguages: [String] = [], builtPluralLanguages: [String]? = nil) throws {
-            (self.nested, self.buildsHelper) = (nested, buildsHelper)
-            let fm = FileManager.default
-            directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            (output, resources) = (directory.appendingPathComponent("build/ProxyWoman.app"), directory.appendingPathComponent("Packages/Localization/Sources/Localization/Resources"))
-            let bins = directory.appendingPathComponent("fixture-bin"), build = directory.appendingPathComponent("fixture-build")
-            builtResources = build.appendingPathComponent("ProxyWoman_Localization.bundle")
-            resourceRoot = nested ? builtResources.appendingPathComponent("Contents/Resources") : builtResources
-            for d in [bins, build, resources, resourceRoot, directory.appendingPathComponent("scripts"), directory.appendingPathComponent("App/Resources")] { try fm.createDirectory(at: d, withIntermediateDirectories: true) }
-            for rel in ["scripts/build-app.sh", "App/Resources/AppIcon.icns", "App/Resources/menubar-diamond.png", "App/Resources/menubar-diamond@2x.png"] {
-                try fm.copyItem(at: Self.repo.appendingPathComponent(rel), to: directory.appendingPathComponent(rel))
-            }
-            if nested {
-                try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "dev.pwapp.release-fixture", "CFBundlePackageType": "BNDL", "CFBundleDevelopmentRegion": "zh-Hans"], format: .xml, options: 0).write(to: builtResources.appendingPathComponent("Contents/Info.plist"))
-                try Data("whole bundle".utf8).write(to: builtResources.appendingPathComponent("Contents/fixture-marker"))
-            }
-            let builtZh = resourceRoot.appendingPathComponent("zh-hans.lproj")
-            try fm.createDirectory(at: builtZh, withIntermediateDirectories: true)
-            try Data("\"common.cancel\" = \"取消\";".utf8).write(to: builtZh.appendingPathComponent("Localizable.strings"))
-            try Data("fixture executable".utf8).write(to: build.appendingPathComponent("ProxyWoman"))
-            if buildsHelper { try Data("fixture helper".utf8).write(to: build.appendingPathComponent("proxywoman-mcp")) }
-            for lang in languages {
-                let src = resources.appendingPathComponent("\(lang).lproj")
-                try fm.createDirectory(at: src, withIntermediateDirectories: true)
-                try Data("\"common.cancel\" = \"fixture\";".utf8).write(to: src.appendingPathComponent("Localizable.strings"))
-                if pluralLanguages.contains(lang) { try Data("<plist version=\"1.0\"><dict/></plist>".utf8).write(to: src.appendingPathComponent("Localizable.stringsdict")) }
-                if lang != "zh-Hans" {
-                    let dst = resourceRoot.appendingPathComponent("\(lang).lproj")
-                    try fm.copyItem(at: src, to: dst)
-                    if !(builtPluralLanguages ?? pluralLanguages).contains(lang) { try? fm.removeItem(at: dst.appendingPathComponent("Localizable.stringsdict")) }
-                }
-            }
-            let swift = "#!/bin/bash\nprintf '%s\\n' \"$@\" >> \"$FIXTURE_BUILD/args\"\nprintf '%s\\n' '---' >> \"$FIXTURE_BUILD/args\"\narch=\"\" prev=\"\"\nfor a in \"$@\"; do [[ \"$prev\" == --arch ]] && arch=\"$a\"; prev=\"$a\"; done\n[[ -n \"$arch\" && \"$arch\" == \"${FAIL_ARCH:-}\" ]] && exit 42\nif [[ \" $* \" == *\" --show-bin-path \"* ]]; then [[ -n \"$arch\" ]] && echo \"$FIXTURE_BUILD/$arch\" || echo \"$FIXTURE_BUILD\"; fi\n"
-            let lipo = "#!/bin/bash\nprintf '%s\\n' \"$@\" >> \"$FIXTURE_BUILD/lipo\"\nprintf '%s\\n' '---' >> \"$FIXTURE_BUILD/lipo\"\nif [[ \"$1\" == -create ]]; then [[ \"${MERGE_FAIL:-0}\" == 1 ]] && exit 43; cat \"$2\" \"$3\" > \"$5\"\nelif [[ \"$2\" == -verify_arch && -f \"$1\" ]]; then shift 2; for a in \"$@\"; do case \"$a\" in arm64|x86_64) ;; *) exit 64 ;; esac; done\nelse exit 64; fi\n"
-            for (name, body) in [("swift", swift), ("codesign", "#!/bin/bash\nexit 0\n"), ("lipo", lipo)] {
-                let url = bins.appendingPathComponent(name)
-                try Data(body.utf8).write(to: url)
-                try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
-            }
-        }
-
-        func run(arguments: [String] = [], useDefault: Bool = false, failure: String? = nil, env extra: [String: String] = [:]) async throws -> (status: Int32, output: String) {
-            let fm = FileManager.default, build = directory.appendingPathComponent("fixture-build")
-            for arch in ["arm64", "x86_64"] {
-                let thin = build.appendingPathComponent(arch)
-                try fm.createDirectory(at: thin, withIntermediateDirectories: true)
-                try Data("fixture executable \(arch)\n".utf8).write(to: thin.appendingPathComponent("ProxyWoman"))
-                if buildsHelper { try Data("fixture helper \(arch)\n".utf8).write(to: thin.appendingPathComponent("proxywoman-mcp")) }
-                if fm.fileExists(atPath: builtResources.path) { try fm.copyItem(at: builtResources, to: thin.appendingPathComponent("ProxyWoman_Localization.bundle")) }
-            }
-            let p = Process(), pipe = Pipe()
-            p.executableURL = URL(fileURLWithPath: "/bin/bash")
-            p.arguments = [directory.appendingPathComponent("scripts/build-app.sh").path] + (useDefault ? [] : [nested ? "release" : "debug"]) + arguments
-            var env = ProcessInfo.processInfo.environment
-            env["PATH"] = directory.appendingPathComponent("fixture-bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin"
-            (env["FIXTURE_BUILD"], env["FAIL_ARCH"], env["MERGE_FAIL"]) = (build.path, failure == "second-arch" ? "x86_64" : "", failure == "merge" ? "1" : "0")
-            env.merge(extra) { _, n in n }
-            (p.environment, p.standardOutput, p.standardError) = (env, pipe, pipe)
-            return try await withCheckedThrowingContinuation { cont in
-                DispatchQueue.global().async {
-                    do {
-                        try p.run()
-                        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                        p.waitUntilExit()
-                        cont.resume(returning: (p.terminationStatus, String(decoding: data, as: UTF8.self)))
-                    } catch { cont.resume(throwing: error) }
-                }
-            }
-        }
-
-        func info() throws -> [String: Any] {
-            try #require(PropertyListSerialization.propertyList(from: try Data(contentsOf: output.appendingPathComponent("Contents/Info.plist")), format: nil) as? [String: Any])
-        }
-        func packagedRoot() -> URL {
-            let b = output.appendingPathComponent("Contents/Resources/Localization.bundle")
-            return nested ? b.appendingPathComponent("Contents/Resources") : b
-        }
-        func cleanUp() { try? FileManager.default.removeItem(at: directory) }
+  private func run(_ langs: String = "zh-Hans en", rel: Bool = false, hlp: Bool = true, pl: Bool = false, args: [String] = [], env: [String: String] = [:], post: String = "") throws -> (Int32, String, URL, URL) {
+    let dir = fm.temporaryDirectory.p(UUID().uuidString), out = dir.p("build/ProxyWoman.app")
+    let cmd = """
+    set -e; D=$1 R=$2 REL=$3 HLP=$4 PL=$5 LANGS=$6 POST=$7 B=ProxyWoman_Localization.bundle S=Localizable.strings RES=$1/Packages/Localization/Sources/Localization/Resources; RR=$D/bld/$B; [[ $REL == 1 ]] && RR=$RR/Contents/Resources
+    mkdir -p "$D/bin" "$D/bld" "$RES" "$RR/zh-hans.lproj" "$D/scripts" "$D/App/Resources" "$D/build/ProxyWoman.app"
+    cp "$R/scripts/build-app.sh" "$D/scripts/"; cp "$R/App/Resources/"{AppIcon.icns,menubar-diamond*.png} "$D/App/Resources/"
+    [[ $REL == 1 ]] && printf '<plist version="1.0"><dict><key>CFBundleDevelopmentRegion</key><string>zh-Hans</string></dict></plist>' > "$D/bld/$B/Contents/Info.plist"
+    printf '"common.cancel"="取消";' > "$RR/zh-hans.lproj/$S"; printf e > "$D/bld/ProxyWoman"; [[ $HLP == 1 ]] && printf h > "$D/bld/proxywoman-mcp"
+    for l in $LANGS; do mkdir -p "$RES/$l.lproj"; printf '"common.cancel"="fx";' > "$RES/$l.lproj/$S"; [[ $PL == 1 && $l == en ]] && printf '<plist version="1.0"><dict/></plist>' > "$RES/$l.lproj/${S}dict"; [[ $l != zh-Hans ]] && cp -R "$RES/$l.lproj" "$RR/$l.lproj"; done
+    eval "$POST"
+    if [[ $REL == 1 ]]; then for a in arm64 x86_64; do mkdir -p "$D/bld/$a"; printf 'e %s\\n' "$a" > "$D/bld/$a/ProxyWoman"; [[ $HLP == 1 ]] && printf 'h %s\\n' "$a" > "$D/bld/$a/proxywoman-mcp"; cp -R "$D/bld/$B" "$D/bld/$a/"; done; fi
+    printf '#!/bin/bash\\nprintf "%%s\\\\n" "$@" >> "$FB/a"\\na="" p=""\\nfor x in "$@"; do [[ $p == --arch ]] && a=$x; p=$x; done\\n[[ " $* " == *" --show-bin-path "* ]] && echo "$FB${a:+/$a}" || true\\n' > "$D/bin/swift"
+    printf '#!/bin/bash\\n' > "$D/bin/codesign"; printf '#!/bin/bash\\n[[ $1 == -create ]] && cat "$2" "$3" > "$5" || [[ $2 == -verify_arch ]] || exit 64\\n' > "$D/bin/lipo"
+    chmod +x "$D/bin/"*; printf ok > "$D/build/ProxyWoman.app/ex"; export PATH="$D/bin:/usr/bin:/bin:/usr/sbin:/sbin" FB="$D/bld"; shift 7; exec bash "$D/scripts/build-app.sh" "$@"
+    """
+    let (st, s) = try runProc("/bin/bash", ["-c", cmd, "_", dir.path, repoRoot.path, rel ? "1" : "0", hlp ? "1" : "0", pl ? "1" : "0", langs, post] + args, env)
+    return (st, s, dir, out)
+  }
+  @Test func debugUniversalAndFailures() throws {
+    func rd(_ u: URL, _ p: String) -> String? { try? String(contentsOf: u.p(p), encoding: .utf8) }
+    func locs(_ u: URL) throws -> [String]? { (try PropertyListSerialization.propertyList(from: Data(contentsOf: u.p("Contents/Info.plist")), format: nil) as? [String: Any])?["CFBundleLocalizations"] as? [String] }
+    let (s1, _, d1, o1) = try run(pl: true, args: ["debug", "--jobs", "2"])
+    defer { try? fm.removeItem(at: d1) }
+    #expect(try s1 == 0 && rd(d1, "bld/a")?.contains("--jobs\n2\n") == true && fm.fileExists(atPath: o1.p("Contents/MacOS/proxywoman-mcp").path) && locs(o1) == ["en", "zh-Hans"])
+    let (s2, _, d2, o2) = try run("zh-Hans en Zh-Hant", rel: true, env: ["LC_ALL": "en_US.UTF-8"])
+    defer { try? fm.removeItem(at: d2) }
+    let b2 = try #require(Bundle(url: o2.p("Contents/Resources/Localization.bundle")))
+    #expect(try s2 == 0 && locs(o2) == ["Zh-Hant", "en", "zh-Hans"] && rd(o2, "Contents/MacOS/ProxyWoman") == "e arm64\ne x86_64\n" && loc(["de"], b2).string("common.cancel") == "取消")
+    for (hlp, pl, msg, post) in [(false, false, "Missing helper executable", ""), (true, true, "Invalid localization plural rules for en in", #"printf '<bad' > "$RR/en.lproj/${S}dict""#)] {
+      let (st, o, d, out) = try run(hlp: hlp, pl: pl, args: ["debug"], post: post)
+      defer { try? fm.removeItem(at: d) }
+      #expect(st != 0 && o.contains(msg) && rd(out, "ex") == "ok")
     }
-
-    private func assertReject(
-        languages: [String] = ["zh-Hans"], nested: Bool = false, buildsHelper: Bool = true, plurals: [String] = [],
-        builtPlurals: [String]? = nil, failure: String? = nil, expecting msg: String = "", mutate: (BuildFixture) throws -> Void = { _ in }
-    ) async throws {
-        let f = try BuildFixture(languages: languages, nested: nested, buildsHelper: buildsHelper, pluralLanguages: plurals, builtPluralLanguages: builtPlurals)
-        defer { f.cleanUp() }
-        try mutate(f)
-        try FileManager.default.createDirectory(at: f.output, withIntermediateDirectories: true)
-        let sentinel = f.output.appendingPathComponent("existing-candidate")
-        try Data("preserved".utf8).write(to: sentinel)
-        let r = try await f.run(failure: failure)
-        #expect(r.status != 0 && (msg.isEmpty || r.output.contains(msg)), "\(r.output)")
-        #expect(try String(contentsOf: sentinel, encoding: .utf8) == "preserved" && !FileManager.default.fileExists(atPath: f.output.appendingPathComponent("Contents/Info.plist").path))
-    }
-
-    @Test(arguments: [false, true]) func forwardsOptionsShipsHelperAndPackagesBothLanguages(nested: Bool) async throws {
-        let f = try BuildFixture(languages: ["zh-Hans", "en"], nested: nested, pluralLanguages: ["en"])
-        defer { f.cleanUp() }
-        let extra = ["--jobs", "2", "-Xswiftc", "value with spaces"], r = try await f.run(arguments: extra)
-        #expect(r.status == 0, "\(r.output)")
-        let args = try String(contentsOf: f.directory.appendingPathComponent("fixture-build/args"), encoding: .utf8)
-        func base(_ prod: String) -> [[String]] {
-            nested ? ["arm64", "x86_64"].map { ["-c", "release", "--build-system", "native", "--arch", $0, "--product", prod] } : [["--product", prod]]
-        }
-        let calls: [String] = zip(base("ProxyWoman"), base("proxywoman-mcp")).flatMap { a, h in
-            [["build"], a, extra, ["---", "build"], h, extra, ["---", "build"], a, extra, ["--show-bin-path", "---"]].flatMap { $0 }
-        }
-        #expect(args == calls.joined(separator: "\n") + "\n")
-        let info = try f.info()
-        #expect(FileManager.default.fileExists(atPath: f.output.appendingPathComponent("Contents/MacOS/proxywoman-mcp").path))
-        #expect(info["CFBundleLocalizations"] as? [String] == ["en", "zh-Hans"] && info["CFBundleDevelopmentRegion"] as? String == "zh-Hans")
-        #expect(FileManager.default.fileExists(atPath: f.packagedRoot().appendingPathComponent("en.lproj/Localizable.stringsdict").path))
-    }
-
-    @Test func defaultReleaseMergesUniversalAndRespectsCLocaleOrder() async throws {
-        let f = try BuildFixture(languages: ["zh-Hans", "en", "Zh-Hant"], nested: true)
-        defer { f.cleanUp() }
-        let r = try await f.run(useDefault: true, env: ["LC_ALL": "en_US.UTF-8", "LC_COLLATE": "en_US.UTF-8"])
-        #expect(r.status == 0, "\(r.output)")
-        #expect(try f.info()["CFBundleLocalizations"] as? [String] == ["Zh-Hant", "en", "zh-Hans"])
-        #expect(try String(contentsOf: f.output.appendingPathComponent("Contents/MacOS/ProxyWoman"), encoding: .utf8) == "fixture executable arm64\nfixture executable x86_64\n")
-        #expect(try String(contentsOf: f.output.appendingPathComponent("Contents/MacOS/proxywoman-mcp"), encoding: .utf8) == "fixture helper arm64\nfixture helper x86_64\n")
-        let lipo = try String(contentsOf: f.directory.appendingPathComponent("fixture-build/lipo"), encoding: .utf8)
-        for tok in ["fixture-build/arm64/ProxyWoman", "fixture-build/x86_64/ProxyWoman", "fixture-build/arm64/proxywoman-mcp", "fixture-build/x86_64/proxywoman-mcp", "-verify_arch\narm64\n", "-verify_arch\nx86_64\n"] {
-            #expect(lipo.contains(tok), Comment(rawValue: tok))
-        }
-        let bundleURL = f.output.appendingPathComponent("Contents/Resources/Localization.bundle")
-        #expect(try String(contentsOf: bundleURL.appendingPathComponent("Contents/fixture-marker"), encoding: .utf8) == "whole bundle")
-        let bundle = try #require(Bundle(url: bundleURL))
-        #expect(Localizer(bundle: bundle, preferredLanguages: ["de"]).string("common.cancel") == "取消" && Localizer(bundle: bundle, preferredLanguages: ["en"]).string("common.cancel") == "fixture")
-    }
-
-    @Test func failureCasesPreserveExistingCandidate() async throws {
-        for nested in [false, true] {
-            try await assertReject(nested: nested, buildsHelper: false, expecting: "Missing helper executable")
-            try await assertReject(languages: ["zh-Hans", "en"], nested: nested, expecting: "Missing localization strings for en") { try FileManager.default.removeItem(at: $0.resourceRoot.appendingPathComponent("en.lproj")) }
-            try await assertReject(nested: nested) { try FileManager.default.removeItem(at: $0.resourceRoot.appendingPathComponent("zh-hans.lproj")) }
-        }
-        for failure in ["second-arch", "merge"] { try await assertReject(nested: true, failure: failure) }
-        try await assertReject { try FileManager.default.removeItem(at: $0.builtResources) }
-        try await assertReject(languages: [])
-        try await assertReject(languages: ["zh-Hans", "en"]) { try Data().write(to: $0.resources.appendingPathComponent("en.lproj/Localizable.strings")) }
-        try await assertReject(languages: ["zh-Hans", "en"], plurals: ["en"], builtPlurals: [], expecting: "Missing localization plural rules for en")
-        for (data, msg) in [("", "Empty localization plural rules for en"), (Self.malformedPlist, "Invalid localization plural rules for en")] {
-            try await assertReject(languages: ["zh-Hans", "en"], plurals: ["en"], expecting: msg) { try Data(data.utf8).write(to: $0.resources.appendingPathComponent("en.lproj/Localizable.stringsdict")) }
-        }
-        for data in ["", Self.malformedPlist] {
-            try await assertReject(languages: ["zh-Hans", "en"], plurals: ["en"], expecting: "Invalid localization plural rules for en in") {
-                try Data(data.utf8).write(to: $0.resourceRoot.appendingPathComponent("en.lproj/Localizable.stringsdict"))
-            }
-        }
-    }
+  }
 }

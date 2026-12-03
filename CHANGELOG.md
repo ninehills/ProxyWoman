@@ -1,26 +1,14 @@
-# Changelog
-
-Downloads: [GitHub Releases](https://github.com/ninehills/ProxyWoman/releases). 中文版：[CHANGELOG.zh-CN.md](CHANGELOG.zh-CN.md).
-
+# Changelog — [Releases](https://github.com/ninehills/ProxyWoman/releases) · [中文](CHANGELOG.zh-CN.md)
 ## [0.1.4] - 2026-12-02
-- **Stream replacement (JSON field reassembly)**: Block until SSE/NDJSON streams finish, extract and join text by JSON path (`.`, `[]`/`[*]`, `[0]`), apply regex replacement, and patch original frame byte ranges in place.
-
+- **Stream replacement (JSON path)**: Buffer SSE/NDJSON, join text by JSON path (`.`, `[]`/`[*]`, `[0]`), regex-replace, and patch frames in place.
 ## [0.1.3] - 2026-10-29
-- **JWT preview**: Local read-only decoding of JWTs in headers, cookies, and URL parameters with timestamps/expiry.
-- **Open HAR / Session (`⌘O`)**: Import HAR 1.2 files from ProxyWoman, Chrome/Safari DevTools, Charles, and Proxyman.
-- **iOS Simulator CA install**: One-click root CA install into all booted simulators (`xcrun simctl keychain`).
-- **Fixed**: Return upstream early-rejection responses during uploads instead of 502; show inactive warning when a rule's parent group is disabled.
-
+- **JWT preview**, **Open HAR 1.2 (`⌘O`)**, **iOS Simulator CA**; fixed early upload rejection & disabled-group warning.
 ## [0.1.2] - 2026-10-29
-- **Fixed**: Request bodies >64 KB before upstream connect no longer fail with buffer-limit error; scrollable Advanced Proxy Settings sheet; clearer disabled reason when root CA is trusted; aligned MCP/HAR app version and open-source link in Privacy.
-
+- **Fixed**: >64 KB pre-connect bodies; scrollable Advanced Proxy sheet; trusted-CA hint; unified MCP/HAR version & Privacy link.
 ## [0.1.1] - 2026-10-29
-- **LAN / mobile capture** (`http://proxywoman.cert` + QR), **Upstream proxy** (auto/manual/direct), **Bypass Proxy Settings** with restore, and **Regenerate root CA**.
-- **Fixed**: Built-in template localization and duplicate Settings menu item.
-
+- **LAN capture** (`http://proxywoman.cert` + QR), **Upstream proxy**, **Bypass hosts**, **Regenerate CA**; fixed template l10n & duplicate menu.
 ## [0.1.0] - 2026-10-26
-- Initial public release: HTTP/1.1, HTTP/2, HTTPS MITM, WebSocket, Rules/Map Local/Mock, Breakpoints, Compose/Repeat, cURL/HAR export, safe system proxy with upstream chaining, built-in MCP server, and English/Chinese UI.
-
+- Initial release: HTTP/1.1, HTTP/2, HTTPS MITM, WebSocket, Rules/Map Local/Mock, Breakpoints, Compose/Repeat, cURL/HAR, proxy recovery/chaining, MCP, EN/ZH.
 [0.1.4]: https://github.com/ninehills/ProxyWoman/releases/tag/v0.1.4
 [0.1.3]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.3
 [0.1.2]: https://github.com/gzldc/ProxyWoman/releases/tag/v0.1.2

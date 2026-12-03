@@ -1,150 +1,108 @@
-@testable import ProxyWomanCore
 import Foundation
 import MCPWire
-import os
+@testable import ProxyWomanCore
 import Testing
 
+private typealias US = UnixSocket
+private typealias SF = MCPSocketServer.StartFailure
+
 @Suite(.serialized) struct MCPSocketAndSecurityTests {
-    private func makeTempDir() throws -> URL {
-        let dir = URL(fileURLWithPath: "/tmp/pw-s-\(UUID().uuidString.prefix(8))")
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        return dir
+  @Test func socketHardeningEndToEndAndBoundaries() throws {
+    func tmp() throws -> URL {
+      let u = URL(fileURLWithPath: "/tmp/pw-\(UUID().uuidString.prefix(6))")
+      try fm.createDirectory(at: u, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      return u
     }
-
-    private func makeServer(dir: URL, creates: Bool = true, configure: (inout MCPSocketServer.Configuration) -> Void = { _ in }, peerCheck: @escaping @Sendable (Int32) -> Bool = MCPSocketServer.peerIsCurrentUser, makeToken: @escaping @Sendable () throws -> String = MCPToken.generate, session: @escaping @Sendable () -> MCPSession) -> MCPSocketServer {
-        var cfg = MCPSocketServer.Configuration(directory: dir, createsDirectory: creates)
-        configure(&cfg)
-        return MCPSocketServer(configuration: cfg, makeSession: session, peerCheck: peerCheck, makeToken: makeToken)
+    func srv(_ u: URL, cr: Bool = true, to: Duration = .seconds(3), peer: (@Sendable (Int32) -> Bool)? = nil, tok: (@Sendable () throws -> String)? = nil, _ sess: @escaping @Sendable () -> MCPSession) -> MCPSocketServer {
+      .init(configuration: .init(directory: u, createsDirectory: cr, maxConnections: 2, helloTimeout: to), makeSession: sess, peerCheck: peer ?? MCPSocketServer.peerIsCurrentUser, makeToken: tok ?? MCPToken.generate)
     }
+    func rl(_ fd: Int32, _ m: Int = 256, _ ms: UInt64 = 1500) -> Result<(line: Data, leftover: Data), US.LineReadError> { US.readTimedLine(fd: fd, maxLineBytes: m, deadlineUptimeNs: DispatchTime.now().uptimeNanoseconds + ms * 1_000_000) }
+    let dir = try tmp(), empty = MCPToolRunner(tools: [], policy: MCPPolicyProvider(mkCfg()), audit: MCPAuditLog()), mk: @Sendable () -> MCPSession = { MCPSession(runner: empty, app: tApp) }
+    defer { try? fm.removeItem(at: dir) }
+    let hi: (String, String) -> Data = { MCPHello(token: $0, client: "t", protocolVersion: 1).line() + d("\n" + $1) }
+    let eof: (Int32) -> Bool = { if case .failure(.eof) = rl($0, 128) { true } else { false } }
+    #expect(throws: SF.pathTooLong) { try srv(URL(fileURLWithPath: "/tmp/" + String(repeating: "a", count: 100)), mk).start() }
+    chmod(dir.path, 0o770)
+    let sym = dir.p("sym")
+    try fm.createSymbolicLink(at: sym, withDestinationURL: dir)
+    for (u, cr) in [(dir.p("m"), false), (dir, false), (sym, true)] { #expect(throws: SF.directoryUnsafe) { try srv(u, cr: cr, mk).start() } }
+    chmod(dir.path, 0o755)
+    let stale = dir.p(".\(MCPPaths.handshakeFileName).old.tmp"), um0 = MCPSocketServer.currentUmask(), s1 = srv(dir, cr: false, to: .milliseconds(250), mk)
+    try d("s").write(to: stale)
+    try s1.start()
+    defer { s1.stop() }
+    #expect(s1.isRunning && MCPSocketServer.currentUmask() == um0 && !fm.fileExists(atPath: stale.path))
+    #expect(throws: SF.alreadyRunning) { try srv(dir, cr: false, mk).start() }
+    let sp = MCPPaths.socketURL(in: dir).path, bad = try US.connect(path: sp), slow = try US.connect(path: sp)
+    _ = US.writeAll(bad, d("bad\n"))
+    #expect(eof(bad) && eof(slow))
+    [bad, slow].forEach { close($0) }
+    let good = try US.connect(path: sp)
+    defer { close(good) }
+    #expect(US.writeAll(good, hi(s1.token, "") + jr(#""id":1,"method":"ping""#) + d("\n")))
+    if case .success(let a) = rl(good) {
+      #expect(a.line == d(#"{"ok":true}"#))
+      if a.leftover.isEmpty, case .success(let p) = rl(good) { #expect((try? JV.parse(p.line))?["result"] == [:]) }
+    } else { Issue.record("ack") }
 
-    @Test func socketServerSecurityHardeningAndLifecycle() throws {
-        let dir = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let app = MCPAppInfo(name: "ProxyWoman", version: "1.0")
-        let runner = MCPToolRunner(tools: [], policy: MCPPolicyProvider(makeMCPSettings()), audit: MCPAuditLog())
-        let makeSess: @Sendable () -> MCPSession = { MCPSession(runner: runner, app: app) }
+    let bpD = try tmp(), tfD = try tmp(), bp = srv(bpD, peer: { _ in false }, mk), tf = srv(tfD, tok: { throw MCPToken.Failure.randomSourceUnavailable(-1) }, mk)
+    defer { [bpD, tfD].forEach { try? fm.removeItem(at: $0) } }
+    try bp.start()
+    let c = try US.connect(path: MCPPaths.socketURL(in: bpD).path)
+    _ = US.writeAll(c, hi(bp.token, ""))
+    #expect(eof(c) && !MCPSocketServer.peerIsCurrentUser(-1))
+    close(c)
+    bp.stop()
+    #expect(throws: SF.tokenFailed) { try tf.start() }
 
-        #expect(throws: MCPSocketServer.StartFailure.pathTooLong) { try makeServer(dir: URL(fileURLWithPath: "/tmp/" + String(repeating: "a", count: 100)), session: makeSess).start() }
-        #expect(throws: MCPSocketServer.StartFailure.directoryUnsafe) { try makeServer(dir: dir.appendingPathComponent("missing"), creates: false, session: makeSess).start() }
-        chmod(dir.path, 0o770)
-        #expect(throws: MCPSocketServer.StartFailure.directoryUnsafe) { try makeServer(dir: dir, creates: false, session: makeSess).start() }
-        let sym = dir.appendingPathComponent("sym")
-        try FileManager.default.createSymbolicLink(at: sym, withDestinationURL: dir)
-        #expect(throws: MCPSocketServer.StartFailure.directoryUnsafe) { try makeServer(dir: sym, creates: true, session: makeSess).start() }
-        chmod(dir.path, 0o755)
-
-        let stale = dir.appendingPathComponent(".\(MCPPaths.handshakeFileName).old.tmp")
-        try Data("stale".utf8).write(to: stale)
-        let umaskBefore = MCPSocketServer.currentUmask()
-        let srv = makeServer(dir: dir, creates: false, configure: {
-            $0.maxConnections = 2
-            $0.helloTimeout = .milliseconds(250)
-        }, session: makeSess)
-        try srv.start()
-        defer { srv.stop() }
-        #expect(srv.isRunning && MCPSocketServer.currentUmask() == umaskBefore && !FileManager.default.fileExists(atPath: stale.path))
-        #expect(throws: MCPSocketServer.StartFailure.alreadyRunning) { try makeServer(dir: dir, creates: false, session: makeSess).start() }
-
-        let sockPath = MCPPaths.socketURL(in: dir).path, dl = { DispatchTime.now().uptimeNanoseconds + 1_500_000_000 }
-        func isEOF(_ fd: Int32) -> Bool {
-            if case .failure(.eof) = UnixSocket.readTimedLine(fd: fd, maxLineBytes: 128, deadlineUptimeNs: dl()) { true } else { false }
-        }
-        let badHello = try UnixSocket.connect(path: sockPath)
-        _ = UnixSocket.writeAll(badHello, Data("garbage\n".utf8))
-        let slow = try UnixSocket.connect(path: sockPath)
-        #expect(isEOF(badHello) && isEOF(slow))
-        for fd in [badHello, slow] { close(fd) }
-
-        let good = try UnixSocket.connect(path: sockPath)
-        defer { close(good) }
-        #expect(UnixSocket.writeAll(good, MCPHello(token: srv.token, client: "t", protocolVersion: 1).line() + Data("\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".utf8)))
-        if case .success(let ack) = UnixSocket.readTimedLine(fd: good, maxLineBytes: 256, deadlineUptimeNs: dl()) {
-            #expect(ack.line == Data(#"{"ok":true}"#.utf8))
-            if ack.leftover.isEmpty, case .success(let p) = UnixSocket.readTimedLine(fd: good, maxLineBytes: 256, deadlineUptimeNs: dl()) {
-                #expect((try? JSONValue.parse(p.line))?["result"] == [:])
-            }
-        } else { Issue.record("Expected hello ack") }
-
-        let badPeer = makeServer(dir: try makeTempDir(), peerCheck: { _ in false }, session: makeSess)
-        try badPeer.start()
-        defer {
-            badPeer.stop()
-            try? FileManager.default.removeItem(at: badPeer.configuration.directory)
-        }
-        let c = try UnixSocket.connect(path: MCPPaths.socketURL(in: badPeer.configuration.directory).path)
-        _ = UnixSocket.writeAll(c, MCPHello(token: badPeer.token, client: "t", protocolVersion: 1).line() + Data([0x0A]))
-        #expect(isEOF(c) && !MCPSocketServer.peerIsCurrentUser(-1))
-        close(c)
-
-        let tokenFail = makeServer(dir: try makeTempDir(), makeToken: { throw MCPToken.Failure.randomSourceUnavailable(-1) }, session: makeSess)
-        defer { try? FileManager.default.removeItem(at: tokenFail.configuration.directory) }
-        #expect(throws: MCPSocketServer.StartFailure.tokenFailed) { try tokenFail.start() }
-        #expect(!FileManager.default.fileExists(atPath: MCPPaths.socketURL(in: tokenFail.configuration.directory).path))
+    let e2e = try tmp(), store = mkStore(), pol = MCPPolicyProvider(mkCfg())
+    let fid = store.addF("GET", "/a?token=E_SEC", rh: [hf("Authorization", "Bearer E_AUTH")], sh: jH, sb: d(#"{"api_key":"E_BODY","ok":true}"#))
+    let rn = mkRun(store, FakeEnv(), pol), s2 = srv(e2e) { MCPSession(runner: rn, app: tApp) }
+    try s2.start()
+    var ip: [Int32] = [0, 0], op: [Int32] = [0, 0]
+    precondition(pipe(&ip) == 0 && pipe(&op) == 0)
+    let done = DispatchSemaphore(value: 0), relay = StdioRelay(handshakeURL: MCPPaths.handshakeURL(in: e2e), input: ip[0], output: op[1], log: { _ in }, drainTimeoutMilliseconds: 1000)
+    Thread {
+      _ = relay.run()
+      done.signal()
+    }.start()
+    defer {
+      close(ip[1])
+      _ = done.wait(timeout: .now() + 5)
+      [ip[0], op[1], op[0]].forEach { close($0) }
+      s2.stop()
+      try? fm.removeItem(at: e2e)
     }
-
-    @Test func endToEndRelayToSocketServerAndRedaction() throws {
-        let dir = try makeTempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let store = makeTestStore(), policy = MCPPolicyProvider(makeMCPSettings()), app = MCPAppInfo(name: "ProxyWoman", version: "1.0")
-        let flowID = store.addTestFlow(path: "/api?token=E2E_SECRET", reqHeaders: [HeaderField(name: "Authorization", value: "Bearer E2E_AUTH")], resHeaders: [HeaderField(name: "Content-Type", value: "application/json")], resBody: Data(#"{"api_key":"E2E_BODY","ok":true}"#.utf8))
-        let runner = MCPToolRunner(tools: MCPToolSet.make(app: app, store: store, status: StubStatus(value: MCPAppStatus(recording: true, listeningPort: 9090, rulesCount: 0, enabledRulesCount: 0, globalRulesSwitchOn: true)), rules: FakeRules(), recording: FakeRecording()), policy: policy, audit: MCPAuditLog())
-        let server = MCPSocketServer(configuration: MCPSocketServer.Configuration(directory: dir, createsDirectory: true), makeSession: { MCPSession(runner: runner, app: app) })
-        try server.start()
-        defer { server.stop() }
-
-        var inP: [Int32] = [0, 0], outP: [Int32] = [0, 0]
-        precondition(pipe(&inP) == 0 && pipe(&outP) == 0)
-        let done = DispatchSemaphore(value: 0)
-        let relay = StdioRelay(handshakeURL: MCPPaths.handshakeURL(in: dir), input: inP[0], output: outP[1], log: { _ in }, drainTimeoutMilliseconds: 1000)
-        Thread {
-            _ = relay.run()
-            done.signal()
-        }.start()
-        defer {
-            close(inP[1])
-            _ = done.wait(timeout: .now() + 5)
-            for fd in [inP[0], outP[1], outP[0]] { close(fd) }
-        }
-        func call(_ id: Int, _ method: String, _ params: JSONValue? = nil) throws -> (JSONValue, String) {
-            var msg: [String: JSONValue] = ["jsonrpc": "2.0", "id": .int(id), "method": .string(method)]
-            if let params { msg["params"] = params }
-            _ = UnixSocket.writeAll(inP[1], try JSONValue.object(msg).encoded() + Data([0x0A]))
-            let r = UnixSocket.readTimedLine(fd: outP[0], maxLineBytes: 2_000_000, deadlineUptimeNs: DispatchTime.now().uptimeNanoseconds + 5_000_000_000)
-            guard case .success(let p) = r else { throw MCPToolError(code: "io", message: "\(r)") }
-            return (try JSONValue.parse(p.line), String(decoding: p.line, as: UTF8.self))
-        }
-        #expect(try call(1, "initialize", ["protocolVersion": "2025-11-25"]).0["result"]?["serverInfo"]?["name"] == "proxywoman")
-        #expect(try call(2, "tools/list").0["result"]?["tools"]?.arrayValue?.count == 11)
-        for (i, pair) in [("list_flows", JSONValue.object([:])), ("get_flow", ["id": .int(flowID)]), ("export_flow_curl", ["id": .int(flowID)]), ("export_har", ["include_bodies": true])].enumerated() {
-            let (_, line) = try call(10 + i, "tools/call", ["name": .string(pair.0), "arguments": pair.1])
-            for secret in ["E2E_SECRET", "E2E_AUTH", "E2E_BODY"] { #expect(!line.contains(secret), "\(pair.0) leaked \(secret)") }
-        }
-        #expect(try call(20, "tools/call", ["name": "set_recording", "arguments": ["enabled": false]]).0["result"]?["isError"] == true)
-        policy.update(makeMCPSettings([.setRecording]))
-        #expect(try call(21, "tools/call", ["name": "set_recording", "arguments": ["enabled": false]]).0["result"]?["isError"] == false)
+    func call(_ id: Int, _ m: String, _ p: JV? = nil) throws -> (JV, String) {
+      let msg: JObj = ["jsonrpc": "2.0", "id": .int(id), "method": .string(m), "params": p].compactMapValues { $0 }
+      _ = US.writeAll(ip[1], try JV.object(msg).encoded() + d("\n"))
+      guard case .success(let r) = rl(op[0], 2_000_000, 5000) else { throw MCPToolError(code: "io", message: "io") }
+      return (try JV.parse(r.line), String(decoding: r.line, as: UTF8.self))
     }
-
-    @Test func sourceImportAndStoreBoundaryInvariants() throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let forbiddenImports = ["ProxyCore", "CertKit", "SystemProxy", "NIO"], wireAllowed: Set<String> = ["Foundation", "Darwin", "MCPWire", "os", "Security"]
-        let forbiddenWords = ["AF_INET", "INADDR", "Process(", "posix_spawn", "NSTask", "networksetup", "SecTrust"]
-        let importRe = try NSRegularExpression(pattern: #"^\s*(?:@testable\s+|public\s+|internal\s+|package\s+|private\s+)?import\s+(?:(?:struct|class|enum|protocol|func|var|let|typealias)\s+)?([A-Za-z_][A-Za-z0-9_]*)"#, options: .anchorsMatchLines)
-        func swiftFiles(_ rel: String) throws -> [(path: String, text: String)] {
-            let dir = root.appendingPathComponent(rel)
-            guard let e = FileManager.default.enumerator(atPath: dir.path) else { return [] }
-            return try e.compactMap { $0 as? String }.filter { $0.hasSuffix(".swift") }.sorted().map { ("\(rel)/\($0)", try String(contentsOf: dir.appendingPathComponent($0), encoding: .utf8)) }
-        }
-        func imports(_ t: String) -> [String] { importRe.matches(in: t, range: NSRange(t.startIndex..., in: t)).map { (t as NSString).substring(with: $0.range(at: 1)) } }
-        for (target, files) in try ["Packages/MCPWire/Sources", "Packages/MCPHelper/Sources", "Sources/ProxyWomanCore/MCPKit"].map({ ($0, try swiftFiles($0)) }) {
-            #expect(!files.isEmpty)
-            for f in files {
-                for m in imports(f.text) { #expect(!forbiddenImports.contains(where: m.hasPrefix) && (target == "Sources/ProxyWomanCore/MCPKit" || wireAllowed.contains(m)), "\(f.path) imports \(m)") }
-                for w in forbiddenWords { #expect(!f.text.contains(w), "\(f.path) contains \(w)") }
-                if target == "Sources/ProxyWomanCore/MCPKit" { #expect(f.text.range(of: #"\b(store|flows)\.flow(s)?\b"#, options: .regularExpression) == nil, "\(f.path)") }
-            }
-        }
-        for f in try swiftFiles("Sources/ProxyWomanCore/AppCore") {
-            for m in imports(f.text) { #expect(!forbiddenImports.contains(where: m.hasPrefix), "\(f.path) imports \(m)") }
-        }
+    func tc(_ id: Int, _ n: String, _ a: JV) throws -> (JV, String) { try call(id, "tools/call", ["name": .string(n), "arguments": a]) }
+    #expect(try call(1, "initialize", ["protocolVersion": "2025-11-25"]).0["result"]?["serverInfo"]?["name"] == "proxywoman" && call(2, "tools/list").0["result"]?["tools"]?.a?.count == 11)
+    for (i, (n, a)) in [("list_flows", JV.object([:])), ("get_flow", ["id": .int(fid)]), ("export_flow_curl", ["id": .int(fid)]), ("export_har", ["include_bodies": true])].enumerated() {
+      let (_, line) = try tc(10 + i, n, a)
+      #expect(["E_SEC", "E_AUTH", "E_BODY"].allSatisfy { !line.contains($0) })
     }
+    let sr: JV = ["enabled": false]
+    #expect(try tc(20, "set_recording", sr).0["result"]?["isError"] == true)
+    pol.update(mkCfg([.setRecording]))
+    #expect(try tc(21, "set_recording", sr).0["result"]?["isError"] == false)
+
+    let root = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { u, _ in u.deletingLastPathComponent() }
+    let forbid = ["ProxyCore", "CertKit", "SystemProxy", "NIO"], wireOK: Set<String> = ["Foundation", "Darwin", "MCPWire", "os", "Security"]
+    let badW = ["AF_INET", "INADDR", "Process(", "posix_spawn", "NSTask", "networksetup", "SecTrust"]
+    let impRe = /(?m)^[ \t]*(?:(?:@testable|public|internal|package|private)[ \t]+)?import[ \t]+(?:[a-z]+[ \t]+)?([A-Za-z_]\w*)/
+    for tgt in ["Packages/MCPWire/Sources", "Packages/MCPHelper/Sources", "Sources/ProxyWomanCore/MCPKit", "Sources/ProxyWomanCore/AppCore"] {
+      let u = root.p(tgt), list = (fm.enumerator(atPath: u.path)?.compactMap { $0 as? String } ?? []).filter { $0.hasSuffix(".swift") }
+      #expect(!list.isEmpty)
+      for rel in list {
+        let t = try String(contentsOf: u.p(rel), encoding: .utf8)
+        for m in t.matches(of: impRe).map({ String($0.output.1) }) { #expect(!forbid.contains(where: m.hasPrefix) && (tgt.hasPrefix("Sources/") || wireOK.contains(m))) }
+        if !tgt.hasSuffix("AppCore") { #expect(badW.allSatisfy { !t.contains($0) }) }
+        if tgt.hasSuffix("MCPKit") { #expect(!t.contains(/\b(store|flows)\.flow(s)?\b/)) }
+      }
+    }
+  }
 }
