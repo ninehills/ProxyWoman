@@ -66,9 +66,9 @@ func waitDrain<S: Sendable>(_ lock: PLock<S>, _ check: @Sendable (inout S, Waite
   await withCheckedContinuation { c in if lock.withLock({ check(&$0, c) }) { c.resume() } }
 }
 extension OSAllocatedUnfairLock where State: Sendable {
-  func swap(_ v: State) -> State { withLock {
-    defer { $0 = v }
-    return $0
+  func swap(_ v: State) -> State { withLock { s in
+    defer { s = v }
+    return s
   } }
 }
 extension Optional { mutating func pop() -> Wrapped? {

@@ -209,9 +209,9 @@ final class OwnedFileLease: Sendable {
     }) { finish() }
   }
   private func finish() {
-    guard st.withLock({
-      defer { $0.closed = true }
-      return !$0.closed
+    guard st.withLock({ s in
+      defer { s.closed = true }
+      return !s.closed
     }) else { return }
     close(fd)
     onRel()
