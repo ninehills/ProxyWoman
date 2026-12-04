@@ -1,678 +1,420 @@
 import Foundation
 
-public struct FlowOriginals: Sendable {
-    public struct Body: Sendable {
-        public var slice: HTTPBodySlice?
-        public var legacy: BodyRef?
-        public var state: HTTPBodyState
-        public var legacyTruncated: Bool
-
-        public init(slice: HTTPBodySlice? = nil, legacy: BodyRef? = nil, state: HTTPBodyState = .complete, legacyTruncated: Bool = false) {
-            (self.slice, self.legacy, self.state, self.legacyTruncated) = (slice, legacy, state, legacyTruncated)
-        }
-
-        public var size: Int { slice?.count ?? legacy?.size ?? 0 }
-
-        public func load(maxBytes: Int) throws -> Data {
-            if let slice { return try slice.load(maxBytes: maxBytes).data }
-            return try legacy?.load(maxBytes: maxBytes).data ?? Data()
-        }
-
-        private enum Inspect { case ready(ref: BodyRef, count: Int), early(BodyPeek) }
-
-        private func inspect(allowDisk: Bool, limits: RulesLimits) -> Inspect {
-            let ref: BodyRef, count: Int
-            if let slice {
-                if state == .truncated { return .early(.skipped(.bodyTooLarge)) }
-                if state != .complete { return .early(.skipped(.bodySkippedStreaming)) }
-                (ref, count) = (slice.ref, slice.count)
-            } else if let legacy {
-                if legacyTruncated { return .early(.skipped(.bodyTooLarge)) }
-                (ref, count) = (legacy, legacy.size)
-            } else { return .early(state == .complete ? .empty : .skipped(.bodySkippedStreaming)) }
-            guard count > 0 else { return .early(.empty) }
-            if !allowDisk {
-                if case .file = ref { return .early(.skipped(.bodySkippedOnDisk)) }
-                if case .managed(let h) = ref, h.isOnDisk { return .early(.skipped(.bodySkippedOnDisk)) }
-            }
-            return count <= limits.conditionBodyBytes ? .ready(ref: ref, count: count) : .early(.skipped(.bodyTooLarge))
-        }
-
-        public func peek(headers: [HeaderField], allowDisk: Bool, limits: RulesLimits) -> BodyPeek {
-            switch inspect(allowDisk: allowDisk, limits: limits) {
-            case .early(let early): return early
-            case .ready:
-                guard let data = try? load(maxBytes: limits.conditionBodyBytes) else { return .skipped(.bodySkippedUnavailable) }
-                return BodyPeek.decode(data, headers: headers, limits: limits)
-            }
-        }
-
-        public func evaluate(
-            headers: [HeaderField], plan: BodyMatchPlan, allowDisk: Bool, limits: RulesLimits,
-            cache: PatternCache = .shared, materializeWithinRewriteCap: Bool = false, allowEarlyExit: Bool = true,
-            isCancelled: @Sendable () -> Bool = { false }
-        ) -> BodyPeek {
-            switch inspect(allowDisk: allowDisk, limits: limits) {
-            case .early(let early): return early
-            case .ready(let ref, let infoCount):
-                let lease: HTTPBodyReadLease, offset: Int, count: Int
-                do {
-                    if let slice { (lease, offset, count) = try slice.openReadLease() }
-                    else {
-                        lease = try ref.openReadLease()
-                        (offset, count) = (0, min(max(0, infoCount), lease.size))
-                    }
-                } catch { return .skipped(.bodySkippedUnavailable) }
-                defer { lease.cancel() }
-                return StreamingBodyEvaluator.evaluate(
-                    lease: lease, offset: offset, count: count, headers: headers, plan: plan, limits: limits,
-                    cache: cache, materializeWithinRewriteCap: materializeWithinRewriteCap, allowEarlyExit: allowEarlyExit, isCancelled: isCancelled)
-            }
-        }
+struct FlowOriginals {
+  struct Body {
+    var slice: HTTPBodySlice? = nil, legacy: BodyRef? = nil, state: HTTPBodyState = .complete, legTrunc = false
+    var size: Int { slice?.count ?? legacy?.size ?? 0 }
+    func load(maxBytes: Int) throws -> Data { try slice?.load(maxBytes: maxBytes).data ?? legacy?.load(maxBytes: maxBytes).data ?? Data() }
+    func eval(_ hs: [HF], _ plan: BPlan, _ allowDisk: Bool, _ lim: Lim, _ c: PCache = .shared, mat: Bool = false, early: Bool = true, _ isC: @Sendable () -> Bool = { false }) -> BPeek {
+      let ref: BodyRef, cnt: Int
+      if let slice {
+        guard state == .complete else { return .skipped(state == .truncated ? .bodyTooLarge : .bodySkippedStreaming) }
+        (ref, cnt) = (slice.ref, slice.count)
+      } else if let legacy {
+        if legTrunc { return .skipped(.bodyTooLarge) }
+        (ref, cnt) = (legacy, legacy.size)
+      } else { return state == .complete ? .empty : .skipped(.bodySkippedStreaming) }
+      guard cnt > 0 else { return .empty }
+      if !allowDisk {
+        if case .file = ref { return .skipped(.bodySkippedOnDisk) }
+        if case .managed(let h) = ref, h.isOnDisk { return .skipped(.bodySkippedOnDisk) }
+      }
+      guard cnt <= lim.conditionBodyBytes else { return .skipped(.bodyTooLarge) }
+      let lease: HTTPBodyReadLease, off: Int, take: Int
+      do {
+        if let slice { (lease, off, take) = try slice.openReadLease() }
+        else { (lease, off, take) = (try ref.openReadLease(), 0, min(max(0, cnt), ref.size)) }
+      } catch { return .skipped(.bodySkippedUnavailable) }
+      defer { lease.cancel() }
+      return StreamingBodyEvaluator.eval(lease, off, min(take, lease.size - off), hs, plan, lim, c, mat, early, isC)
     }
-
-    public struct Message: Sendable {
-        public var head: HTTPMessageHead
-        public var body: Body
-        public init(head: HTTPMessageHead, body: Body) { (self.head, self.body) = (head, body) }
-        public var headers: [HeaderField] { head.headers }
-        public var target: HTTPMessageTarget? { if case .request(let t, _) = head { t } else { nil } }
-        public var status: Int? { if case .response(let s, _, _) = head { s } else { nil } }
+    func readAllData(_ lim: Lim) throws -> Data {
+      guard let (ref, start, count) = slice.map({ ($0.ref, $0.offset, $0.count) }) ?? legacy.map({ ($0, 0, $0.size) }) else { return Data() }
+      let chunk = max(1, min(65_536, lim.ioChunkBytes))
+      var buf = Data(capacity: count)
+      while buf.count < count {
+        try chkCancel()
+        let nxt = try ref.load(offset: start + buf.count, maxBytes: min(chunk, count - buf.count))
+        try req(!nxt.isEmpty, CocoaError(.fileReadCorruptFile))
+        buf.append(nxt)
+      }
+      return buf
     }
-
-    public var request: Message
-    public var response: Message?
-    public var facts: ExchangeFacts
-    public var completion: CompletionFacts
-    public var isFinished = true
-    public var isTunnel: Bool
-    public var hadOriginResponse: Bool
-
-    public static func of(_ flow: Flow, timeZone: TimeZone = .current) -> FlowOriginals? { flow.state == .inProgress ? nil : build(flow, timeZone: timeZone) }
-    public static func inFlight(_ flow: Flow, timeZone: TimeZone = .current) -> FlowOriginals { build(flow, timeZone: timeZone) }
-
-    private static func build(_ flow: Flow, timeZone: TimeZone) -> FlowOriginals {
-        let state: CompletionFacts.SessionState = switch flow.state {
-        case .failed: .failed
-        case .tunnel: .tunnel
-        default: .completed
-        }
-        let isLegacy = flow.messages.isEmpty
-        let reqSnap = flow.provenance.isCompose ? flow.messages[.composeSubmitted] : flow.messages[.downstreamRequest]
-        let respSnap = flow.provenance.isCompose ? flow.messages[.composeDelivered] : (flow.messages[.upstreamResponse] ?? flow.messages[.generatedResponse])
-        let target = reqSnap?.target ?? HTTPMessageTarget(scheme: flow.scheme, host: flow.host, port: flow.port, method: flow.method, pathAndQuery: flow.path)
-        let unknownReqBody = reqSnap == nil && flow.state == .inProgress && flow.requestBody == nil
-        let request = Message(
-            head: .request(target, headers: reqSnap?.headers ?? flow.requestHeaders),
-            body: Body(slice: reqSnap?.body, legacy: reqSnap == nil ? flow.requestBody : nil, state: reqSnap?.bodyState ?? (unknownReqBody ? .pending : .complete), legacyTruncated: flow.requestBodyTruncated))
-        var response: Message?
-        if flow.state != .tunnel {
-            if let s = respSnap, s.status != nil {
-                response = Message(head: s.head, body: Body(slice: s.body, legacy: nil, state: s.bodyState, legacyTruncated: flow.responseBodyTruncated))
-            } else if isLegacy, let status = flow.statusCode {
-                response = Message(head: .response(status: status, reason: nil, headers: flow.responseHeaders), body: Body(slice: nil, legacy: flow.responseBody, state: .complete, legacyTruncated: flow.responseBodyTruncated))
-            }
-        }
-        let hadOrigin = isLegacy ? flow.statusCode != nil : flow.messages[.upstreamResponse] != nil
-        let facts = ExchangeFacts(
-            clientIP: flow.clientIP, remoteIP: flow.remoteIP, clientHTTPVersion: flow.transport.downstreamRequest,
-            upstreamHTTPVersion: flow.transport.upstreamRequest ?? flow.transport.upstreamResponse,
-            clientTLSVersion: flow.transport.downstreamTLSVersion, upstreamTLSVersion: flow.transport.upstreamTLSVersion,
-            certificate: flow.upstreamCertificate,
-            app: flow.client.map(ExchangeFacts.AppLookup.known) ?? (flow.provenance.isCompose ? .notApplicable : .unknown),
-            requestStartedAt: flow.startedAt, timeZone: timeZone, comment: flow.comment,
-            rulesModified: flow.provenance.rulesModified, isPausedAtBreakpoint: flow.isPausedAtBreakpoint)
-        let duration = flow.completedAt.map { Int(($0.timeIntervalSince(flow.startedAt) * 1000).rounded()) } ?? 0
-        return FlowOriginals(
-            request: request, response: response, facts: facts,
-            completion: CompletionFacts(state: state, durationMilliseconds: duration, responseWireBytes: hadOrigin ? flow.bytesReceived : nil),
-            isFinished: flow.state != .inProgress, isTunnel: flow.state == .tunnel, hadOriginResponse: hadOrigin)
-    }
+  }
+  struct Message {
+    var head: Head, body: Body
+    var headers: [HF] { head.headers }
+    var target: Target? { if case .request(let t, _) = head { t } else { nil } }
+    var status: Int? { if case .response(let s, _, _) = head { s } else { nil } }
+  }
+  var request: Message, response: Message? = nil, facts: Facts, completion: CompletionFacts
+  var isFinished = true, isTunnel: Bool, hadOrigin: Bool
+  static func of(_ flow: Flow, timeZone: TimeZone = .current) -> Self? { flow.state == .inProgress ? nil : inFlight(flow, timeZone: timeZone) }
+  static func inFlight(_ f: Flow, timeZone tz: TimeZone = .current) -> Self {
+    let st: CompletionFacts.SessionState = if case .failed = f.state { .failed } else if f.state == .tunnel { .tunnel } else { .completed }
+    let ms = f.messages, leg = ms.isEmpty, comp = f.provenance.isCompose, tr = f.transport
+    let reqS = comp ? ms[.composeSubmitted] : ms[.downstreamRequest], respS = comp ? ms[.composeDelivered] : (ms[.upstreamResponse] ?? ms[.generatedResponse])
+    let tgt = reqS?.target ?? Target(scheme: f.scheme, host: f.host, port: f.port, method: f.method, pathAndQuery: f.path)
+    let reqM = Message(head: .request(tgt, headers: reqS?.headers ?? f.requestHeaders),
+      body: .init(slice: reqS?.body, legacy: reqS == nil ? f.requestBody : nil, state: reqS?.bodyState ?? (reqS == nil && f.state == .inProgress && f.requestBody == nil ? .pending : .complete), legTrunc: f.requestBodyTruncated))
+    let resp: Message? = f.state == .tunnel ? nil
+      : respS.flatMap { $0.status == nil ? nil : .init(head: $0.head, body: .init(slice: $0.body, state: $0.bodyState, legTrunc: f.responseBodyTruncated)) }
+      ?? (leg ? f.statusCode.map { .init(head: .response(status: $0, reason: nil, headers: f.responseHeaders), body: .init(legacy: f.responseBody, legTrunc: f.responseBodyTruncated)) } : nil)
+    let hadOrg = leg ? f.statusCode != nil : ms[.upstreamResponse] != nil
+    let facts = Facts(
+      clientIP: f.clientIP, remoteIP: f.remoteIP, clientHTTPVersion: tr.downstreamRequest, upstreamHTTPVersion: tr.upstreamRequest ?? tr.upstreamResponse,
+      clientTLSVersion: tr.downstreamTLSVersion, upstreamTLSVersion: tr.upstreamTLSVersion, certificate: f.upstreamCertificate,
+      app: f.client.map(Facts.AppLookup.known) ?? (comp ? .notApplicable : .unknown),
+      requestStartedAt: f.startedAt, timeZone: tz, comment: f.comment, rulesModified: f.provenance.rulesModified, isPausedAtBreakpoint: f.isPausedAtBreakpoint)
+    let dur = f.completedAt.map { Int(($0.timeIntervalSince(f.startedAt) * 1000).rounded()) } ?? 0
+    return .init(request: reqM, response: resp, facts: facts,
+      completion: .init(state: st, durationMilliseconds: dur, responseWireBytes: hadOrg ? f.bytesReceived : nil),
+      isFinished: f.state != .inProgress, isTunnel: f.state == .tunnel, hadOrigin: hadOrg)
+  }
 }
-
 public enum ExecuteRuleScope: Sendable, Equatable { case allEnabled, items(Set<UUID>) }
-
-public enum ExecuteRuleSet {
-    public static func snapshot(from snapshot: RuleSnapshot, scope: ExecuteRuleScope) -> RuleSnapshot {
-        guard case .items(let chosen) = scope else { return snapshot }
-        let parents = Dictionary(snapshot.groups.map { ($0.id, $0.parentID) }, uniquingKeysWith: { first, _ in first })
-        func below(_ start: UUID?) -> Bool {
-            var cur = start, seen = Set<UUID>()
-            while let id = cur, seen.insert(id).inserted {
-                if chosen.contains(id) { return true }
-                cur = parents[id] ?? nil
-            }
-            return false
-        }
-        var derived = snapshot
-        derived.groups = snapshot.groups.map { g in
-            var copy = g
-            copy.enabled = true
-            return copy
-        }
-        derived.rules = snapshot.rules.map { r in
-            var copy = r
-            copy.enabled = chosen.contains(r.id) || below(r.groupID)
-            return copy
-        }
-        return derived
+enum ExecuteRuleSet {
+  static func snapshot(from snap: RSnap, scope: ExecuteRuleScope) -> RSnap {
+    guard case .items(let chosen) = scope else { return snap }
+    let ps = snap.groups.indexBy(\.id)
+    func below(_ start: UUID?) -> Bool {
+      var cur = start, seen = Set<UUID>()
+      while let id = cur, seen.insert(id).inserted {
+        if chosen.contains(id) { return true }
+        cur = ps[id]?.parentID
+      }
+      return false
     }
-    public static func ruleCount(in snapshot: RuleSnapshot, scope: ExecuteRuleScope) -> Int { self.snapshot(from: snapshot, scope: scope).evaluationOrder.count }
+    var d = snap
+    d.groups = snap.groups.mapMut { _, c in c.enabled = true }
+    d.rules = snap.rules.mapMut { _, c in c.enabled = chosen.contains(c.id) || below(c.groupID) }
+    return d
+  }
+  static func ruleCount(in snap: RSnap, scope: ExecuteRuleScope) -> Int { snapshot(from: snap, scope: scope).evaluationOrder.count }
 }
-
-public struct ExecuteFlowResult: Sendable, Equatable {
-    public enum Skip: Sendable, Equatable { case inProgress, hidden }
-    public var flowID: Int
-    public var skipped: Skip?
-    public var matches: RuleMatchSummary?
-    public var annotations: [FlowAnnotation]
-    public var overlay: ExecuteOverlay?
-    public var notApplicableActions: Int
-    public init(flowID: Int, skipped: Skip? = nil, matches: RuleMatchSummary? = nil, annotations: [FlowAnnotation] = [], overlay: ExecuteOverlay? = nil, notApplicableActions: Int = 0) {
-        (self.flowID, self.skipped, self.matches, self.annotations, self.overlay, self.notApplicableActions) = (
-            flowID, skipped, matches, annotations, overlay, notApplicableActions)
-    }
+struct ExecuteFlowResult: Equatable {
+  enum Skip: Equatable { case inProgress, hidden }
+  var flowID: Int, skipped: Skip? = nil, matches: MSum? = nil, annotations: [FAnn] = [], overlay: ExecuteOverlay? = nil, notApplicableActions = 0
 }
-
-extension RuleOutcomeCode { public static let notApplicableOffline = RuleOutcomeCode(rawValue: "notApplicableOffline")! }
-
-public enum ExecuteOutcomes {
-    public static func relabelOffline(_ summary: RuleMatchSummary, rules: [Rule]) -> (summary: RuleMatchSummary, notApplicable: Int) {
-        let byID = Dictionary(rules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        var relabelled = 0, out: [RuleOutcome] = []
-        for var o in summary.outcomes where o.code != .delayCapped {
-            if o.code == .applied, let rule = byID[o.ruleID] {
-                let idx = o.actionIndex ?? (rule.actions.count == 1 ? 0 : -1)
-                if rule.actions.indices.contains(idx) {
-                    switch rule.actions[idx].expandingMagicString().kind {
-                    case .closeConnection, .returnConnectTunnel, .noDecrypt, .breakpoint, .delay:
-                        (o.code, relabelled) = (.notApplicableOffline, relabelled + 1)
-                    default: break
-                    }
-                }
-            }
-            out.append(o)
-        }
-        var res = summary
-        res.outcomes = out
-        return (res, relabelled)
+enum ExecuteWriter {
+  static func baseline(of f: Flow) -> ExecuteFieldValues {
+    let cur = ExecuteFieldValues(ruleMark: f.ruleMark, comment: f.comment, isHidden: f.isHidden)
+    guard let r = f.execute else { return cur }
+    return .init(ruleMark: cur.ruleMark == r.written.ruleMark ? r.baseline.ruleMark : cur.ruleMark,
+      comment: cur.comment == r.written.comment ? r.baseline.comment : cur.comment,
+      isHidden: cur.isHidden == r.written.isHidden ? r.baseline.isHidden : cur.isHidden)
+  }
+  static func apply(_ res: ExecuteFlowResult, runID: UUID, at date: Date = .now, to flow: inout Flow) {
+    guard res.skipped == nil else { return }
+    if res.matches == nil && res.annotations.isEmpty && res.overlay == nil {
+      if flow.execute != nil { clearExec(&flow) }
+      return
     }
-
-    public static func merge(_ summaries: [RuleMatchSummary?], revision: UInt64) -> RuleMatchSummary? {
-        var merged: RuleMatchSummary?
-        for case let next? in summaries where next.hasRecords {
-            guard let first = merged else {
-                merged = RuleMatchSummary(revision: revision, ruleIDs: next.ruleIDs, total: next.total, omitted: next.omitted, outcomes: next.outcomes)
-                continue
-            }
-            let listed = Set(first.ruleIDs), added = next.ruleIDs.filter { !listed.contains($0) }
-            merged = RuleMatchSummary(
-                revision: revision, ruleIDs: first.ruleIDs + added,
-                total: first.total + next.total - (next.ruleIDs.count - added.count),
-                omitted: first.omitted + next.omitted, outcomes: first.outcomes + next.outcomes)
-        }
-        return merged
+    let base = baseline(of: flow)
+    var v = base
+    for ann in res.annotations {
+      switch ann {
+      case .mark(var m):
+        if case .rule(let id, let name) = m.source { m.source = .execute(runID: runID, ruleID: id, ruleName: name) }
+        v.ruleMark = m
+      case .resetMark(let bg, let fg): v.ruleMark = FlowMark.reset(v.ruleMark, background: bg, foreground: fg)
+      case .comment(let c): v.comment = c.applying(to: v.comment)
+      case .hide: v.isHidden = true
+      }
     }
+    (flow.ruleMark, flow.comment, flow.isHidden, flow.executeOverlay) = (v.ruleMark, v.comment, v.isHidden, res.overlay)
+    flow.execute = ExecuteRecord(runID: runID, executedAt: date, matches: res.matches ?? MSum(revision: 0, ruleIDs: [], total: 0), baseline: base, written: v)
+  }
+  @discardableResult
+  static func undo(_ flow: inout Flow, onlyRun: UUID? = nil) -> Bool {
+    guard let rec = flow.execute, onlyRun == nil || rec.runID == onlyRun else { return false }
+    clearExec(&flow)
+    return true
+  }
 }
-
-public enum ExecuteWriter {
-    public static func baseline(of flow: Flow) -> ExecuteFieldValues {
-        let cur = ExecuteFieldValues(ruleMark: flow.ruleMark, comment: flow.comment, isHidden: flow.isHidden)
-        guard let rec = flow.execute else { return cur }
-        return ExecuteFieldValues(
-            ruleMark: cur.ruleMark == rec.written.ruleMark ? rec.baseline.ruleMark : cur.ruleMark,
-            comment: cur.comment == rec.written.comment ? rec.baseline.comment : cur.comment,
-            isHidden: cur.isHidden == rec.written.isHidden ? rec.baseline.isHidden : cur.isHidden)
-    }
-
-    public static func apply(_ result: ExecuteFlowResult, runID: UUID, at date: Date = .now, to flow: inout Flow) {
-        guard result.skipped == nil else { return }
-        if result.matches == nil && result.annotations.isEmpty && result.overlay == nil {
-            guard flow.execute != nil else { return }
-            write(baseline(of: flow), to: &flow)
-            (flow.executeOverlay, flow.execute) = (nil, nil)
-            return
-        }
-        let base = baseline(of: flow)
-        var vals = base
-        for ann in result.annotations {
-            switch ann {
-            case .mark(var m):
-                if case .rule(let id, let name) = m.source { m.source = .execute(runID: runID, ruleID: id, ruleName: name) }
-                vals.ruleMark = m
-            case .resetMark(let bg, let fg): vals.ruleMark = FlowMark.reset(vals.ruleMark, background: bg, foreground: fg)
-            case .comment(let c): vals.comment = c.applying(to: vals.comment)
-            case .hide: vals.isHidden = true
-            }
-        }
-        write(vals, to: &flow)
-        flow.executeOverlay = result.overlay
-        flow.execute = ExecuteRecord(runID: runID, executedAt: date, matches: result.matches ?? RuleMatchSummary(revision: 0, ruleIDs: [], total: 0), baseline: base, written: vals)
-    }
-
-    @discardableResult
-    public static func undo(_ flow: inout Flow, onlyRun: UUID? = nil) -> Bool {
-        guard let rec = flow.execute else { return false }
-        if let onlyRun, rec.runID != onlyRun { return false }
-        write(baseline(of: flow), to: &flow)
-        (flow.executeOverlay, flow.execute) = (nil, nil)
-        return true
-    }
-
-    private static func write(_ v: ExecuteFieldValues, to flow: inout Flow) {
-        (flow.ruleMark, flow.comment, flow.isHidden) = (v.ruleMark, v.comment, v.isHidden)
-    }
+private func clearExec(_ flow: inout Flow) {
+  let b = ExecuteWriter.baseline(of: flow)
+  (flow.ruleMark, flow.comment, flow.isHidden, flow.executeOverlay, flow.execute) = (b.ruleMark, b.comment, b.isHidden, nil, nil)
 }
-
 public struct ExecuteEnvironment: Sendable {
-    public var assets: ManagedAssetStore
-    public var limits: RulesLimits
-    public var cache: PatternCache
-    public var timeZone: TimeZone
-    public var makeBody: @Sendable (Data) -> BodyRef
-    var makeAllowance: @Sendable () -> RegexAllowance = { RegexAllowance() }
-    public init(assets: ManagedAssetStore, limits: RulesLimits = RulesLimits(), cache: PatternCache = PatternCache(), timeZone: TimeZone = .current, makeBody: @escaping @Sendable (Data) -> BodyRef) {
-        (self.assets, self.limits, self.cache, self.timeZone, self.makeBody) = (assets, limits, cache, timeZone, makeBody)
-    }
+  var assets: ManagedAssetStore, limits = Lim(), cache = PCache(), timeZone = TimeZone.current
+  var makeBody: @Sendable (Data) -> BodyRef, makeAllowance: @Sendable () -> RxAl = { RxAl() }
 }
-
-struct LocalResponse: Sendable, Equatable {
-    var status: Int
-    var reason: String?
-    var headers: [HeaderField]
-    var body: Data
+private typealias LocalResp = (status: Int, reason: String?, headers: [HF], body: Data)
+private func lHead(_ l: LocalResp) -> Head { .response(status: l.status, reason: l.reason, headers: l.headers) }
+private enum LocalRes { case resp(LocalResp), network, rejected(UUID, Int?) }
+private enum BodySrc {
+  case captured(FlowOriginals.Body), bytes(Data)
+  var isOrig: Bool { if case .captured = self { true } else { false } }
 }
-enum LocalResolution: Sendable, Equatable { case response(LocalResponse), fallBackToNetwork, rejected(ruleID: UUID, actionIndex: Int?) }
-enum LeaseRead: Sendable, Equatable { case data(Data), unreadable }
-
-struct ExecuteEvaluation: Sendable {
-    var flowID: Int
-    var skipped: ExecuteFlowResult.Skip?
-    var originals: FlowOriginals?
-    var request: RequestRuleDecision?
-    var response: ResponseRuleDecision?
-    var local: LocalResponse?
-    var annotations: [FlowAnnotation] = []
-    var matches: RuleMatchSummary?
-    var notApplicable = 0
+private typealias Planned = (head: Head, body: BodySrc)
+enum ExecuteEngine {
+  static func prepare(_ snap: RSnap, cache: PCache) {
+    for r in snap.evaluationOrder { r.prepPats(in: cache) }
+    let q = snap.requirements
+    if q.requestBody { _ = snap.bodyMatchPlan(for: .request) }
+    if q.responseBody { _ = snap.bodyMatchPlan(for: .response) }
+  }
+  static func run(_ flow: Flow, snapshot snap: RSnap, environment env: ExecuteEnvironment) async throws -> ExecuteFlowResult {
+    try chkCancel()
+    guard flow.state != .inProgress, let orig = FlowOriginals.of(flow, timeZone: env.timeZone) else { return .init(flowID: flow.id, skipped: .inProgress) }
+    guard !flow.isHidden else { return .init(flowID: flow.id, skipped: .hidden) }
+    var entering = orig.facts
+    entering.comment = ExecuteWriter.baseline(of: flow).comment
+    let al = env.makeAllowance(), byID = snap.rules.indexBy(\.id), lim = env.limits, cache = env.cache
+    let reqs = snap.requirements, rHead = orig.request.head, rHs = orig.request.headers
+    var sums: [MSum?] = [], anns: [FAnn] = []
+    func add(_ a: [FAnn], _ m: MSum?) {
+      anns += a
+      sums.append(m)
+    }
+    func factsNow() -> Facts {
+      var f = entering
+      f.comment = anns.reduce(entering.comment) { c, a in if case .comment(let act) = a { act.applying(to: c) } else { c } }
+      return f
+    }
+    func finish(_ ov: ExecuteOverlay? = nil, _ settled: [RO] = [], _ steps: [BStep] = []) -> ExecuteFlowResult {
+      guard var merged = mergeSums(sums, snap.revision) else { return .init(flowID: flow.id, annotations: anns, overlay: ov) }
+      if !steps.isEmpty { merged = settleOuts(merged, settled, steps) }
+      let (rel, cnt) = relabelOff(merged, byID)
+      return .init(flowID: flow.id, matches: rel, annotations: anns, overlay: ov, notApplicableActions: cnt)
+    }
+    func peekBody(_ b: FlowOriginals.Body, _ hs: [HF], _ d: RDir) -> BPeek {
+      let p = snap.bodyMatchPlan(for: d)
+      return b.eval(hs, p, true, lim, cache, mat: p.hasRW, early: !p.hasRW) { Task.isCancelled }
+    }
+    if orig.isTunnel || orig.request.target?.method.uppercased() == "CONNECT" {
+      let t = Target(scheme: "https", host: flow.host, port: flow.port, method: "CONNECT", pathAndQuery: "")
+      let dec = RuleEvaluator.connect(target: t, snapshot: snap, tool: connectTool(flow, byID), hits: nil, facts: entering, allowance: al, limits: lim, cache: cache)
+      add(dec.annotations, dec.matches)
+      return finish()
+    }
+    let reqPeek = reqs.requestBody ? peekBody(orig.request.body, rHs, .request) : .notCollected
+    try chkCancel()
+    func finishRej(_ a: [FAnn] = [], _ m: MSum? = nil) -> ExecuteFlowResult {
+      add(a, m)
+      let comp = RuleEvaluator.completion(afterRejectedRequest: rHead, snapshot: snap, facts: factsNow(), completion: orig.completion, hits: nil, allowance: al, limits: lim, cache: cache)
+      add(comp.annotations, comp.matches)
+      return finish()
+    }
+    var reqDec: ReqDec
+    do { reqDec = try RuleEvaluator.request(rHead, snapshot: snap, hits: nil, facts: entering, allowance: al, limits: lim, cache: cache, requestBody: reqPeek, offline: true) }
+    catch let rej as RuleEvaluationError { return finishRej(rej.annotations, rej.matches) }
+    catch is MutErr { return finishRej() }
+    anns += reqDec.annotations
+    try chkCancel()
+    var respHead: Head?, respPeek = BPeek.notCollected, isLoc = false, locResp: LocalResp?
+    func useOrigResp() {
+      guard let o = orig.response else { return }
+      respHead = o.head
+      if reqs.responseBody { respPeek = peekBody(o.body, o.headers, .response) }
+    }
+    switch reqDec.route {
+    case .original, .remote: useOrigResp()
+    case .local, .localDirectory, .generated:
+      switch try await resolveLocal(reqDec.route, reqDec, snap, env) {
+      case .resp(let l):
+        (locResp, respHead, isLoc) = (l, lHead(l), true)
+        if reqs.responseBody {
+          let p = snap.bodyMatchPlan(for: .response)
+          respPeek = l.body.count <= lim.conditionBodyBytes ? StreamingBodyEvaluator.eval(l.body, l.headers, p, lim, cache, p.hasRW, !p.hasRW) : .skipped(.bodyTooLarge)
+        }
+      case .network:
+        reqDec.route = reqDec.carry?.remote.map(RuleRoute.remote) ?? .original
+        useOrigResp()
+      case .rejected(let rid, let idx): reqDec.matches = rejectOut(reqDec.matches, rid, idx)
+      }
+    case .close: break
+    }
+    try chkCancel()
+    sums.append(reqDec.matches)
+    var resp: ResDec?
+    if let respHead {
+      do {
+        var dec = try RuleEvaluator.response(
+          respHead, after: reqDec, snapshot: snap, requestWasUpgradeCandidate: MutVal.isUpgradeCandidate(rHs),
+          isLocalResponse: isLoc, hits: nil, facts: factsNow(), allowance: al, limits: lim, cache: cache, responseBody: respPeek, offline: true)
+        if let route = dec.replacement?.route {
+          var shim = reqDec
+          shim.carry?.finalStop = dec.carry.finalStop
+          switch try await resolveLocal(route, shim, snap, env) {
+          case .resp(let l): (locResp, dec.effectiveHead) = (l, lHead(l))
+          case .rejected(let rid, let idx): dec.matches = rejectOut(dec.matches, rid, idx)
+          case .network: break
+          }
+        }
+        resp = dec
+        add(dec.annotations, dec.matches)
+      } catch let rej as RuleEvaluationError { add(rej.annotations, rej.matches) }
+      catch is MutErr {}
+    }
+    let comp = RuleEvaluator.completion(after: reqDec, response: resp, snapshot: snap, facts: factsNow(), completion: orig.completion, hits: nil, allowance: al, limits: lim, cache: cache)
+    add(comp.annotations, comp.matches)
+    try chkCancel()
+    var settled: [RO] = [], pReq: Planned?, pResp: Planned?
+    func applyRW(_ steps: [BStep], _ head: Head, _ src: BodySrc) async throws -> Planned {
+      let rw = try await rewriteBody(steps, head, src, env)
+      settled += rw.1
+      return rw.0 ?? (head, src)
+    }
+    do {
+      guard let origT = orig.request.target else { throw mutErr(.invalidPath, .path) }
+      var tgt = origT, hs = reqDec.effectiveHead.headers
+      let pres: Bool? = if case .original = reqDec.route { false } else if case .remote(let r) = reqDec.route { r.preserveCredentials } else { nil }
+      if let pres {
+        tgt = try RequestRouting.target(original: origT, decision: reqDec)
+        hs = RequestRouting.sanitizedHeaders(hs, from: origT, to: tgt, preserveCredentials: pres)
+      }
+      let plan = try await applyRW(reqDec.bodyRewrites, .request(tgt, headers: hs), .captured(orig.request.body))
+      if plan.head != rHead || !plan.body.isOrig { pReq = plan }
+    } catch is MutErr { settled += reqDec.bodyRewrites.map { RO($0.ruleID, .rejected, $0.actionIndex) } }
+    if let rec = resp?.recordedRequestActions, !rec.isEmpty {
+      let plan = pReq ?? (rHead, .captured(orig.request.body))
+      let ed = RecordedRequestEditing.apply(rec, to: plan.head, allowance: env.makeAllowance(), cache: cache, limits: lim)
+      if ed != plan.head { pReq = (ed, plan.body) }
+    }
+    try chkCancel()
+    if let resp {
+      let src: BodySrc = locResp.map { .bytes($0.body) } ?? orig.response.map { .captured($0.body) } ?? .bytes(Data())
+      var head = resp.effectiveHead
+      if case .response(let s, nil, let h) = head, resp.statusRewrite != nil || locResp != nil { head = .response(status: s, reason: GenResp.reasonText(for: s), headers: h) }
+      var plan = try await applyRW(resp.bodyRewrites, head, src)
+      if locResp != nil, case .bytes(let b) = plan.body, case .response(let s, let r, let h) = plan.head {
+        plan.head = .response(status: s, reason: r, headers: withLen(h, s, b.count, stripTE: true))
+      }
+      if locResp != nil || plan.head != orig.response?.head || !plan.body.isOrig { pResp = plan }
+    }
+    try chkCancel()
+    let ov = ExecuteOverlay(request: pReq.map { snapOf($0, .upstreamRequest, env) }, response: pResp.map { snapOf($0, .downstreamResponse, env) }, responseIsLocal: pResp != nil && locResp != nil)
+    return finish(ov.isEmpty ? nil : ov, settled, reqDec.bodyRewrites + (resp?.bodyRewrites ?? []))
+  }
 }
-
-public enum ExecuteEngine {
-    public static func prepare(_ snapshot: RuleSnapshot, cache: PatternCache) {
-        for rule in snapshot.evaluationOrder { rule.preparePatterns(in: cache) }
-        let reqs = snapshot.requirements
-        if reqs.requestBody { _ = snapshot.bodyMatchPlan(for: .request) }
-        if reqs.responseBody { _ = snapshot.bodyMatchPlan(for: .response) }
-    }
-
-    public static func run(_ flow: Flow, snapshot: RuleSnapshot, environment: ExecuteEnvironment) async throws -> ExecuteFlowResult {
-        let eval = try await evaluate(flow, snapshot: snapshot, environment: environment)
-        let built = try await ExecuteOverlayBuilder.build(eval, snapshot: snapshot, environment: environment)
-        return ExecuteFlowResult(flowID: eval.flowID, skipped: eval.skipped, matches: built.matches, annotations: eval.annotations, overlay: built.overlay, notApplicableActions: eval.notApplicable)
-    }
-
-    static func evaluate(_ flow: Flow, snapshot: RuleSnapshot, environment: ExecuteEnvironment) async throws -> ExecuteEvaluation {
-        try Task.checkCancellation()
-        var eval = ExecuteEvaluation(flowID: flow.id)
-        guard flow.state != .inProgress, let orig = FlowOriginals.of(flow, timeZone: environment.timeZone) else {
-            eval.skipped = .inProgress
-            return eval
-        }
-        guard !flow.isHidden else {
-            eval.skipped = .hidden
-            return eval
-        }
-        eval.originals = orig
-        var entering = orig.facts
-        entering.comment = ExecuteWriter.baseline(of: flow).comment
-        let allowance = environment.makeAllowance()
-        var summaries: [RuleMatchSummary?] = []
-
-        func factsAfter(_ anns: [FlowAnnotation]) -> ExchangeFacts {
-            var f = entering
-            f.comment = anns.reduce(entering.comment) { c, a in if case .comment(let act) = a { act.applying(to: c) } else { c } }
-            return f
-        }
-        func finish() -> ExecuteEvaluation {
-            guard let merged = ExecuteOutcomes.merge(summaries, revision: snapshot.revision) else { return eval }
-            let rel = ExecuteOutcomes.relabelOffline(merged, rules: snapshot.rules)
-            (eval.matches, eval.notApplicable) = (rel.summary, rel.notApplicable)
-            return eval
-        }
-        func finishRejected() -> ExecuteEvaluation {
-            let comp = RuleEvaluator.completion(afterRejectedRequest: orig.request.head, snapshot: snapshot, facts: factsAfter(eval.annotations), completion: orig.completion, hits: nil, allowance: allowance, limits: environment.limits, cache: environment.cache)
-            eval.annotations += comp.annotations
-            summaries.append(comp.matches)
-            return finish()
-        }
-        func peekBody(_ body: FlowOriginals.Body, headers: [HeaderField], dir: HTTPMessageDirection) -> BodyPeek {
-            let plan = snapshot.bodyMatchPlan(for: dir)
-            return body.evaluate(headers: headers, plan: plan, allowDisk: true, limits: environment.limits, cache: environment.cache, materializeWithinRewriteCap: plan.hasUpstreamRewriteRule, allowEarlyExit: !plan.hasUpstreamRewriteRule, isCancelled: { Task.isCancelled })
-        }
-
-        if orig.isTunnel || orig.request.target?.method.uppercased() == "CONNECT" {
-            let dec = RuleEvaluator.connect(
-                target: HTTPMessageTarget(scheme: "https", host: flow.host, port: flow.port, method: "CONNECT", pathAndQuery: ""),
-                snapshot: snapshot, tool: connectTool(of: flow, rules: snapshot.rules), hits: nil, facts: entering,
-                allowance: allowance, limits: environment.limits, cache: environment.cache)
-            eval.annotations = dec.annotations
-            summaries.append(dec.matches)
-            return finish()
-        }
-
-        var reqPeek = BodyPeek.notCollected
-        if snapshot.requirements.requestBody {
-            reqPeek = peekBody(orig.request.body, headers: orig.request.headers, dir: .request)
-            try Task.checkCancellation()
-        }
-        var request: RequestRuleDecision
-        do {
-            request = try RuleEvaluator.request(orig.request.head, snapshot: snapshot, hits: nil, facts: entering, allowance: allowance, limits: environment.limits, cache: environment.cache, requestBody: reqPeek, offline: true)
-        } catch let rejected as RuleEvaluationError {
-            eval.annotations += rejected.annotations
-            summaries.append(rejected.matches)
-            return finishRejected()
-        } catch is HTTPMutationError { return finishRejected() }
-        eval.annotations += request.annotations
-        try Task.checkCancellation()
-
-        var respHead: HTTPMessageHead?, respPeek = BodyPeek.notCollected, isLocal = false
-        func useOriginalResponse() {
-            guard let o = orig.response else { return }
-            respHead = o.head
-            if snapshot.requirements.responseBody { respPeek = peekBody(o.body, headers: o.headers, dir: .response) }
-        }
-        switch request.route {
-        case .original, .remote: useOriginalResponse()
-        case .local, .localDirectory, .generated:
-            switch try await resolveLocal(route: request.route, decision: request, snapshot: snapshot, environment: environment) {
-            case .response(let local):
-                (eval.local, respHead, isLocal) = (local, .response(status: local.status, reason: local.reason, headers: local.headers), true)
-                if snapshot.requirements.responseBody {
-                    let plan = snapshot.bodyMatchPlan(for: .response)
-                    respPeek = local.body.count <= environment.limits.conditionBodyBytes
-                        ? StreamingBodyEvaluator.evaluate(data: local.body, headers: local.headers, plan: plan, limits: environment.limits, cache: environment.cache, materializeWithinRewriteCap: plan.hasUpstreamRewriteRule, allowEarlyExit: !plan.hasUpstreamRewriteRule)
-                        : .skipped(.bodyTooLarge)
-                }
-            case .fallBackToNetwork:
-                request.route = request.carry?.remote.map(RuleRoute.remote) ?? .original
-                useOriginalResponse()
-            case .rejected(let rid, let idx): request.matches = rejecting(request.matches, ruleID: rid, actionIndex: idx)
-            }
-        case .close: break
-        }
-        try Task.checkCancellation()
-        summaries.append(request.matches)
-        eval.request = request
-
-        if let respHead {
-            do {
-                var resp = try RuleEvaluator.response(
-                    respHead, after: request, snapshot: snapshot, requestWasUpgradeCandidate: HTTPMutationValidator.isUpgradeCandidate(orig.request.headers),
-                    isLocalResponse: isLocal, hits: nil, facts: factsAfter(eval.annotations), allowance: allowance, limits: environment.limits, cache: environment.cache, responseBody: respPeek, offline: true)
-                if let route = resp.replacement?.route {
-                    var shim = request
-                    shim.carry?.finalStop = resp.carry.finalStop
-                    switch try await resolveLocal(route: route, decision: shim, snapshot: snapshot, environment: environment) {
-                    case .response(let local): (eval.local, resp.effectiveHead) = (local, .response(status: local.status, reason: local.reason, headers: local.headers))
-                    case .rejected(let rid, let idx): resp.matches = rejecting(resp.matches, ruleID: rid, actionIndex: idx)
-                    case .fallBackToNetwork: break
-                    }
-                }
-                eval.response = resp
-                eval.annotations += resp.annotations
-                summaries.append(resp.matches)
-            } catch let rejected as RuleEvaluationError {
-                eval.annotations += rejected.annotations
-                summaries.append(rejected.matches)
-            } catch is HTTPMutationError {}
-        }
-
-        let comp = RuleEvaluator.completion(after: request, response: eval.response, snapshot: snapshot, facts: factsAfter(eval.annotations), completion: orig.completion, hits: nil, allowance: allowance, limits: environment.limits, cache: environment.cache)
-        eval.annotations += comp.annotations
-        summaries.append(comp.matches)
-        return finish()
-    }
-
-    static func connectTool(of flow: Flow, rules: [Rule]) -> ConnectToolDecision {
-        guard let outcomes = flow.provenance.ruleMatches?.outcomes, !outcomes.isEmpty else { return .tunnel }
-        let byID = Dictionary(rules.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let ruleDecided = outcomes.contains { o in
-            guard o.code == .applied, let rule = byID[o.ruleID] else { return false }
-            let idx = o.actionIndex ?? (rule.actions.count == 1 ? 0 : -1)
-            guard rule.actions.indices.contains(idx) else { return false }
-            switch rule.actions[idx].expandingMagicString().kind {
-            case .noDecrypt, .returnConnectTunnel, .closeConnection: return true
-            default: return false
-            }
-        }
-        return ruleDecided ? .decrypt : .tunnel
-    }
-
-    static func withLength(_ headers: [HeaderField], status: Int, len: Int, stripTE: Bool = false) -> [HeaderField] {
-        var kept = headers.filter {
-            let n = $0.name.lowercased()
-            return n != "content-length" && (!stripTE || n != "transfer-encoding")
-        }
-        if !(100..<200).contains(status) && status != 204 { kept.append(HeaderField(name: "Content-Length", value: String(len))) }
-        return kept
-    }
-
-    static func resolveLocal(route: RuleRoute, decision: RequestRuleDecision, snapshot: RuleSnapshot, environment: ExecuteEnvironment) async throws -> LocalResolution {
-        let limits = environment.limits
-        func validated(status: Int, headers: [HeaderField], body: Data) -> LocalResponse? {
-            guard (try? HTTPMutationValidator.validate(head: .response(status: status, reason: nil, headers: headers), body: HTTPBodyDescriptor(length: Int64(body.count), complete: true, changed: false), limits: limits)) != nil else { return nil }
-            return LocalResponse(status: status, reason: nil, headers: withLength(headers, status: status, len: body.count), body: body)
-        }
-        func reject() -> LocalResolution {
-            let rules = snapshot.evaluationOrder
-            guard let stop = decision.carry?.finalStop, rules.indices.contains(stop.position) else { return .rejected(ruleID: UUID(), actionIndex: nil) }
-            let r = rules[stop.position]
-            return .rejected(ruleID: r.id, actionIndex: r.actions.count > 1 ? stop.actionIndex : nil)
-        }
-        switch route {
-        case .generated(let g): return .response(LocalResponse(status: g.status, reason: g.reason, headers: withLength(g.headers, status: g.status, len: g.body.count), body: g.body))
-        case .local(let act):
-            guard let lease = try? await environment.assets.lease(act.assetID) else {
-                try Task.checkCancellation()
-                return reject()
-            }
-            guard case .data(let body) = try await readLease(lease, cap: limits.rewriteBodyBytes, chunkBytes: limits.ioChunkBytes),
-                let resp = validated(status: act.status, headers: act.headers, body: body) else { return reject() }
-            return .response(resp)
-        case .localDirectory(let dir):
-            switch await environment.assets.directoryResolver().resolve(dir) {
-            case .file(let lease, let ct):
-                let headers = (dir.action.headers.contains { $0.name.lowercased() == "content-type" } ? [] : [HeaderField(name: "Content-Type", value: ct)]) + dir.action.headers
-                guard case .data(let body) = try await readLease(lease, cap: limits.rewriteBodyBytes, chunkBytes: limits.ioChunkBytes),
-                    let resp = validated(status: 200, headers: headers, body: body) else { return reject() }
-                return .response(resp)
-            case .notFound where dir.action.missing == .network, .methodNotAllowed where dir.action.missing == .network:
-                try Task.checkCancellation()
-                return .fallBackToNetwork
-            case .notFound, .unsafe:
-                try Task.checkCancellation()
-                return .response(LocalResponse(status: 404, reason: nil, headers: withLength([HeaderField(name: "X-ProxyWoman-Map-Local", value: "not-found")], status: 404, len: 0), body: Data()))
-            case .methodNotAllowed:
-                try Task.checkCancellation()
-                return .response(LocalResponse(status: 405, reason: nil, headers: withLength([HeaderField(name: "Allow", value: "GET, HEAD"), HeaderField(name: "X-ProxyWoman-Map-Local", value: "method-not-allowed")], status: 405, len: 0), body: Data()))
-            case .unavailable:
-                try Task.checkCancellation()
-                return reject()
-            }
-        case .original, .remote, .close: return .fallBackToNetwork
-        }
-    }
-
-    static func readLease(_ lease: OwnedFileLease, cap: Int, chunkBytes: Int = 65_536) async throws -> LeaseRead {
-        defer { lease.cancel() }
-        guard lease.size <= Int64(cap) else { return .unreadable }
-        let chunk = max(1, min(chunkBytes, 65_536))
-        var data = Data()
-        data.reserveCapacity(Int(lease.size))
-        while true {
-            try Task.checkCancellation()
-            let next: Data
-            do { next = try await lease.read(offset: Int64(data.count), maxBytes: chunk) } catch {
-                try Task.checkCancellation()
-                return .unreadable
-            }
-            if next.isEmpty { return .data(data) }
-            data.append(next)
-            if data.count > cap { return .unreadable }
-        }
-    }
-
-    private static func rejecting(_ summary: RuleMatchSummary, ruleID: UUID, actionIndex: Int?) -> RuleMatchSummary {
-        var s = summary
-        if let i = s.outcomes.firstIndex(where: { $0.ruleID == ruleID && $0.actionIndex == actionIndex && $0.code == .applied }) { s.outcomes[i].code = .rejected }
-        return s
-    }
+private func kindOf(_ o: RO, _ byID: [UUID: Rule]) -> AKind? {
+  guard o.code == .applied, let r = byID[o.ruleID] else { return nil }
+  let i = o.actionIndex ?? (r.actions.count == 1 ? 0 : -1)
+  return r.actions.indices.contains(i) ? r.actions[i].expanded().kind : nil
 }
-
-enum ExecuteOverlayBuilder {
-    struct Built: Sendable {
-        var overlay: ExecuteOverlay?
-        var matches: RuleMatchSummary?
-        var rulesModified: Bool
+private func connectTool(_ f: Flow, _ byID: [UUID: Rule]) -> ConnTool {
+  (f.provenance.ruleMatches?.outcomes ?? []).contains {
+    switch kindOf($0, byID) {
+    case .noDecrypt, .returnConnectTunnel, .closeConnection: true
+    default: false
     }
-    enum BodySource {
-        case captured(FlowOriginals.Body), bytes(Data)
-        var isOriginal: Bool { if case .captured = self { true } else { false } }
+  } ? .decrypt : .tunnel
+}
+private func relabelOff(_ sum: MSum, _ byID: [UUID: Rule]) -> (MSum, Int) {
+  var cnt = 0, res = sum
+  res.outcomes = sum.outcomes.compactMap { o -> RO? in
+    guard o.code != .delayCapped else { return nil }
+    var m = o
+    switch kindOf(o, byID) {
+    case .closeConnection, .returnConnectTunnel, .noDecrypt, .breakpoint, .delay: (m.code, cnt) = (.notApplicableOffline, cnt + 1)
+    default: break
     }
-    struct Planned {
-        var head: HTTPMessageHead
-        var body: BodySource
+    return m
+  }
+  return (res, cnt)
+}
+private func mergeSums(_ sums: [MSum?], _ rev: UInt64) -> MSum? {
+  var acc: MSum?
+  for case let nxt? in sums where nxt.hasRecords {
+    if let cur = acc {
+      let listed = Set(cur.ruleIDs), added = nxt.ruleIDs.filter { !listed.contains($0) }
+      acc = .init(revision: rev, ruleIDs: cur.ruleIDs + added, total: cur.total + nxt.total - (nxt.ruleIDs.count - added.count), omitted: cur.omitted + nxt.omitted, outcomes: cur.outcomes + nxt.outcomes)
+    } else { acc = .init(revision: rev, ruleIDs: nxt.ruleIDs, total: nxt.total, omitted: nxt.omitted, outcomes: nxt.outcomes) }
+  }
+  return acc
+}
+private func withLen(_ hs: [HF], _ s: Int, _ len: Int, stripTE: Bool = false) -> [HF] {
+  let kept = hs.filter { $0.name.lo != "content-length" && (!stripTE || $0.name.lo != "transfer-encoding") }
+  return (100..<200).contains(s) || s == 204 ? kept : kept + [HF("Content-Length", String(len))]
+}
+private func resolveLocal(_ route: RuleRoute, _ dec: ReqDec, _ snap: RSnap, _ env: ExecuteEnvironment) async throws -> LocalRes {
+  let lim = env.limits
+  func reject() -> LocalRes {
+    let rules = snap.evaluationOrder
+    guard let stop = dec.carry?.finalStop, rules.indices.contains(stop.position) else { return .rejected(UUID(), nil) }
+    let r = rules[stop.position]
+    return .rejected(r.id, r.actions.count > 1 ? stop.actionIndex : nil)
+  }
+  func serve(_ lease: OwnedFileLease, _ s: Int, _ hs: [HF]) async throws -> LocalRes {
+    guard let body = try await lease.readAll(lim.rewriteBodyBytes, lim.ioChunkBytes),
+      (try? MutVal.validate(head: .response(status: s, reason: nil, headers: hs), body: .init(length: Int64(body.count), complete: true, changed: false), limits: lim)) != nil
+    else { return reject() }
+    return .resp((s, nil, withLen(hs, s, body.count), body))
+  }
+  return switch route {
+  case .generated(let g): .resp((g.status, g.reason, withLen(g.headers, g.status, g.body.count), g.body))
+  case .local(let act): try await {
+    let lease = try? await env.assets.lease(act.assetID)
+    try chkCancel()
+    if let lease { return try await serve(lease, act.status, act.headers) }
+    return reject()
+  }()
+  case .localDirectory(let dir): try await {
+    let res = await env.assets.directoryResolver().resolve(dir)
+    try chkCancel()
+    return switch res {
+    case .file(let lease, let ct): try await serve(lease, 200, (dir.action.headers.hdr("content-type") == nil ? [HF("Content-Type", ct)] : []) + dir.action.headers)
+    case .notFound where dir.action.missing == .network, .methodNotAllowed where dir.action.missing == .network: .network
+    case .notFound, .unsafe: .resp((404, nil, withLen([HF("X-ProxyWoman-Map-Local", "not-found")], 404, 0), Data()))
+    case .methodNotAllowed: .resp((405, nil, withLen([HF("Allow", "GET, HEAD"), HF("X-ProxyWoman-Map-Local", "method-not-allowed")], 405, 0), Data()))
+    case .unavailable: reject()
     }
-
-    static func build(_ eval: ExecuteEvaluation, snapshot: RuleSnapshot, environment: ExecuteEnvironment) async throws -> Built {
-        try Task.checkCancellation()
-        guard let orig = eval.originals, let req = eval.request else { return Built(overlay: nil, matches: eval.matches, rulesModified: false) }
-        var settled: [RuleOutcome] = [], bodyChanged = false, plannedReq: Planned?
-        do {
-            guard let origTarget = orig.request.target else { throw HTTPMutationError(code: .invalidPath, field: .path) }
-            var target = origTarget, headers = req.effectiveHead.headers
-            if case .original = req.route {
-                target = try RequestRouting.target(original: origTarget, decision: req)
-                headers = RequestRouting.sanitizedHeaders(headers, from: origTarget, to: target, preserveCredentials: false)
-            } else if case .remote(let r) = req.route {
-                target = try RequestRouting.target(original: origTarget, decision: req)
-                headers = RequestRouting.sanitizedHeaders(headers, from: origTarget, to: target, preserveCredentials: r.preserveCredentials)
-            }
-            var plan = Planned(head: .request(target, headers: headers), body: .captured(orig.request.body))
-            let rw = try await rewrite(req.bodyRewrites, head: plan.head, source: .captured(orig.request.body), environment: environment)
-            settled += rw.outcomes
-            if let r = rw.result { (plan, bodyChanged) = (r, true) }
-            plannedReq = plan.head == orig.request.head && plan.body.isOriginal ? nil : plan
-        } catch is HTTPMutationError {
-            settled += req.bodyRewrites.map { RuleOutcome(ruleID: $0.ruleID, code: .rejected, actionIndex: $0.actionIndex) }
-        }
-        if let recorded = eval.response?.recordedRequestActions, !recorded.isEmpty {
-            var plan = plannedReq ?? Planned(head: orig.request.head, body: .captured(orig.request.body))
-            let edited = RecordedRequestEditing.apply(recorded, to: plan.head, allowance: environment.makeAllowance(), cache: environment.cache, limits: environment.limits)
-            if edited != plan.head {
-                plan.head = edited
-                plannedReq = plan
-            }
-        }
-        try Task.checkCancellation()
-
-        var plannedResp: Planned?
-        if let resp = eval.response {
-            let source: BodySource = eval.local.map { .bytes($0.body) } ?? orig.response.map { .captured($0.body) } ?? .bytes(Data())
-            var head = resp.effectiveHead
-            if case .response(let s, nil, let h) = head, resp.statusRewrite != nil || eval.local != nil {
-                head = .response(status: s, reason: GeneratedResponse.standardReason(for: s), headers: h)
-            }
-            var plan = Planned(head: head, body: source)
-            let rw = try await rewrite(resp.bodyRewrites, head: head, source: source, environment: environment)
-            settled += rw.outcomes
-            if let r = rw.result { (plan, bodyChanged) = (r, true) }
-            if eval.local != nil, case .bytes(let b) = plan.body, case .response(let s, let r, let h) = plan.head {
-                plan.head = .response(status: s, reason: r, headers: ExecuteEngine.withLength(h, status: s, len: b.count, stripTE: true))
-            }
-            if eval.local != nil || plan.head != orig.response?.head || !plan.body.isOriginal { plannedResp = plan }
-        }
-        try Task.checkCancellation()
-        let overlay = ExecuteOverlay(
-            request: plannedReq.map { snapshotOf($0, boundary: .upstreamRequest, environment: environment) },
-            response: plannedResp.map { snapshotOf($0, boundary: .downstreamResponse, environment: environment) },
-            responseIsLocal: plannedResp != nil && eval.local != nil)
-        let steps = req.bodyRewrites + (eval.response?.bodyRewrites ?? [])
-        var matches = eval.matches.map { settle($0, with: settled, steps: steps) }
-        if let m = matches { matches = ExecuteOutcomes.relabelOffline(m, rules: snapshot.rules).summary }
-        return Built(overlay: overlay.isEmpty ? nil : overlay, matches: matches, rulesModified: req.rulesModified || (eval.response?.rulesModified ?? false) || bodyChanged)
+  }()
+  case .original, .remote, .close: .network
+  }
+}
+private func rejectOut(_ sum: MSum, _ rid: UUID, _ idx: Int?) -> MSum {
+  var s = sum
+  if let i = s.outcomes.firstIndex(where: { $0.ruleID == rid && $0.actionIndex == idx && $0.code == .applied }) { s.outcomes[i].code = .rejected }
+  return s
+}
+private func rewriteBody(_ steps: [BStep], _ head: Head, _ src: BodySrc, _ env: ExecuteEnvironment) async throws -> (Planned?, [RO]) {
+  guard !steps.isEmpty else { return (nil, []) }
+  func skip(_ c: RCode) -> (Planned?, [RO]) { (nil, steps.map { RO($0.ruleID, c, $0.actionIndex) }) }
+  let lim = env.limits, data: Data
+  switch src {
+  case .bytes(let b): data = b
+  case .captured(let body):
+    guard body.state == .complete, !body.legTrunc, body.size <= lim.rewriteBodyBytes else { return skip(.bodySkippedTooLarge) }
+    do { data = try body.readAllData(lim) }
+    catch is CancellationError { throw CancellationError() }
+    catch { return skip(.bodySkippedUnavailable) }
+  }
+  let hs = head.headers, encs = hs.values(for: "content-encoding")
+  switch try await BodyRewriter.apply(steps: steps, to: data, contentType: hs.hdr("content-type"), contentEncoding: encs.isEmpty ? nil : encs.joined(separator: ", "), limits: lim, cache: env.cache) {
+  case .unchanged(let o): return (nil, o)
+  case .rewritten(let bytes, let o):
+    let enc = hs.contains { $0.name.lo == "content-encoding" && BCodec.hasRealEncoding($0.value) }
+    let desc = HTTPBodyDescriptor(length: Int64(bytes.count), complete: true, changed: true, encodingChoice: enc ? .removeEncoding : .unchanged)
+    guard let norm = try? MutVal.normalize(head: head, body: desc, limits: lim).head else { return skip(.rejected) }
+    return ((norm.withHeaders(norm.headers + [HF("Content-Length", String(bytes.count))]), .bytes(bytes)), o)
+  }
+}
+private func snapOf(_ p: Planned, _ bnd: HTTPMessageBoundary, _ env: ExecuteEnvironment) -> HTTPMessageSnapshot {
+  let (slice, state): (HTTPBodySlice?, HTTPBodyState) = switch p.body {
+  case .bytes(let b): (b.isEmpty ? nil : .init(ref: env.makeBody(b), offset: 0, count: b.count), .complete)
+  case .captured(let b): (b.slice ?? b.legacy.map { .init(ref: $0, offset: 0, count: $0.size) }, b.legTrunc ? .truncated : b.state)
+  }
+  return .init(boundary: bnd, head: p.head, wireVersion: nil, body: slice, bodyState: state, observedBytes: UInt64(slice?.count ?? 0), transferState: .finished)
+}
+private func settleOuts(_ sum: MSum, _ outs: [RO], _ steps: [BStep]) -> MSum {
+  struct K: Hashable { var id: UUID, idx: Int? }
+  let exp = Set(steps.map { K(id: $0.ruleID, idx: $0.actionIndex) })
+  var done = Set<K>(), rec = sum.outcomes
+  for o in outs {
+    let k = K(id: o.ruleID, idx: o.actionIndex)
+    if let i = rec.firstIndex(where: { $0.ruleID == o.ruleID && $0.actionIndex == o.actionIndex && $0.code == .applied && !done.contains(k) }) {
+      rec[i].code = o.code
+      done.insert(k)
     }
-
-    private static func rewrite(_ steps: [BodyRewriteStep], head: HTTPMessageHead, source: BodySource, environment: ExecuteEnvironment) async throws -> (result: Planned?, outcomes: [RuleOutcome]) {
-        guard !steps.isEmpty else { return (nil, []) }
-        func skipped(_ code: RuleOutcomeCode) -> (Planned?, [RuleOutcome]) { (nil, steps.map { RuleOutcome(ruleID: $0.ruleID, code: code, actionIndex: $0.actionIndex) }) }
-        let limits = environment.limits, data: Data
-        switch source {
-        case .bytes(let b): data = b
-        case .captured(let body):
-            guard body.state == .complete, !body.legacyTruncated, body.size <= limits.rewriteBodyBytes else { return skipped(.bodySkippedTooLarge) }
-            do { data = try readBody(body, chunkBytes: limits.ioChunkBytes) }
-            catch is CancellationError { throw CancellationError() }
-            catch { return skipped(.bodySkippedUnavailable) }
-        }
-        let headers = head.headers, encs = headers.values(for: "content-encoding")
-        switch try await BodyRewriter.apply(steps: steps, to: data, contentType: headers.values(for: "content-type").first, contentEncoding: encs.isEmpty ? nil : encs.joined(separator: ", "), limits: limits, cache: environment.cache) {
-        case .unchanged(let o): return (nil, o)
-        case .rewritten(let bytes, let o):
-            let encoded = headers.contains { $0.name.lowercased() == "content-encoding" && BodyContentCodec.hasRealEncoding($0.value) }
-            guard let norm = try? HTTPMutationValidator.normalize(head: head, body: HTTPBodyDescriptor(length: Int64(bytes.count), complete: true, changed: true, encodingChoice: encoded ? .removeEncoding : .unchanged), limits: limits).head else { return skipped(.rejected) }
-            let cl = HeaderField(name: "Content-Length", value: String(bytes.count))
-            let framed: HTTPMessageHead = switch norm {
-            case .request(let t, let h): .request(t, headers: h + [cl])
-            case .response(let s, let r, let h): .response(status: s, reason: r, headers: h + [cl])
-            }
-            return (Planned(head: framed, body: .bytes(bytes)), o)
-        }
-    }
-
-    private static func readBody(_ body: FlowOriginals.Body, chunkBytes: Int) throws -> Data {
-        let ref: BodyRef, start: Int, count: Int
-        if let s = body.slice { (ref, start, count) = (s.ref, s.offset, s.count) }
-        else if let l = body.legacy { (ref, start, count) = (l, 0, l.size) }
-        else { return Data() }
-        let chunk = max(1, min(65_536, chunkBytes))
-        var data = Data()
-        data.reserveCapacity(count)
-        while data.count < count {
-            try Task.checkCancellation()
-            let next = try ref.load(offset: start + data.count, maxBytes: min(chunk, count - data.count))
-            guard !next.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-            data.append(next)
-        }
-        return data
-    }
-
-    private static func snapshotOf(_ planned: Planned, boundary: HTTPMessageBoundary, environment: ExecuteEnvironment) -> HTTPMessageSnapshot {
-        let slice: HTTPBodySlice?, state: HTTPBodyState
-        switch planned.body {
-        case .bytes(let b): (slice, state) = (b.isEmpty ? nil : HTTPBodySlice(ref: environment.makeBody(b), offset: 0, count: b.count), .complete)
-        case .captured(let body): (slice, state) = (body.slice ?? body.legacy.map { HTTPBodySlice(ref: $0, offset: 0, count: $0.size) }, body.legacyTruncated ? .truncated : body.state)
-        }
-        return HTTPMessageSnapshot(boundary: boundary, head: planned.head, wireVersion: nil, body: slice, bodyState: state, observedBytes: UInt64(slice?.count ?? 0), transferState: .finished)
-    }
-
-    private static func settle(_ summary: RuleMatchSummary, with outcomes: [RuleOutcome], steps: [BodyRewriteStep]) -> RuleMatchSummary {
-        struct Key: Hashable {
-            var ruleID: UUID
-            var actionIndex: Int?
-        }
-        let expected = Set(steps.map { Key(ruleID: $0.ruleID, actionIndex: $0.actionIndex) })
-        var done = Set<Key>(), recorded = summary.outcomes
-        for o in outcomes {
-            let key = Key(ruleID: o.ruleID, actionIndex: o.actionIndex)
-            guard expected.contains(key), done.insert(key).inserted,
-                let idx = recorded.firstIndex(where: { $0.code == .applied && $0.ruleID == key.ruleID && $0.actionIndex == key.actionIndex })
-            else { continue }
-            recorded[idx] = o
-        }
-        var res = summary
-        res.outcomes = recorded
-        return res
-    }
+  }
+  for i in rec.indices where rec[i].code == .applied {
+    let k = K(id: rec[i].ruleID, idx: rec[i].actionIndex)
+    if exp.contains(k), !done.contains(k) { rec[i].code = .bodySkippedAborted }
+  }
+  var out = sum
+  out.outcomes = rec
+  return out
 }

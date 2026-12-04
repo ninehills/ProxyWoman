@@ -1,588 +1,345 @@
 import Foundation
 
-func bytesEqual(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
-func bytesEqual(_ a: [String], _ b: [String]) -> Bool { a.count == b.count && zip(a, b).allSatisfy(bytesEqual) }
-
-enum ByteText {
-    static func string(_ bytes: ArraySlice<UInt8>) -> String { String(decoding: bytes, as: UTF8.self) }
-    static func split(_ text: String, _ sep: UInt8) -> [String] { Array(text.utf8).split(separator: sep, omittingEmptySubsequences: false).map(string) }
-    static func partition(_ text: String, _ sep: UInt8, last: Bool = false) -> (before: String, after: String)? {
-        let b = Array(text.utf8)
-        guard let i = last ? b.lastIndex(of: sep) : b.firstIndex(of: sep) else { return nil }
-        return (string(b[..<i]), string(b[(i + 1)...]))
-    }
-    static func trimmed(_ text: String) -> String {
-        var b = Array(text.utf8)[...]
-        while let f = b.first, f == 32 || f == 9 { b = b.dropFirst() }
-        while let l = b.last, l == 32 || l == 9 { b = b.dropLast() }
-        return string(b)
-    }
-    static func asciiLowercased(_ text: String) -> String { String(decoding: text.utf8.map(TextComparison.asciiLower), as: UTF8.self) }
-    static func sameName(_ a: String, _ b: String, exact: Bool) -> Bool { exact ? bytesEqual(a, b) : bytesEqual(asciiLowercased(a), asciiLowercased(b)) }
+func bEq(_ a: String, _ b: String) -> Bool { a.utf8.elementsEqual(b.utf8) }
+func bEq(_ a: [String], _ b: [String]) -> Bool { a.count == b.count && zip(a, b).allSatisfy(bEq) }
+func bSplit(_ t: String, _ sep: UInt8) -> [String] { Array(t.utf8).split(separator: sep, omittingEmptySubsequences: false).map(u8Str) }
+func bPart(_ t: String, _ sep: UInt8) -> (String, String)? {
+  let b = Array(t.utf8)
+  return b.firstIndex(of: sep).map { (u8Str(b[..<$0]), u8Str(b[($0 + 1)...])) }
 }
-
-enum LiteralReplace {
-    static func apply(_ text: String, find: String, replacement: String, caseSensitive: Bool) -> String {
-        find.isEmpty ? text : text.replacingOccurrences(of: find, with: replacement, options: caseSensitive ? [.literal] : [.literal, .caseInsensitive])
-    }
+func bTrim(_ t: String) -> String { t.trimmingCharacters(in: CharacterSet(charactersIn: " \t")) }
+func bLow(_ t: String) -> String { u8Str(t.utf8.map(asciiLo)) }
+private func sameName(_ a: String, _ b: String, _ ex: Bool) -> Bool { ex ? bEq(a, b) : bEq(bLow(a), bLow(b)) }
+private func litRep(_ t: String, _ f: String, _ r: String, _ cs: Bool) -> String {
+  f.isEmpty ? t : t.replacingOccurrences(of: f, with: r, options: cs ? [.literal] : [.literal, .caseInsensitive])
 }
-
-enum KVOp {
-    case set(String, String), add(String, String), addIfMissing(String, String), remove(String)
-    case appendToValue(String, String), findReplace(String?, String, String, Bool), regex(String?, String, String, Bool)
-
-    var name: String {
-        switch self {
-        case .set(let n, _), .add(let n, _), .addIfMissing(let n, _), .remove(let n), .appendToValue(let n, _): n
-        case .findReplace(let n, _, _, _), .regex(let n, _, _, _): n ?? ""
-        }
-    }
-    var value: String? {
-        switch self {
-        case .set(_, let v), .add(_, let v), .addIfMissing(_, let v), .appendToValue(_, let v),
-            .findReplace(_, _, let v, _), .regex(_, _, let v, _): v
-        case .remove: nil
-        }
-    }
-    var editRegex: EditRegex? { if case .regex(_, let p, _, let cs) = self { EditRegex(pattern: p, caseInsensitive: !cs) } else { nil } }
+struct KVOp {
+  enum Kind: Equatable { case set, add, addIfMissing, remove, append, findReplace(Bool), regex(Bool) }
+  var k: Kind, name: String, value: String? = nil, find: String? = nil, cs: Bool? = nil
+  init(_ k: Kind, _ n: String?, _ v: String? = nil, _ f: String? = nil, cs: Bool? = nil) { (self.k, name, value, find, self.cs) = (k, n ?? "", v, f, cs) }
+  var editRegex: EditRegex? { if case .regex(let c) = k, let f = find { .init(pattern: f, caseInsensitive: !c) } else { nil } }
+  var rx: (String, Bool)? { if case .regex(let c) = k, let f = find { (f, c) } else { nil } }
+  var allowEmpty: Bool { k != .add && k != .addIfMissing }
 }
-
-private enum KVEngine {
-    static func apply<Item>(
-        _ ops: [(op: KVOp, exact: Bool)], to items: inout [Item],
-        name: (Item) -> String, value: (Item) -> String?, isProtected: (Item) -> Bool = { _ in false },
-        skipEmptyOnSetAll: (Item) -> Bool = { _ in false }, sameItems: ([Item], [Item]) -> Bool = { _, _ in true },
-        collapse: Bool = true, preserveNameOnSet: Bool = false, make: (String, String) -> Item, setValue: (Item, String) -> Item,
-        allowance: RegexAllowance, cache: PatternCache
-    ) -> (lookups: Int, touched: Int, problem: RuleOutcomeCode?) {
-        var lookups = 0, touched = 0, problem: RuleOutcomeCode?
-        func selects(_ item: Item, _ key: String?, exact: Bool) -> Bool {
-            guard !isProtected(item) && !skipEmptyOnSetAll(item) else { return false }
-            return key.map { $0.isEmpty || ByteText.sameName(name(item), $0, exact: exact) } ?? true
-        }
-        func rewrite(_ key: String?, exact: Bool, countAlways: Bool = false, _ tx: (String) -> String) {
-            for i in items.indices where selects(items[i], key, exact: exact) {
-                guard let v = value(items[i]) else { continue }
-                let rep = tx(v)
-                if countAlways || !bytesEqual(rep, v) {
-                    items[i] = setValue(items[i], rep)
-                    touched += 1
-                }
-            }
-        }
-        for (op, exact) in ops {
-            switch op {
-            case .set(let n, let v) where n.isEmpty:
-                for i in items.indices where !isProtected(items[i]) && !skipEmptyOnSetAll(items[i]) {
-                    if value(items[i]).map({ !bytesEqual($0, v) }) ?? true { items[i] = setValue(items[i], v) }
-                }
-            case .remove(let n) where n.isEmpty: items.removeAll { !isProtected($0) }
-            case .addIfMissing(let n, _) where n.isEmpty, .add(let n, _) where n.isEmpty: continue
-            case .set(let n, let v):
-                let before = items, hits = items.indices.filter { ByteText.sameName(name(items[$0]), n, exact: exact) }
-                if let first = hits.first {
-                    if collapse {
-                        if preserveNameOnSet {
-                            if value(items[first]).map({ !bytesEqual($0, v) }) ?? true { items[first] = setValue(items[first], v) }
-                        } else { items[first] = make(n, v) }
-                        for i in hits.dropFirst().reversed() { items.remove(at: i) }
-                    } else {
-                        for i in hits where value(items[i]).map({ !bytesEqual($0, v) }) ?? true { items[i] = setValue(items[i], v) }
-                    }
-                } else { items.append(make(n, v)) }
-                if !sameItems(items, before) { touched += 1 }
-            case .add(let n, let v):
-                items.append(make(n, v))
-                touched += 1
-            case .addIfMissing(let n, let v):
-                if !items.contains(where: { ByteText.sameName(name($0), n, exact: exact) }) { items.append(make(n, v)) }
-            case .remove(let n):
-                let before = items
-                items.removeAll { ByteText.sameName(name($0), n, exact: exact) }
-                if !sameItems(items, before) { touched += 1 }
-            case .appendToValue(let n, let t):
-                lookups += 1
-                rewrite(n, exact: exact, countAlways: true) { $0 + t }
-            case .findReplace(let n, let f, let r, let cs):
-                lookups += 1
-                rewrite(n, exact: exact) { LiteralReplace.apply($0, find: f, replacement: r, caseSensitive: cs) }
-            case .regex(let n, let p, let r, let cs):
-                lookups += 1
-                guard let compiled = try? cache.regex(p, mode: .find, caseInsensitive: !cs) else { continue }
-                var found: RuleOutcomeCode?
-                rewrite(n, exact: exact) { cur in
-                    switch compiled.replacingMatches(in: cur, template: r, allowance: allowance) {
-                    case .replaced(let text): return text
-                    case .noMatch, .inputTooLong: return cur
-                    case .timedOut:
-                        found = found ?? .patternTimedOut
-                        return cur
-                    case .disabled:
-                        found = found ?? .patternDisabled
-                        return cur
-                    }
-                }
-                problem = problem ?? found
-            }
-        }
-        return (lookups, touched, problem)
+private func applyKV<Item>(
+  _ ops: [KVOp], _ defEx: Bool, _ items: inout [Item], _ name: (Item) -> String, _ value: (Item) -> String?,
+  prot: (Item) -> Bool = { _ in false }, skip: (Item) -> Bool = { _ in false }, same: ([Item], [Item]) -> Bool = { _, _ in true },
+  collapse: Bool = true, keepName: Bool = false, _ make: (String, String) -> Item, _ setV: (Item, String) -> Item, _ al: RxAl, _ cache: PCache
+) -> (lookups: Int, touched: Int, problem: RCode?) {
+  var lookups = 0, touched = 0, problem: RCode?
+  func diff(_ x: Item, _ v: String) -> Bool { value(x).map { !bEq($0, v) } ?? true }
+  func rw(_ key: String, _ ex: Bool, all: Bool = false, _ tx: (String) -> String) {
+    for i in items.indices where !prot(items[i]) && !skip(items[i]) && (key.isEmpty || sameName(name(items[i]), key, ex)) {
+      guard let v = value(items[i]) else { continue }
+      let rep = tx(v)
+      if all || !bEq(rep, v) { (items[i], touched) = (setV(items[i], rep), touched + 1) }
     }
+  }
+  for op in ops {
+    let n = op.name, v = op.value ?? "", ex = op.cs ?? defEx
+    func hit(_ x: Item) -> Bool { sameName(name(x), n, ex) }
+    switch op.k {
+    case .set where n.isEmpty:
+      for i in items.indices where !prot(items[i]) && !skip(items[i]) && diff(items[i], v) { items[i] = setV(items[i], v) }
+    case .remove where n.isEmpty: items.removeAll { !prot($0) }
+    case .addIfMissing where n.isEmpty, .add where n.isEmpty: continue
+    case .set:
+      let before = items, hits = items.indices.filter { hit(items[$0]) }
+      if let f = hits.first {
+        if collapse {
+          if keepName { if diff(items[f], v) { items[f] = setV(items[f], v) } } else { items[f] = make(n, v) }
+          for i in hits.dropFirst().reversed() { items.remove(at: i) }
+        } else { for i in hits where diff(items[i], v) { items[i] = setV(items[i], v) } }
+      } else { items.append(make(n, v)) }
+      if !same(items, before) { touched += 1 }
+    case .add:
+      items.append(make(n, v))
+      touched += 1
+    case .addIfMissing: if !items.contains(where: hit) { items.append(make(n, v)) }
+    case .remove:
+      let before = items
+      items.removeAll(where: hit)
+      if !same(items, before) { touched += 1 }
+    case .append:
+      lookups += 1
+      rw(n, ex, all: true) { $0 + v }
+    case .findReplace(let cs):
+      lookups += 1
+      rw(n, ex) { litRep($0, op.find ?? "", v, cs) }
+    case .regex(let cs):
+      lookups += 1
+      guard let pat = try? cache.regex(op.find ?? "", .find, !cs) else { continue }
+      var found: RCode?
+      rw(n, ex) { cur in
+        switch pat.replace(cur, v, al) {
+        case .replaced(let s): return s
+        case .timedOut: found = found ?? .patternTimedOut
+        case .disabled: found = found ?? .patternDisabled
+        case .noMatch, .tooLong: break
+        }
+        return cur
+      }
+      problem = problem ?? found
+    }
+  }
+  return (lookups, touched, problem)
 }
-
-public enum HeaderEdit: Sendable, Equatable, Hashable, Codable {
-    case set(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case append(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case remove(name: String, nameCaseSensitive: Bool? = nil)
-    case addIfMissing(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case appendToValue(name: String, text: String, nameCaseSensitive: Bool? = nil)
-    case findReplace(name: String, find: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
-    case regex(name: String, pattern: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
-
-    public var name: String { kvOp.name }
-    public var value: String? { kvOp.value }
-    public var nameCaseSensitive: Bool? {
-        switch self {
-        case .set(_, _, let f), .append(_, _, let f), .remove(_, let f), .addIfMissing(_, _, let f),
-            .appendToValue(_, _, let f), .findReplace(_, _, _, _, let f), .regex(_, _, _, _, let f): f
-        }
+public enum HeaderEdit: Sendable, Hashable, Codable {
+  case set(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case append(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case remove(name: String, nameCaseSensitive: Bool? = nil)
+  case addIfMissing(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case appendToValue(name: String, text: String, nameCaseSensitive: Bool? = nil)
+  case findReplace(name: String, find: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
+  case regex(name: String, pattern: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
+  var name: String { kvOp.name }
+  var value: String? { kvOp.value }
+  var nameCaseSensitive: Bool? { kvOp.cs }
+  var kvOp: KVOp {
+    switch self {
+    case .set(let n, let v, let f): .init(.set, n, v, cs: f)
+    case .append(let n, let v, let f): .init(.add, n, v, cs: f)
+    case .remove(let n, let f): .init(.remove, n, cs: f)
+    case .addIfMissing(let n, let v, let f): .init(.addIfMissing, n, v, cs: f)
+    case .appendToValue(let n, let t, let f): .init(.append, n, t, cs: f)
+    case .findReplace(let n, let f, let r, let c, let nc): .init(.findReplace(c), n, r, f, cs: nc)
+    case .regex(let n, let p, let r, let c, let nc): .init(.regex(c), n, r, p, cs: nc)
     }
-    public var matchesNameExactly: Bool { nameCaseSensitive == true }
-    var isLegacyMethod: Bool {
-        switch self {
-        case .set, .append, .remove: nameCaseSensitive == nil
-        default: false
-        }
-    }
-    var kvOp: KVOp {
-        switch self {
-        case .set(let n, let v, _): .set(n, v)
-        case .append(let n, let v, _): .add(n, v)
-        case .remove(let n, _): .remove(n)
-        case .addIfMissing(let n, let v, _): .addIfMissing(n, v)
-        case .appendToValue(let n, let t, _): .appendToValue(n, t)
-        case .findReplace(let n, let f, let r, let c, _): .findReplace(n, f, r, c)
-        case .regex(let n, let p, let r, let c, _): .regex(n, p, r, c)
-        }
-    }
-    public func settingNameCaseSensitive(_ flag: Bool?) -> HeaderEdit {
-        switch self {
-        case .set(let n, let v, _): .set(name: n, value: v, nameCaseSensitive: flag)
-        case .append(let n, let v, _): .append(name: n, value: v, nameCaseSensitive: flag)
-        case .remove(let n, _): .remove(name: n, nameCaseSensitive: flag)
-        case .addIfMissing(let n, let v, _): .addIfMissing(name: n, value: v, nameCaseSensitive: flag)
-        case .appendToValue(let n, let t, _): .appendToValue(name: n, text: t, nameCaseSensitive: flag)
-        case .findReplace(let n, let f, let r, let c, _): .findReplace(name: n, find: f, replacement: r, caseSensitive: c, nameCaseSensitive: flag)
-        case .regex(let n, let p, let r, let c, _): .regex(name: n, pattern: p, replacement: r, caseSensitive: c, nameCaseSensitive: flag)
-        }
-    }
+  }
+  var isLegacyOp: Bool { [.set, .add, .remove].contains(kvOp.k) && kvOp.cs == nil }
 }
-
-struct HeaderEditResult: Equatable {
-    var headers: [HeaderField]
-    var changed: Bool
-    var matchedNothing: Bool
-    var patternProblem: RuleOutcomeCode?
+private func sameHFs(_ a: [HF], _ b: [HF]) -> Bool { a.count == b.count && zip(a, b).allSatisfy { bEq($0.name, $1.name) && bEq($0.value, $1.value) } }
+extension Array where Element == HF {
+  func applying(_ ops: [HeaderEdit], _ al: RxAl, _ cache: PCache) -> (headers: [HF], changed: Bool, matchedNothing: Bool, patErr: RCode?) {
+    var fs = self
+    let g = MutVal.guardCheck(self), r = applyKV(ops.map(\.kvOp), false, &fs, \.name, \.value, prot: { g($0.name) }, same: sameHFs, { HF($0, $1) }, { HF($0.name, $1) }, al, cache)
+    return (fs, !sameHFs(fs, self), r.lookups > 0 && r.touched == 0, r.problem)
+  }
 }
-
-extension Array where Element == HeaderField {
-    private static func sameHeaders(_ a: [HeaderField], _ b: [HeaderField]) -> Bool {
-        a.count == b.count && zip(a, b).allSatisfy { bytesEqual($0.name, $1.name) && bytesEqual($0.value, $1.value) }
+public enum QueryEdit: Sendable, Codable, Hashable {
+  case set(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case add(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case remove(name: String, nameCaseSensitive: Bool? = nil)
+  case findReplace(name: String?, find: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
+  case regex(name: String?, pattern: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
+  case addIfMissing(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case appendToValue(name: String, text: String, nameCaseSensitive: Bool? = nil)
+  var nameCaseSensitive: Bool? { kvOp.cs }
+  var kvOp: KVOp {
+    switch self {
+    case .set(let n, let v, let f): .init(.set, n, v, cs: f)
+    case .add(let n, let v, let f): .init(.add, n, v, cs: f)
+    case .addIfMissing(let n, let v, let f): .init(.addIfMissing, n, v, cs: f)
+    case .appendToValue(let n, let t, let f): .init(.append, n, t, cs: f)
+    case .remove(let n, let f): .init(.remove, n, cs: f)
+    case .findReplace(let n, let f, let r, let c, let nc): .init(.findReplace(c), n, r, f, cs: nc)
+    case .regex(let n, let p, let r, let c, let nc): .init(.regex(c), n, r, p, cs: nc)
     }
-
-    public func applying(_ operations: [HeaderEdit]) -> [HeaderField] {
-        var fields = self
-        for op in operations {
-            let match: (HeaderField, String) -> Bool = { op.matchesNameExactly ? bytesEqual($0.name, $1) : $0.name.caseInsensitiveCompare($1) == .orderedSame }
-            switch op {
-            case .append(let n, let v, _): fields.append(HeaderField(name: n, value: v))
-            case .remove(let n, _): fields.removeAll { match($0, n) }
-            case .set(let n, let v, _):
-                let hits = fields.indices.filter { match(fields[$0], n) }
-                guard let first = hits.first else {
-                    fields.append(HeaderField(name: n, value: v))
-                    continue
-                }
-                fields[first] = HeaderField(name: n, value: v)
-                for i in hits.dropFirst().reversed() { fields.remove(at: i) }
-            default: continue
-            }
-        }
-        return fields
-    }
-
-    func applying(_ operations: [HeaderEdit], allowance: RegexAllowance, cache: PatternCache) -> HeaderEditResult {
-        var fields = self
-        let isGuarded = HTTPMutationValidator.guardedFieldCheck(for: self)
-        let res = KVEngine.apply(
-            operations.map { ($0.kvOp, $0.matchesNameExactly) }, to: &fields,
-            name: \.name, value: \.value, isProtected: { isGuarded($0.name) }, sameItems: Self.sameHeaders,
-            make: { HeaderField(name: $0, value: $1) }, setValue: { HeaderField(name: $0.name, value: $1) },
-            allowance: allowance, cache: cache)
-        return HeaderEditResult(headers: fields, changed: !Self.sameHeaders(fields, self), matchedNothing: res.lookups > 0 && res.touched == 0, patternProblem: res.problem)
-    }
+  }
 }
-
-public enum QueryEdit: Codable, Sendable, Equatable, Hashable {
-    case set(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case add(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case remove(name: String, nameCaseSensitive: Bool? = nil)
-    case findReplace(name: String?, find: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
-    case regex(name: String?, pattern: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
-    case addIfMissing(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case appendToValue(name: String, text: String, nameCaseSensitive: Bool? = nil)
-
-    public var nameCaseSensitive: Bool? {
-        switch self {
-        case .set(_, _, let f), .add(_, _, let f), .addIfMissing(_, _, let f), .appendToValue(_, _, let f),
-            .remove(_, let f), .findReplace(_, _, _, _, let f), .regex(_, _, _, _, let f): f
-        }
-    }
-    public var matchesNameExactly: Bool { nameCaseSensitive != false }
-    var kvOp: KVOp {
-        switch self {
-        case .set(let n, let v, _): .set(n, v)
-        case .add(let n, let v, _): .add(n, v)
-        case .addIfMissing(let n, let v, _): .addIfMissing(n, v)
-        case .appendToValue(let n, let t, _): .appendToValue(n, t)
-        case .remove(let n, _): .remove(n)
-        case .findReplace(let n, let f, let r, let c, _): .findReplace(n, f, r, c)
-        case .regex(let n, let p, let r, let c, _): .regex(n, p, r, c)
-        }
-    }
-    public func settingNameCaseSensitive(_ flag: Bool?) -> QueryEdit {
-        switch self {
-        case .set(let n, let v, _): .set(name: n, value: v, nameCaseSensitive: flag)
-        case .add(let n, let v, _): .add(name: n, value: v, nameCaseSensitive: flag)
-        case .addIfMissing(let n, let v, _): .addIfMissing(name: n, value: v, nameCaseSensitive: flag)
-        case .appendToValue(let n, let t, _): .appendToValue(name: n, text: t, nameCaseSensitive: flag)
-        case .remove(let n, _): .remove(name: n, nameCaseSensitive: flag)
-        case .findReplace(let n, let f, let r, let c, _): .findReplace(name: n, find: f, replacement: r, caseSensitive: c, nameCaseSensitive: flag)
-        case .regex(let n, let p, let r, let c, _): .regex(name: n, pattern: p, replacement: r, caseSensitive: c, nameCaseSensitive: flag)
-        }
-    }
-}
-
-public struct QueryEditAction: Codable, Sendable, Equatable, Hashable {
-    public var operations: [QueryEdit]
-    public init(operations: [QueryEdit]) { self.operations = operations }
-}
-
+public struct QueryEditAction: Sendable, Codable, Hashable { var operations: [QueryEdit] }
 enum QueryEditing {
-    struct Edited: Equatable {
-        var pathAndQuery: String
-        var patternProblem: RuleOutcomeCode?
-    }
-
-    static func apply(_ edits: [QueryEdit], to pq: String) -> String { apply(edits, to: pq, allowance: RegexAllowance(), cache: .shared).pathAndQuery }
-    static func isValidComponent(_ text: String) -> Bool { text.utf8.allSatisfy { $0 > 32 && $0 < 127 && $0 != 35 } }
-
-    static func apply(_ edits: [QueryEdit], to pathAndQuery: String, allowance: RegexAllowance, cache: PatternCache) -> Edited {
-        guard pathAndQuery != "*" else { return Edited(pathAndQuery: pathAndQuery) }
-        let (path, initSegs): (String, [String]) = ByteText.partition(pathAndQuery, 63).map {
-            ($0.before, $0.after.isEmpty ? [] : ByteText.split($0.after, 38))
-        } ?? (pathAndQuery, [])
-        var segments = initSegs
-        func split(_ s: String) -> (String, String?) { ByteText.partition(s, 61).map { ($0.before, $0.after) } ?? (s, nil) }
-        let res = KVEngine.apply(
-            edits.map { ($0.kvOp, $0.matchesNameExactly) }, to: &segments,
-            name: { split($0).0 }, value: { split($0).1 }, skipEmptyOnSetAll: \.isEmpty,
-            make: { $0 + "=" + $1 }, setValue: { split($0).0 + "=" + $1 }, allowance: allowance, cache: cache)
-        guard !bytesEqual(segments, initSegs) else { return Edited(pathAndQuery: pathAndQuery, patternProblem: res.problem) }
-        return Edited(pathAndQuery: segments.isEmpty ? path : path + "?" + segments.joined(separator: "&"), patternProblem: res.problem)
-    }
+  static func valid(_ t: String) -> Bool { t.utf8.allSatisfy { $0 > 32 && $0 < 127 && $0 != 35 } }
+  static func apply(_ edits: [QueryEdit], _ pq: String, _ al: RxAl, _ cache: PCache) -> (pathAndQuery: String, patErr: RCode?) {
+    guard pq != "*" else { return (pq, nil) }
+    let (path, initS): (String, [String]) = bPart(pq, 63).map { ($0.0, $0.1.isEmpty ? [] : bSplit($0.1, 38)) } ?? (pq, [])
+    var segs = initS
+    func sp(_ s: String) -> (String, String?) { bPart(s, 61).map { ($0.0, $0.1) } ?? (s, nil) }
+    let r = applyKV(edits.map(\.kvOp), true, &segs, { sp($0).0 }, { sp($0).1 }, skip: \.isEmpty, { $0 + "=" + $1 }, { sp($0).0 + "=" + $1 }, al, cache)
+    return bEq(segs, initS) ? (pq, r.problem) : (segs.isEmpty ? path : path + "?" + segs.joined(separator: "&"), r.problem)
+  }
 }
-
-public enum CookieEdit: Codable, Sendable, Equatable, Hashable {
-    case set(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case addIfMissing(name: String, value: String, nameCaseSensitive: Bool? = nil)
-    case remove(name: String, nameCaseSensitive: Bool? = nil)
-    case findReplace(name: String?, find: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
-    case regex(name: String?, pattern: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
-    case appendToValue(name: String, text: String, nameCaseSensitive: Bool? = nil)
-
-    public var nameCaseSensitive: Bool? {
-        switch self {
-        case .set(_, _, let f), .addIfMissing(_, _, let f), .appendToValue(_, _, let f), .remove(_, let f),
-            .findReplace(_, _, _, _, let f), .regex(_, _, _, _, let f): f
-        }
+public enum CookieEdit: Sendable, Codable, Hashable {
+  case set(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case addIfMissing(name: String, value: String, nameCaseSensitive: Bool? = nil)
+  case remove(name: String, nameCaseSensitive: Bool? = nil)
+  case findReplace(name: String?, find: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
+  case regex(name: String?, pattern: String, replacement: String, caseSensitive: Bool, nameCaseSensitive: Bool? = nil)
+  case appendToValue(name: String, text: String, nameCaseSensitive: Bool? = nil)
+  var nameCaseSensitive: Bool? { kvOp.cs }
+  var kvOp: KVOp {
+    switch self {
+    case .set(let n, let v, let f): .init(.set, n, v, cs: f)
+    case .addIfMissing(let n, let v, let f): .init(.addIfMissing, n, v, cs: f)
+    case .appendToValue(let n, let t, let f): .init(.append, n, t, cs: f)
+    case .remove(let n, let f): .init(.remove, n, cs: f)
+    case .findReplace(let n, let f, let r, let c, let nc): .init(.findReplace(c), n, r, f, cs: nc)
+    case .regex(let n, let p, let r, let c, let nc): .init(.regex(c), n, r, p, cs: nc)
     }
-    public var matchesNameExactly: Bool { nameCaseSensitive != false }
-    var kvOp: KVOp {
-        switch self {
-        case .set(let n, let v, _): .set(n, v)
-        case .addIfMissing(let n, let v, _): .addIfMissing(n, v)
-        case .appendToValue(let n, let t, _): .appendToValue(n, t)
-        case .remove(let n, _): .remove(n)
-        case .findReplace(let n, let f, let r, let c, _): .findReplace(n, f, r, c)
-        case .regex(let n, let p, let r, let c, _): .regex(n, p, r, c)
-        }
-    }
-    public func settingNameCaseSensitive(_ flag: Bool?) -> CookieEdit {
-        switch self {
-        case .set(let n, let v, _): .set(name: n, value: v, nameCaseSensitive: flag)
-        case .addIfMissing(let n, let v, _): .addIfMissing(name: n, value: v, nameCaseSensitive: flag)
-        case .appendToValue(let n, let t, _): .appendToValue(name: n, text: t, nameCaseSensitive: flag)
-        case .remove(let n, _): .remove(name: n, nameCaseSensitive: flag)
-        case .findReplace(let n, let f, let r, let c, _): .findReplace(name: n, find: f, replacement: r, caseSensitive: c, nameCaseSensitive: flag)
-        case .regex(let n, let p, let r, let c, _): .regex(name: n, pattern: p, replacement: r, caseSensitive: c, nameCaseSensitive: flag)
-        }
-    }
+  }
 }
-
-struct CookieEditResult: Equatable {
-    var headers: [HeaderField]
-    var patternProblem: RuleOutcomeCode?
-}
-
 enum CookieEditing {
-    private struct Cookie: Equatable {
-        var raw: String
-        var origin: Int?
-        var parts: (pair: String, attrs: String) { ByteText.partition(raw, 59).map { ($0.before, ";" + $0.after) } ?? (raw, "") }
-        var name: String { ByteText.trimmed(ByteText.partition(parts.pair, 61)?.before ?? parts.pair) }
-        var value: String? { ByteText.partition(parts.pair, 61).map { ByteText.trimmed($0.after) } }
-        func replacingValue(_ new: String) -> Cookie { Cookie(raw: name + "=" + new + parts.attrs, origin: origin) }
+  private struct C: Equatable {
+    var raw: String, origin: Int? = nil
+    var parts: (pair: String, attrs: String) { bPart(raw, 59).map { ($0.0, ";" + $0.1) } ?? (raw, "") }
+    var name: String { bTrim(bPart(parts.pair, 61)?.0 ?? parts.pair) }
+    var value: String? { bPart(parts.pair, 61).map { bTrim($0.1) } }
+  }
+  static func apply(_ edits: [CookieEdit], _ hs: [HF], _ resp: Bool, _ al: RxAl, _ cache: PCache) -> (headers: [HF], patErr: RCode?) {
+    let key = resp ? "set-cookie" : "cookie", pos = hs.indices.filter { bEq(bLow(hs[$0].name), key) }
+    var cs: [C] = resp ? pos.map { C(raw: hs[$0].value, origin: $0) } : pos.flatMap { i in
+      bSplit(hs[i].value, 59).compactMap {
+        let t = bTrim($0)
+        return t.isEmpty ? nil : C(raw: t, origin: i)
+      }
     }
-
-    static func applyToRequest(_ edits: [CookieEdit], headers: [HeaderField], allowance: RegexAllowance, cache: PatternCache) -> CookieEditResult {
-        let pos = headers.indices.filter { bytesEqual(ByteText.asciiLowercased(headers[$0].name), "cookie") }
-        var cookies = pos.flatMap { i in
-            ByteText.split(headers[i].value, 59).compactMap { p -> Cookie? in
-                let t = ByteText.trimmed(p)
-                return t.isEmpty ? nil : Cookie(raw: t, origin: i)
-            }
-        }
-        let orig = cookies, problem = applyEdits(edits, to: &cookies, collapse: true, allowance: allowance, cache: cache)
-        guard !bytesEqual(cookies.map(\.raw), orig.map(\.raw)) else { return CookieEditResult(headers: headers, patternProblem: problem) }
-        let joined = cookies.map(\.raw).joined(separator: "; ")
-        var res = headers.enumerated().compactMap { i, f -> HeaderField? in !pos.contains(i) ? f : (i == pos.first && !cookies.isEmpty ? HeaderField(name: f.name, value: joined) : nil) }
-        if pos.isEmpty { res.append(HeaderField(name: "Cookie", value: joined)) }
-        return CookieEditResult(headers: res, patternProblem: problem)
+    let orig = cs, prob = applyKV(edits.map(\.kvOp), true, &cs, \.name, \.value, collapse: !resp, keepName: true, { C(raw: $0 + "=" + $1) }, { C(raw: $0.name + "=" + $1 + $0.parts.attrs, origin: $0.origin) }, al, cache).problem
+    if resp {
+      guard !(cs.count == orig.count && cs.indices.allSatisfy { cs[$0].origin == orig[$0].origin && bEq(cs[$0].raw, orig[$0].raw) }) else { return (hs, prob) }
+      let surv = dict(cs.compactMap { c in c.origin.map { ($0, c) } })
+      return (hs.enumerated().compactMap { i, f -> HF? in !pos.contains(i) ? f : surv[i].map { HF(f.name, $0.raw) } } + cs.filter { $0.origin == nil }.map { HF("Set-Cookie", $0.raw) }, prob)
     }
-
-    static func applyToResponse(_ edits: [CookieEdit], headers: [HeaderField], allowance: RegexAllowance, cache: PatternCache) -> CookieEditResult {
-        let pos = headers.indices.filter { bytesEqual(ByteText.asciiLowercased(headers[$0].name), "set-cookie") }
-        var cookies = pos.map { Cookie(raw: headers[$0].value, origin: $0) }
-        let orig = cookies, problem = applyEdits(edits, to: &cookies, collapse: false, allowance: allowance, cache: cache)
-        guard !(cookies.count == orig.count && cookies.indices.allSatisfy { cookies[$0].origin == orig[$0].origin && bytesEqual(cookies[$0].raw, orig[$0].raw) }) else {
-            return CookieEditResult(headers: headers, patternProblem: problem)
-        }
-        let surv = Dictionary(uniqueKeysWithValues: cookies.compactMap { c in c.origin.map { ($0, c) } })
-        let res = headers.enumerated().compactMap { i, f -> HeaderField? in !pos.contains(i) ? f : surv[i].map { HeaderField(name: f.name, value: $0.raw) } }
-            + cookies.filter { $0.origin == nil }.map { HeaderField(name: "Set-Cookie", value: $0.raw) }
-        return CookieEditResult(headers: res, patternProblem: problem)
-    }
-
-    private static func applyEdits(_ edits: [CookieEdit], to cookies: inout [Cookie], collapse: Bool, allowance: RegexAllowance, cache: PatternCache) -> RuleOutcomeCode? {
-        KVEngine.apply(
-            edits.map { ($0.kvOp, $0.matchesNameExactly) }, to: &cookies,
-            name: \.name, value: \.value, collapse: collapse, preserveNameOnSet: true,
-            make: { Cookie(raw: $0 + "=" + $1, origin: nil) }, setValue: { $0.replacingValue($1) },
-            allowance: allowance, cache: cache).problem
-    }
+    guard !bEq(cs.map(\.raw), orig.map(\.raw)) else { return (hs, prob) }
+    let joined = cs.map(\.raw).joined(separator: "; ")
+    var res = hs.enumerated().compactMap { i, f -> HF? in !pos.contains(i) ? f : (i == pos.first && !cs.isEmpty ? HF(f.name, joined) : nil) }
+    if pos.isEmpty { res.append(HF("Cookie", joined)) }
+    return (res, prob)
+  }
 }
-
-public struct URLEditAction: Codable, Sendable, Equatable, Hashable {
-    public enum Mode: String, Codable, Sendable, CaseIterable { case set, findReplace, regex, append }
-    public var mode: Mode
-    public var find: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    public var preserveCredentials: Bool
-    public init(mode: Mode, find: String = "", replacement: String = "", caseSensitive: Bool = false, preserveCredentials: Bool = false) {
-        (self.mode, self.find, self.replacement, self.caseSensitive, self.preserveCredentials) = (mode, find, replacement, caseSensitive, preserveCredentials)
-    }
+public struct URLEditAction: Sendable, Codable, Hashable {
+  public enum Mode: String, Sendable, Codable, CaseIterable { case set, findReplace, regex, append }
+  var mode: Mode, find = "", replacement = "", caseSensitive = false, preserveCredentials = false
 }
-
-enum URLEditFailure: Error, Equatable { case invalidResult, patternTimedOut, patternDisabled, inputTooLarge }
-
+enum URLEditErr: Error, Equatable { case badRes, patternTimedOut, patternDisabled, tooBig }
 enum URLEditing {
-    static func text(of target: HTTPMessageTarget) -> String { target.url }
-
-    static func apply(_ action: URLEditAction, to target: HTTPMessageTarget, allowance: RegexAllowance, cache: PatternCache, limits: RulesLimits = RulesLimits()) -> Result<HTTPMessageTarget, URLEditFailure> {
-        let cur = target.url, edited: String
-        switch action.mode {
-        case .set: edited = action.replacement
-        case .append: edited = cur + action.replacement
-        case .findReplace: edited = LiteralReplace.apply(cur, find: action.find, replacement: action.replacement, caseSensitive: action.caseSensitive)
-        case .regex:
-            guard let pat = try? cache.regex(action.find, mode: .find, caseInsensitive: !action.caseSensitive) else { return .failure(.invalidResult) }
-            switch pat.replacingMatches(in: cur, template: action.replacement, allowance: allowance, outputLimit: limits.fieldBytes) {
-            case .replaced(let t): edited = t
-            case .noMatch: return .success(target)
-            case .timedOut: return .failure(.patternTimedOut)
-            case .disabled: return .failure(.patternDisabled)
-            case .inputTooLong: return .failure(.inputTooLarge)
-            }
-        }
-        if bytesEqual(edited, cur) { return .success(target) }
-        guard edited.utf8.count <= limits.fieldBytes, let parsed = parse(edited, method: target.method) else { return .failure(.invalidResult) }
-        return .success(parsed)
+  static func apply(_ a: URLEditAction, _ t: Target, _ al: RxAl, _ cache: PCache, _ lim: Lim = Lim()) -> Result<Target, URLEditErr> {
+    let cur = t.url, ed: String
+    switch a.mode {
+    case .set: ed = a.replacement
+    case .append: ed = cur + a.replacement
+    case .findReplace: ed = litRep(cur, a.find, a.replacement, a.caseSensitive)
+    case .regex:
+      guard let pat = try? cache.regex(a.find, .find, !a.caseSensitive) else { return .failure(.badRes) }
+      switch pat.replace(cur, a.replacement, al, lim.fieldBytes) {
+      case .replaced(let s): ed = s
+      case .noMatch: return .success(t)
+      case .timedOut: return .failure(.patternTimedOut)
+      case .disabled: return .failure(.patternDisabled)
+      case .tooLong: return .failure(.tooBig)
+      }
     }
-
-    static func parse(_ text: String, method: String) -> HTTPMessageTarget? {
-        let b = Array(text.utf8)
-        guard !b.contains(35), let sep = (0..<max(b.count - 2, 0)).first(where: { b[$0] == 58 && b[$0 + 1] == 47 && b[$0 + 2] == 47 }) else { return nil }
-        let scheme = ByteText.asciiLowercased(ByteText.string(b[..<sep]))
-        guard scheme == "http" || scheme == "https" else { return nil }
-        let rest = Array(b[(sep + 3)...]), authEnd = rest.firstIndex { $0 == 47 || $0 == 63 } ?? rest.count
-        let auth = Array(rest[..<authEnd])
-        var tail = Array(rest[authEnd...])
-        if tail.first != 47 { tail.insert(47, at: 0) }
-        guard !auth.contains(64) else { return nil }
-        var host = auth[...], portBytes: ArraySlice<UInt8>?
-        if auth.first == 91 {
-            guard let close = auth.firstIndex(of: 93) else { return nil }
-            host = auth[...close]
-            let after = auth[(close + 1)...]
-            if !after.isEmpty {
-                guard after.first == 58 else { return nil }
-                portBytes = after.dropFirst()
-            }
-        } else if let colon = auth.lastIndex(of: 58) { (host, portBytes) = (auth[..<colon], auth[(colon + 1)...]) }
-        var port = scheme == "https" ? 443 : 80
-        if let pb = portBytes {
-            guard !pb.isEmpty, pb.count <= 5, pb.allSatisfy({ (48...57).contains($0) }),
-                let v = Int(ByteText.string(pb)), (1...65_535).contains(v) else { return nil }
-            port = v
-        }
-        let lowered = ByteText.asciiLowercased(ByteText.string(host)), pq = ByteText.string(tail[...])
-        guard HTTPMutationValidator.hostError(lowered) == nil, HTTPMutationValidator.pathError(pq, method: method) == nil else { return nil }
-        return HTTPMessageTarget(scheme: scheme, host: lowered, port: port, method: method, pathAndQuery: pq)
+    if bEq(ed, cur) { return .success(t) }
+    guard ed.u8n <= lim.fieldBytes, let p = parse(ed, t.method) else { return .failure(.badRes) }
+    return .success(p)
+  }
+  static func parse(_ text: String, _ method: String) -> Target? {
+    guard !text.contains("#"), let r = text.range(of: "://") else { return nil }
+    let sch = bLow(String(text[..<r.lowerBound]))
+    guard sch == "http" || sch == "https" else { return nil }
+    let rest = text[r.upperBound...], aEnd = rest.firstIndex { $0 == "/" || $0 == "?" } ?? rest.endIndex
+    let auth = rest[..<aEnd], rawTail = rest[aEnd...]
+    guard !auth.contains("@") else { return nil }
+    let hostS: Substring, portS: Substring?
+    if auth.first == "[" {
+      guard let close = auth.firstIndex(of: "]") else { return nil }
+      let after = auth[auth.index(after: close)...]
+      guard after.isEmpty || after.first == ":" else { return nil }
+      (hostS, portS) = (auth[...close], after.isEmpty ? nil : after.dropFirst())
+    } else if let col = auth.lastIndex(of: ":") { (hostS, portS) = (auth[..<col], auth[auth.index(after: col)...]) }
+    else { (hostS, portS) = (auth, nil) }
+    var port = sch == "https" ? 443 : 80
+    if let ps = portS {
+      guard let v = wholeU8(ps.utf8, 5), (1...65_535).contains(v) else { return nil }
+      port = v
     }
+    let lo = bLow(String(hostS)), pq = rawTail.first == "/" ? String(rawTail) : "/" + rawTail
+    guard MutVal.hostErr(lo) == nil, MutVal.pathErr(pq, method) == nil else { return nil }
+    return .init(scheme: sch, host: lo, port: port, method: method, pathAndQuery: pq)
+  }
 }
-
-public struct RewriteStatusAction: Sendable, Equatable, Hashable, Codable {
-    public static let maxTextCharacters = 200
-    public var status: Int
-    public var includeLocalResponses: Bool
-    public var reason: String?
-    public init(status: Int, includeLocalResponses: Bool = false, reason: String? = nil) {
-        (self.status, self.includeLocalResponses, self.reason) = (status, includeLocalResponses, reason.flatMap { $0.isEmpty ? nil : $0 })
-    }
-    private enum CodingKeys: String, CodingKey { case status, includeLocalResponses, reason }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        (status, includeLocalResponses) = (try c.decode(Int.self, forKey: .status), try c.decode(Bool.self, forKey: .includeLocalResponses))
-        reason = try c.decodeIfPresent(String.self, forKey: .reason).flatMap { $0.isEmpty ? nil : $0 }
-    }
-    public var text: String { reason.flatMap { $0.isEmpty ? nil : "\(status) \($0)" } ?? String(status) }
-
-    public static func parse(_ text: String, includeLocalResponses: Bool = false) -> RewriteStatusAction? {
-        let trimmed = text.trimmingCharacters(in: .whitespaces)
-        guard trimmed.count <= maxTextCharacters else { return nil }
-        let b = Array(trimmed.utf8), digits = b.prefix { (48...57).contains($0) }
-        guard digits.count == 3, let s = Int(String(decoding: digits, as: UTF8.self)), (200...599).contains(s) else { return nil }
-        let rest = b.dropFirst(3)
-        if rest.isEmpty { return RewriteStatusAction(status: s, includeLocalResponses: includeLocalResponses) }
-        guard rest.first == 32 || rest.first == 9 else { return nil }
-        let phrase = String(decoding: rest, as: UTF8.self).trimmingCharacters(in: .whitespaces)
-        return HTTPMutationValidator.isValidValue(phrase) ? RewriteStatusAction(status: s, includeLocalResponses: includeLocalResponses, reason: phrase.isEmpty ? nil : phrase) : nil
-    }
+public struct RewriteStatusAction: Sendable, Hashable, Codable {
+  static let maxTextCharacters = 200
+  var status: Int, includeLocalResponses: Bool, reason: String? = nil
+  init(status: Int, includeLocalResponses: Bool = false, reason: String? = nil) {
+    (self.status, self.includeLocalResponses, self.reason) = (status, includeLocalResponses, reason.flatMap { $0.isEmpty ? nil : $0 })
+  }
+  var text: String { reason.flatMap { $0.isEmpty ? nil : "\(status) \($0)" } ?? String(status) }
+  static func parse(_ text: String, includeLocalResponses: Bool = false) -> Self? {
+    let t = text.trimWS
+    guard t.count <= maxTextCharacters else { return nil }
+    let b = Array(t.utf8), d = b.prefix(while: isDigit)
+    guard d.count == 3, let s = wholeU8(d), (200...599).contains(s) else { return nil }
+    let rest = b.dropFirst(3)
+    if rest.isEmpty { return .init(status: s, includeLocalResponses: includeLocalResponses) }
+    guard rest.first == 32 || rest.first == 9 else { return nil }
+    let ph = u8Str(rest).trimWS
+    return MutVal.okVal(ph) ? .init(status: s, includeLocalResponses: includeLocalResponses, reason: ph.isEmpty ? nil : ph) : nil
+  }
 }
-
-public struct MarkAction: Codable, Sendable, Equatable, Hashable {
-    public static let unchangedColor = "", defaultColor = "default"
-    public var background: String
-    public var foreground: String?
-    public var text: String?
-    public init(background: String, foreground: String? = nil, text: String? = nil) {
-        (self.background, self.foreground, self.text) = (background, foreground, text)
-    }
-    public static func isNoColorChoice(_ color: String) -> Bool { color == unchangedColor || color == defaultColor }
-    public var colorReset: (background: Bool, foreground: Bool)? {
-        background == Self.defaultColor ? (true, true) : (background == Self.unchangedColor && foreground == Self.defaultColor ? (false, true) : nil)
-    }
-    public func flowMark(ruleID: UUID, ruleName: String) -> FlowMark? {
-        FlowMark(background: background, foreground: foreground.flatMap { Self.isNoColorChoice($0) ? nil : $0 }, text: text, source: .rule(id: ruleID, name: ruleName))
-    }
+extension RewriteStatusAction {
+  private enum CodingKeys: String, CodingKey { case status, includeLocalResponses, reason }
+  public init(from d: Decoder) throws {
+    let c = try d.container(keyedBy: CodingKeys.self)
+    self.init(status: try c.dec(.status), includeLocalResponses: try c.dec(.includeLocalResponses), reason: try c.maybe(.reason))
+  }
 }
-
-public struct CommentAction: Codable, Sendable, Equatable, Hashable {
-    public enum Mode: String, Codable, Sendable, CaseIterable { case set, append, findReplace, clear, regex, addIfMissing }
-    public var mode: Mode
-    public var text: String
-    public var replacement: String
-    public var caseSensitive: Bool
-    public init(mode: Mode = .append, text: String = "", replacement: String = "", caseSensitive: Bool = true) {
-        (self.mode, self.text, self.replacement, self.caseSensitive) = (mode, text, replacement, caseSensitive)
-    }
-    private enum CodingKeys: String, CodingKey { case mode, text, replacement, caseSensitive }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        (mode, text, replacement) = (try c.decode(Mode.self, forKey: .mode), try c.decode(String.self, forKey: .text), try c.decode(String.self, forKey: .replacement))
-        caseSensitive = try c.decodeIfPresent(Bool.self, forKey: .caseSensitive) ?? true
-    }
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(mode, forKey: .mode)
-        try c.encode(text, forKey: .text)
-        try c.encode(replacement, forKey: .replacement)
-        if !caseSensitive { try c.encode(caseSensitive, forKey: .caseSensitive) }
-    }
-    public func applying(to existing: String?) -> String? { applying(to: existing, allowance: RegexAllowance(), cache: .shared) }
-    func applying(to existing: String?, allowance: RegexAllowance, cache: PatternCache) -> String? {
-        let cur = existing.flatMap { $0.isEmpty ? nil : $0 }
-        switch mode {
-        case .set: return Flow.limitedComment(text)
-        case .append: return Flow.limitedComment(cur.map { $0 + " " + text } ?? text)
-        case .addIfMissing: return Flow.limitedComment(cur ?? text)
-        case .findReplace: return cur.flatMap { Flow.limitedComment(LiteralReplace.apply($0, find: text, replacement: replacement, caseSensitive: caseSensitive)) }
-        case .regex:
-            guard let cur else { return nil }
-            guard !text.isEmpty, let compiled = try? cache.regex(text, mode: .find, caseInsensitive: !caseSensitive) else { return Flow.limitedComment(cur) }
-            if case .replaced(let r) = compiled.replacingMatches(in: cur, template: replacement, allowance: allowance) { return Flow.limitedComment(r) }
-            return Flow.limitedComment(cur)
-        case .clear: return nil
-        }
-    }
+public struct MarkAction: Sendable, Codable, Hashable {
+  static let unchangedColor = "", defaultColor = "default"
+  var background: String, foreground: String? = nil, text: String? = nil
+  static func isNoColorChoice(_ c: String) -> Bool { c == unchangedColor || c == defaultColor }
+  var resetColor: (background: Bool, foreground: Bool)? {
+    background == Self.defaultColor ? (true, true) : (background == Self.unchangedColor && foreground == Self.defaultColor ? (false, true) : nil)
+  }
+  func flowMark(ruleID: UUID, ruleName: String) -> FlowMark? {
+    FlowMark(background: background, foreground: foreground.flatMap { Self.isNoColorChoice($0) ? nil : $0 }, text: text, source: .rule(id: ruleID, name: ruleName))
+  }
 }
-
-public enum FlowAnnotation: Sendable, Equatable { case mark(FlowMark), resetMark(background: Bool, foreground: Bool), comment(CommentAction), hide }
-
-public struct SimpleAnnotationRule: Sendable, Equatable {
-    public var matcher: RuleMatcher
-    public var kind: ActionKind
-    public var mode: ConditionGroup.Mode
-    public init(matcher: RuleMatcher, kind: ActionKind, mode: ConditionGroup.Mode) { (self.matcher, self.kind, self.mode) = (matcher, kind, mode) }
-}
-
-public enum OldEditorForm: Sendable, Equatable { case legacy(SimpleRule), annotation(SimpleAnnotationRule) }
-
-extension RuleOutcomeCode {
-    public static let requestActionVisibleOnly = RuleOutcomeCode(rawValue: "requestActionVisibleOnly")!
-    public static let requestActionSkippedAtResponse = RuleOutcomeCode(rawValue: "requestActionSkippedAtResponse")!
-}
-
-public struct RecordedRequestAction: Sendable, Equatable {
-    public var ruleID: UUID
-    public var actionIndex: Int
-    public var kind: ActionKind
-    public init(ruleID: UUID, actionIndex: Int, kind: ActionKind) { (self.ruleID, self.actionIndex, self.kind) = (ruleID, actionIndex, kind) }
-}
-
-public enum RecordedRequestEditing {
-    public static func appliesToRecord(_ kind: ActionKind) -> Bool {
-        switch kind {
-        case .editHeaders(.request, _), .editCookies(.request, _), .modifyURL, .modifyQuery: true
-        default: false
-        }
+public struct CommentAction: Codable, Sendable, Hashable {
+  public enum Mode: String, Codable, Sendable, CaseIterable { case set, append, findReplace, clear, regex, addIfMissing }
+  var mode: Mode = .append, text = "", replacement = "", caseSensitive = true
+  func applying(to existing: String?, allowance al: RxAl = RxAl(), cache: PCache = .shared) -> String? {
+    let cur = existing.flatMap { $0.isEmpty ? nil : $0 }, lim = Flow.limitedComment
+    return switch mode {
+    case .set: lim(text)
+    case .append: lim(cur.map { $0 + " " + text } ?? text)
+    case .addIfMissing: lim(cur ?? text)
+    case .findReplace: cur.flatMap { lim(litRep($0, text, replacement, caseSensitive)) }
+    case .regex: cur.flatMap { c in
+      guard !text.isEmpty, let pat = try? cache.regex(text, .find, !caseSensitive),
+        case .replaced(let r) = pat.replace(c, replacement, al) else { return lim(c) }
+      return lim(r)
     }
-    public static func apply(
-        _ actions: [RecordedRequestAction], to head: HTTPMessageHead, allowance: RegexAllowance = RegexAllowance(),
-        cache: PatternCache = .shared, limits: RulesLimits = RulesLimits()
-    ) -> HTTPMessageHead {
-        guard case .request(var target, var headers) = head, !actions.isEmpty else { return head }
-        let ctx = EditContext(allowance: allowance, cache: cache, limits: limits)
-        for action in actions {
-            switch action.kind {
-            case .editHeaders(.request, let ops): headers = headers.applying(ops, allowance: allowance, cache: cache).headers
-            case .editCookies(.request, let ops): headers = CookieEditing.applyToRequest(ops, headers: headers, allowance: allowance, cache: cache).headers
-            case .modifyURL, .modifyQuery:
-                if case .moved(let remote)? = try? RuleEvaluator.editedTarget(action.kind, from: target, ctx) { target = remote.target(applyingTo: target) }
-            default: continue
-            }
-        }
-        return .request(target, headers: headers)
+    case .clear: nil
     }
+  }
+}
+extension CommentAction {
+  private enum CodingKeys: String, CodingKey { case mode, text, replacement, caseSensitive }
+  public init(from d: Decoder) throws {
+    let c = try d.container(keyedBy: CodingKeys.self)
+    (mode, text, replacement, caseSensitive) = (try c.dec(.mode), try c.dec(.text), try c.dec(.replacement), try c.dOpt(.caseSensitive, true))
+  }
+  public func encode(to e: Encoder) throws {
+    var c = e.container(keyedBy: CodingKeys.self)
+    try c.enc(mode, .mode)
+    try c.enc(text, .text)
+    try c.enc(replacement, .replacement)
+    if !caseSensitive { try c.enc(caseSensitive, .caseSensitive) }
+  }
+}
+enum FlowAnnotation: Equatable { case mark(FlowMark), resetMark(background: Bool, foreground: Bool), comment(CommentAction), hide }
+struct SimpleAnnRule: Equatable { var matcher: RuleMatcher, kind: AKind, mode: ConditionGroup.Mode }
+enum OldForm: Equatable { case legacy(SimpleRule), annotation(SimpleAnnRule) }
+extension RCode { static let requestActionVisibleOnly = Self("requestActionVisibleOnly"), requestActionSkippedAtResponse = Self("requestActionSkippedAtResponse") }
+struct RecordedRequestAction: Equatable { var ruleID: UUID, actionIndex: Int, kind: AKind }
+enum RecordedRequestEditing {
+  static func appliesToRecord(_ kind: AKind) -> Bool {
+    switch kind {
+    case .editHeaders(.request, _), .editCookies(.request, _), .modifyURL, .modifyQuery: true
+    default: false
+    }
+  }
+  static func apply(_ actions: [RecordedRequestAction], to head: Head, allowance al: RxAl = RxAl(), cache: PCache = .shared, limits: Lim = Lim()) -> Head {
+    guard case .request(var t, var hs) = head, !actions.isEmpty else { return head }
+    let ctx = EditCtx(allowance: al, cache: cache, limits: limits)
+    for a in actions {
+      switch a.kind {
+      case .editHeaders(.request, let ops): hs = hs.applying(ops, al, cache).headers
+      case .editCookies(.request, let ops): hs = CookieEditing.apply(ops, hs, false, al, cache).headers
+      case .modifyURL, .modifyQuery: if case .moved(let r)? = try? RuleEvaluator.editedTarget(a.kind, from: t, ctx) { t = r.target(applyingTo: t) }
+      default: continue
+      }
+    }
+    return .request(t, headers: hs)
+  }
 }

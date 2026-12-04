@@ -1,419 +1,318 @@
 import Foundation
 
+private func vErr(_ c: ValErr.Code, _ f: ValErr.Field, _ m: MutErr? = nil) -> ValErr { .init(code: c, field: f, mutation: m) }
+private func chk(_ ok: Bool, _ c: ValErr.Code, _ f: ValErr.Field) throws { if !ok { throw vErr(c, f) } }
+private func chkLen(_ s: String, _ lim: Lim, _ f: ValErr.Field) throws { try chk(s.u8n <= lim.fieldBytes, .fieldTooLong, f) }
+private func mapPat(_ f: ValErr.Field, empty: ValErr.Code = .invalidRegex, big: ValErr.Code = .invalidRegex, _ body: () throws -> Void) throws {
+  do { try body() }
+  catch PatErr.regexTooComplex { throw vErr(.regexTooComplex, f) }
+  catch PatErr.tooLong { throw vErr(big, f) }
+  catch PatErr.empty { throw vErr(empty, f) }
+  catch { throw vErr(.invalidRegex, f) }
+}
+private func chkRx(_ pat: String, _ mode: RxPat.Mode, _ ci: Bool, _ f: ValErr.Field, big: ValErr.Code = .invalidRegex) throws {
+  try mapPat(f, big: big) { _ = try RxPat(pat, mode: mode, caseInsensitive: ci) }
+}
 extension RuleMatcher {
-    public func validate(limits: RulesLimits = RulesLimits()) throws {
-        if let scheme, !["http", "https"].contains(scheme.lowercased()) { throw RuleValidationError(code: .invalidScheme, field: .scheme) }
-        if let hostPattern {
-            try LegacyRule.check(hostPattern, limits, .hostPattern)
-            switch hostSyntax {
-            case .literal: guard HostPattern.normalizedUserPattern(hostPattern) != nil else { throw RuleValidationError(code: .invalidHostPattern, field: .hostPattern) }
-            case .wildcard:
-                let err = RuleValidationError(code: .invalidWildcard, field: .hostPattern)
-                guard !hostPattern.isEmpty, hostPattern.utf8.count <= Self.maxRegexHostBytes,
-                    !hostPattern.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0 == "/" }) else { throw err }
-                do { _ = try WildcardPattern(Self.wildcardHostPattern(hostPattern)) } catch { throw err }
-            case .regex: try LegacyRule.compileRegex(hostPattern, mode: .whole, caseInsensitive: true, field: .hostPattern)
-            }
-        }
-        if let port, !(1...65_535).contains(port) { throw RuleValidationError(code: .invalidPort, field: .port) }
-        if let method {
-            try LegacyRule.check(method, limits, .method)
-            guard HTTPMutationValidator.isToken(method) else { throw RuleValidationError(code: .invalidMethod, field: .method) }
-        }
-        switch path {
-        case .any: break
-        case .exact(let v), .prefix(let v), .wildcard(let v):
-            try LegacyRule.check(v, limits, .path)
-            guard !v.contains("#"), !v.utf8.contains(where: { $0 <= 32 || $0 == 127 }) else { throw RuleValidationError(code: .invalidPath, field: .path) }
-            if case .wildcard = path { do { _ = try WildcardPattern(v) } catch { throw RuleValidationError(code: .invalidWildcard, field: .path) } }
-        case .regex(let v):
-            try LegacyRule.check(v, limits, .path)
-            try LegacyRule.compileRegex(v, mode: .whole, caseInsensitive: false, field: .path)
-        }
-        if let statusRange, statusRange.lowerBound < 100 || statusRange.upperBound > 599 { throw RuleValidationError(code: .invalidStatusRange, field: .statusRange) }
+  func validate(limits lim: Lim = Lim()) throws {
+    if let s = scheme { try chk(["http", "https"].contains(s.lo), .invalidScheme, .scheme) }
+    if let hp = hostPattern {
+      try chkLen(hp, lim, .hostPattern)
+      switch hostSyntax {
+      case .literal: try chk(HostPattern.normalizedUserPattern(hp) != nil, .invalidHostPattern, .hostPattern)
+      case .wildcard:
+        try chk(!hp.isEmpty && hp.u8n <= Self.maxRegexHostBytes
+          && !hp.unicodeScalars.contains { $0.properties.isWhitespace || $0 == "/" }
+          && (try? Wildcard(Self.wildHost(hp))) != nil, .invalidWildcard, .hostPattern)
+      case .regex: try chkRx(hp, .whole, true, .hostPattern)
+      }
     }
+    if let port { try chk((1...65_535).contains(port), .invalidPort, .port) }
+    if let method {
+      try chkLen(method, lim, .method)
+      try chk(MutVal.isToken(method), .invalidMethod, .method)
+    }
+    switch path {
+    case .any: break
+    case .exact(let v), .prefix(let v), .wildcard(let v):
+      try chkLen(v, lim, .path)
+      try chk(!v.contains("#") && !v.utf8.contains { $0 <= 32 || $0 == 127 }, .invalidPath, .path)
+      if case .wildcard = path { try chk((try? Wildcard(v)) != nil, .invalidWildcard, .path) }
+    case .regex(let v):
+      try chkLen(v, lim, .path)
+      try chkRx(v, .whole, false, .path)
+    }
+    if let sr = statusRange { try chk(sr.lowerBound >= 100 && sr.upperBound <= 599, .invalidStatusRange, .statusRange) }
+  }
 }
-
-extension LegacyRule {
-    public func validate(limits: RulesLimits = RulesLimits()) throws {
-        try Self.check(name, limits, .name)
-        try matcher.validate(limits: limits)
-        try ActionKind(migrating: action, matcher: matcher).validatePayload(limits: limits, checkPrefixPath: false)
-        if case .mapLocalDirectory = action {
-            guard case .prefix(let p) = matcher.path, p.hasPrefix("/"), p.hasSuffix("/") else { throw RuleValidationError(code: .directoryNeedsPrefix, field: .path) }
-        }
-        if matcher.statusRange != nil, action.direction == .request { throw RuleValidationError(code: .statusRangeNotAllowed, field: .statusRange) }
+extension LegRule {
+  func validate(limits lim: Lim = Lim()) throws {
+    try chkLen(name, lim, .name)
+    try matcher.validate(limits: lim)
+    try valAction(AKind(migrating: action, matcher: matcher), lim, 0, chkPre: false, chkExt: false)
+    if case .mapLocalDirectory = action {
+      guard case .prefix(let p) = matcher.path, p.hasPrefix("/"), p.hasSuffix("/") else { throw vErr(.directoryNeedsPrefix, .path) }
     }
-
-    static func compileRegex(_ pattern: String, mode: RegexPattern.Mode, caseInsensitive: Bool, field: RuleValidationError.Field, tooLongCode: RuleValidationError.Code = .invalidRegex) throws {
-        do { _ = try RegexPattern(pattern, mode: mode, caseInsensitive: caseInsensitive) }
-        catch PatternError.regexTooComplex { throw RuleValidationError(code: .regexTooComplex, field: field) }
-        catch PatternError.tooLong { throw RuleValidationError(code: tooLongCode, field: field) }
-        catch { throw RuleValidationError(code: .invalidRegex, field: field) }
-    }
-
-    static func check(_ text: String, _ limits: RulesLimits, _ field: RuleValidationError.Field) throws {
-        guard text.utf8.count <= limits.fieldBytes else { throw RuleValidationError(code: .fieldTooLong, field: field) }
-    }
+    if matcher.statusRange != nil { try chk(action.direction != .request, .statusRangeNotAllowed, .statusRange) }
+  }
 }
-
-extension ConditionRow {
-    var usesLegacyChecks: Bool {
-        guard field.isLegacyField else { return false }
-        if case .unsupported = legacyReading { return op.isLegacyOnly }
-        return true
+extension RRow {
+  var legCheck: Bool {
+    guard field.isLegacyField else { return false }
+    return if case .unsupported = legRead { op.isLegacyOnly } else { true }
+  }
+  var neverMatches: Bool { legCheck && legacyMatcher == nil }
+  func validate(limits lim: Lim, index idx: Int = 0) throws {
+    let f = field, v = value
+    if legCheck {
+      let ef: ValErr.Field = switch f {
+      case .scheme: .scheme
+      case .host: .hostPattern
+      case .port: .port
+      case .method: .method
+      case .pathAndQuery: .path
+      case .statusCode: .statusRange
+      default: .conditions
+      }
+      switch legRead {
+      case .matcher(let m): try m.validate(limits: lim)
+      case .unsupported: throw vErr(.invalidOperator, ef)
+      case .badVal: throw vErr(f == .port ? .invalidPort : .invalidStatusRange, ef)
+      }
+      return
     }
-    var isLegacyNeverMatching: Bool { usesLegacyChecks && legacyMatcher == nil }
-
-    private var errorField: RuleValidationError.Field {
-        switch field {
-        case .scheme: .scheme
-        case .host: .hostPattern
-        case .port: .port
-        case .method: .method
-        case .pathAndQuery: .path
-        case .statusCode: .statusRange
-        default: .conditions
-        }
+    let rf = ValErr.Field.conditionRow(index: idx), nm = (name?.isEmpty ?? true) ? nil : name
+    if f.takesName {
+      if let nm {
+        try chkLen(nm, lim, rf)
+        if let al = CFld.allowedNames(for: f) { try chk(al.contains(nm), .invalidConditionName, rf) }
+      } else { try chk(f.optName, .conditionNameRequired, rf) }
+    } else { try chk(nm == nil, .unexpectedConditionName, rf) }
+    if f == .magicString {
+      try chkLen(v, lim, rf)
+      guard let c = MagicCond.parse(v) else { throw vErr(.invalidConditionValue, rf) }
+      if let p = c.regexPattern { try chkRx(p, .find, true, rf, big: .fieldTooLong) }
+      return
     }
-
-    func validate(limits: RulesLimits) throws {
-        switch legacyReading {
-        case .matcher(let m): try m.validate(limits: limits)
-        case .unsupported: throw RuleValidationError(code: .invalidOperator, field: errorField)
-        case .unreadableValue: throw RuleValidationError(code: field == .port ? .invalidPort : .invalidStatusRange, field: errorField)
-        }
+    try chk(ROp.allowed(for: f, name: nm).contains(op), .invalidOperator, rf)
+    if [.isEmpty, .isNotEmpty, .exists, .doesNotExist].contains(op) { return }
+    try chkLen(v, lim, rf)
+    if op == .regex { return try chkRx(v, .whole, !caseSensitive, rf, big: .fieldTooLong) }
+    switch f.valueKind(name: nm) {
+    case .none, .text: return
+    case .number:
+      if f == .statusCode, [.contains, .startsWith].contains(op) { return }
+      try chk(op == .inRange ? numRange(v) != nil : wholeNum(v) != nil, .invalidConditionValue, rf)
+    case .date: try chk(op == .inRange ? parseDayRange(v, .current) != nil : parseDay(v, .current) != nil, .invalidConditionValue, rf)
+    case .bool: try chk(v == "true" || v == "false", .invalidConditionValue, rf)
+    case .choice: try chk(f.choices(name: nm).contains(v.lo), f == .scheme ? .invalidScheme : .invalidConditionValue, f == .scheme ? .scheme : rf)
     }
-
-    func validateNew(limits: RulesLimits, index: Int = 0) throws {
-        let rowField = RuleValidationError.Field.conditionRow(index: index)
-        func fail(_ code: RuleValidationError.Code) -> RuleValidationError { RuleValidationError(code: code, field: rowField) }
-        let name = (self.name?.isEmpty ?? true) ? nil : self.name
-        if field.takesName {
-            if let name {
-                guard name.utf8.count <= limits.fieldBytes else { throw fail(.fieldTooLong) }
-                if let allowed = ConditionField.allowedNames(for: field), !allowed.contains(name) { throw fail(.invalidConditionName) }
-            } else if !field.nameIsOptional { throw fail(.conditionNameRequired) }
-        } else if name != nil { throw fail(.unexpectedConditionName) }
-        if field == .magicString {
-            guard value.utf8.count <= limits.fieldBytes else { throw fail(.fieldTooLong) }
-            guard let cond = MagicStringCondition.parse(value) else { throw fail(.invalidConditionValue) }
-            if let pat = cond.regexPattern { try LegacyRule.compileRegex(pat, mode: .find, caseInsensitive: true, field: rowField, tooLongCode: .fieldTooLong) }
-            return
-        }
-        guard ConditionOperator.allowed(for: field, name: name).contains(op) else { throw fail(.invalidOperator) }
-        if [.isEmpty, .isNotEmpty, .exists, .doesNotExist].contains(op) { return }
-        guard value.utf8.count <= limits.fieldBytes else { throw fail(.fieldTooLong) }
-        if op == .regex {
-            try LegacyRule.compileRegex(value, mode: .whole, caseInsensitive: !caseSensitive, field: rowField, tooLongCode: .fieldTooLong)
-            return
-        }
-        switch field.valueKind(name: name) {
-        case .none, .text: return
-        case .number:
-            if field == .statusCode, [.contains, .startsWith].contains(op) { return }
-            guard (op == .inRange ? ConditionValues.numberRange(value) != nil : ConditionValues.wholeNumber(value) != nil) else { throw fail(.invalidConditionValue) }
-        case .date:
-            guard (op == .inRange ? ConditionValues.dayRange(value, timeZone: .current) != nil : ConditionValues.day(value, timeZone: .current) != nil) else { throw fail(.invalidConditionValue) }
-        case .bool: guard value == "true" || value == "false" else { throw fail(.invalidConditionValue) }
-        case .choice:
-            guard field.acceptedChoices(name: name).contains(value.lowercased()) else {
-                throw field == .scheme ? RuleValidationError(code: .invalidScheme, field: .scheme) : fail(.invalidConditionValue)
-            }
-        }
-    }
-
-    public func validationIssue(limits: RulesLimits, index: Int = 0) -> RuleValidationError? {
-        do {
-            if usesLegacyChecks { try validate(limits: limits) } else { try validateNew(limits: limits, index: index) }
-            return nil
-        } catch let e as RuleValidationError { return e }
-        catch { return RuleValidationError(code: .invalidOperator, field: .conditionRow(index: index)) }
-    }
+  }
+  func validationIssue(limits lim: Lim, index idx: Int = 0) -> ValErr? {
+    do {
+      try validate(limits: lim, index: idx)
+      return nil
+    } catch let e as ValErr { return e }
+    catch { return vErr(.invalidOperator, .conditionRow(index: idx)) }
+  }
 }
-
-struct EditRegex: Hashable {
-    var pattern: String
-    var caseInsensitive: Bool
-}
-
-extension ActionKind {
-    private static let operationLimit = 64
-
-    fileprivate func validatePayload(limits: RulesLimits, checkPrefixPath: Bool = true) throws {
-        func checkRespHeaders(_ headers: [HeaderField]) throws {
-            for f in headers {
-                try LegacyRule.check(f.name, limits, .mapHeaders)
-                try LegacyRule.check(f.value, limits, .mapHeaders)
-            }
-            do { try HTTPMutationValidator.validateEdits(headers.map { .append(name: $0.name, value: $0.value) }, originalHeaders: []) }
-            catch let e as HTTPMutationError { throw RuleValidationError(code: .invalidHeaderEdit, field: .mapHeaders, mutation: e) }
-        }
-        switch self {
-        case .returnFile(let local):
-            guard (200...599).contains(local.status) else { throw RuleValidationError(code: .invalidStatus, field: .mapStatus) }
-            try checkRespHeaders(local.headers)
-        case .returnDirectory(let dir, let prefix):
-            if checkPrefixPath { try RuleMatcher(path: .prefix(prefix)).validate(limits: limits) }
-            guard !dir.bookmark.isEmpty, dir.bookmark.count <= MapLocalDirectoryAction.maxBookmarkBytes else { throw RuleValidationError(code: .invalidDirectory, field: .directory) }
-            try LegacyRule.check(dir.displayName, limits, .directory)
-            try checkRespHeaders(dir.headers)
-            if checkPrefixPath, !(prefix.hasPrefix("/") && prefix.hasSuffix("/")) { throw RuleValidationError(code: .directoryNeedsPrefix, field: .path) }
-        case .mapRemote(let remote):
-            guard ["http", "https"].contains(remote.targetScheme.lowercased()) else { throw RuleValidationError(code: .invalidTarget, field: .targetScheme) }
-            try LegacyRule.check(remote.targetHost, limits, .targetHost)
-            guard HTTPMutationValidator.hostError(remote.targetHost) == nil else { throw RuleValidationError(code: .invalidTarget, field: .targetHost) }
-            guard (1...65_535).contains(remote.targetPort) else { throw RuleValidationError(code: .invalidTarget, field: .targetPort) }
-            if case .replace(let path) = remote.path {
-                try LegacyRule.check(path, limits, .targetPath)
-                guard path.hasPrefix("/"), HTTPMutationValidator.pathError(path, method: "GET") == nil else { throw RuleValidationError(code: .invalidTarget, field: .targetPath) }
-            }
-        case .editHeaders(_, let ops):
-            for (i, op) in ops.enumerated() {
-                try LegacyRule.check(op.name, limits, .headerEdit(index: i))
-                if let v = op.value { try LegacyRule.check(v, limits, .headerEdit(index: i)) }
-                do { try HTTPMutationValidator.validateEdits([op], originalHeaders: []) }
-                catch let e as HTTPMutationError { throw RuleValidationError(code: .invalidHeaderEdit, field: .headerEdit(index: i), mutation: e) }
-            }
-        case .rewriteBody(_, let rw):
-            guard rw.usesPattern else {
-                if rw.operation == .setValue { try LegacyRule.check(rw.replacement, limits, .bodyReplacement) }
-                return
-            }
-            if rw.operation == .streamReplace {
-                guard let raw = rw.streamJSONPath else { throw RuleValidationError(code: .invalidStreamJSONPath, field: .streamJSONPath) }
-                try LegacyRule.check(raw, limits, .streamJSONPath)
-                guard StreamJSONPath.parse(raw) != nil else { throw RuleValidationError(code: .invalidStreamJSONPath, field: .streamJSONPath) }
-            }
-            guard !rw.find.isEmpty else { throw RuleValidationError(code: .emptyFind, field: .bodyFind) }
-            guard rw.find.utf8.count <= BodyRewriteAction.maxFindBytes else { throw RuleValidationError(code: .findTooLong, field: .bodyFind) }
-            try LegacyRule.check(rw.replacement, limits, .bodyReplacement)
-            do { _ = try BodySearchPattern(find: rw.find, syntax: rw.effectiveSyntax, caseSensitive: rw.caseSensitive, budget: .standard, breaker: RegexBreaker()) }
-            catch PatternError.regexTooComplex { throw RuleValidationError(code: .regexTooComplex, field: .bodyFind) }
-            catch PatternError.tooLong { throw RuleValidationError(code: .findTooLong, field: .bodyFind) }
-            catch PatternError.empty { throw RuleValidationError(code: .emptyFind, field: .bodyFind) }
-            catch { throw RuleValidationError(code: .invalidRegex, field: .bodyFind) }
-        case .rewriteStatus(let rw):
-            guard (200...599).contains(rw.status) else { throw RuleValidationError(code: .invalidStatus, field: .rewriteStatus) }
-            if let reason = rw.reason, reason.count + 4 > RewriteStatusAction.maxTextCharacters || !HTTPMutationValidator.isValidValue(reason) {
-                throw RuleValidationError(code: .invalidStatus, field: .rewriteStatus)
-            }
-        default: break
-        }
+struct EditRegex: Hashable { var pattern: String, caseInsensitive: Bool }
+private func valAction(_ kind: AKind, _ lim: Lim, _ idx: Int, chkPre: Bool = true, chkExt: Bool = true) throws {
+  let af = ValErr.Field.action(index: idx), cap = lim.fieldBytes
+  func ok(_ cond: Bool, _ c: ValErr.Code, _ f: ValErr.Field? = nil) throws { try chk(cond, c, f ?? af) }
+  func chkRespHs(_ hs: [HF]) throws {
+    for f in hs { try ok(f.name.u8n <= cap && f.value.u8n <= cap, .fieldTooLong, .mapHeaders) }
+    do { try MutVal.chkEdits(hs.map { .append(name: $0.name, value: $0.value) }, []) }
+    catch let e as MutErr { throw vErr(.invalidHeaderEdit, .mapHeaders, e) }
+  }
+  func chkFind(_ s: String) throws {
+    try ok(!s.isEmpty, .emptyEditFind)
+    try ok(s.u8n <= cap, .findTooLong)
+  }
+  func chkLens(_ ts: String?...) throws { try ok(!ts.compactMap { $0 }.contains { $0.u8n > cap }, .fieldTooLong) }
+  func chkKVs(_ ops: [KVOp], _ nOK: (String) -> Bool, _ vOK: (String) -> Bool, _ err: ValErr.Code) throws {
+    try ok(!ops.isEmpty && ops.count <= 64, err)
+    for p in ops {
+      if let fnd = p.find { try chkFind(fnd) }
+      try chkLens(p.name, p.value)
+      if let (rx, cs) = p.rx { try chkRx(rx, .find, !cs, af, big: .findTooLong) }
+      try ok(((p.allowEmpty && p.name.isEmpty) || nOK(p.name)) && (p.value.map(vOK) ?? true), err)
     }
-
-    fileprivate func validateExtra(limits: RulesLimits, index: Int) throws {
-        let field = RuleValidationError.Field.action(index: index)
-        func fail(_ code: RuleValidationError.Code) -> RuleValidationError { RuleValidationError(code: code, field: field) }
-        func checkFind(_ s: String) throws {
-            guard !s.isEmpty else { throw fail(.emptyEditFind) }
-            guard s.utf8.count <= limits.fieldBytes else { throw fail(.findTooLong) }
-        }
-        func checkLen(_ texts: String?...) throws {
-            if texts.compactMap({ $0 }).contains(where: { $0.utf8.count > limits.fieldBytes }) { throw fail(.fieldTooLong) }
-        }
-        func checkKVs(_ ops: [KVOp], nOK: (String) -> Bool, vOK: (String) -> Bool, err: RuleValidationError.Code) throws {
-            guard !ops.isEmpty, ops.count <= Self.operationLimit else { throw fail(err) }
-            for op in ops {
-                let name: String?, value: String?, find: String?, regex: (String, Bool)?, allowEmpty: Bool
-                switch op {
-                case .add(let n, let v), .addIfMissing(let n, let v): (name, value, find, regex, allowEmpty) = (n, v, nil, nil, false)
-                case .set(let n, let v), .appendToValue(let n, let v): (name, value, find, regex, allowEmpty) = (n, v, nil, nil, true)
-                case .remove(let n): (name, value, find, regex, allowEmpty) = (n, nil, nil, nil, true)
-                case .findReplace(let n, let f, let r, _): (name, value, find, regex, allowEmpty) = (n, r, f, nil, true)
-                case .regex(let n, let p, let r, let cs): (name, value, find, regex, allowEmpty) = (n, r, p, (p, cs), true)
-                }
-                if let find { try checkFind(find) }
-                try checkLen(name, value)
-                if let (p, cs) = regex { try LegacyRule.compileRegex(p, mode: .find, caseInsensitive: !cs, field: field, tooLongCode: .findTooLong) }
-                if let name, !((allowEmpty && name.isEmpty) || nOK(name)) { throw fail(err) }
-                if let value, !vOK(value) { throw fail(err) }
-            }
-        }
-        switch self {
-        case .mark(let m):
-            guard MarkAction.isNoColorChoice(m.background) || FlowMark.normalizedHex(m.background) != nil else { throw RuleValidationError(code: .invalidMarkColor, field: .markColor) }
-            if let fg = m.foreground, !MarkAction.isNoColorChoice(fg), FlowMark.normalizedHex(fg) == nil { throw RuleValidationError(code: .invalidMarkColor, field: .markForeground) }
-            if let text = m.text, text.utf8.count > limits.markTextBytes { throw RuleValidationError(code: .markTextTooLong, field: .markText) }
-        case .comment(let c):
-            if c.mode == .clear { return }
-            let isFind = c.mode == .findReplace || c.mode == .regex
-            guard !c.text.isEmpty else { throw RuleValidationError(code: isFind ? .emptyCommentFind : .emptyComment, field: isFind ? .commentFind : .commentText) }
-            if c.mode == .regex { try LegacyRule.compileRegex(c.text, mode: .find, caseInsensitive: !c.caseSensitive, field: .commentFind, tooLongCode: .findTooLong) }
-            if c.text.utf8.count > limits.commentBytes { throw RuleValidationError(code: .commentTooLong, field: isFind ? .commentFind : .commentText) }
-            if c.replacement.utf8.count > limits.commentBytes { throw RuleValidationError(code: .commentTooLong, field: .commentText) }
-        case .modifyURL(let e):
-            try checkLen(e.replacement)
-            if e.mode == .set { guard URLEditing.parse(e.replacement, method: "GET") != nil else { throw fail(.invalidURLEdit) } }
-            else if e.mode == .findReplace || e.mode == .regex {
-                try checkFind(e.find)
-                if e.mode == .regex { try LegacyRule.compileRegex(e.find, mode: .find, caseInsensitive: !e.caseSensitive, field: field, tooLongCode: .findTooLong) }
-            }
-        case .modifyQuery(let e):
-            try checkKVs(
-                e.operations.map(\.kvOp),
-                nOK: { !$0.isEmpty && QueryEditing.isValidComponent($0) && !$0.utf8.contains { $0 == 38 || $0 == 61 } },
-                vOK: { QueryEditing.isValidComponent($0) && !$0.utf8.contains(38) }, err: .invalidQueryEdit)
-        case .editCookies(_, let ops):
-            try checkKVs(
-                ops.map(\.kvOp),
-                nOK: { !$0.isEmpty && $0.utf8.allSatisfy { $0 > 32 && $0 != 127 && $0 != 61 && $0 != 59 && $0 != 44 } },
-                vOK: { HTTPMutationValidator.isValidValue($0) && !$0.utf8.contains(59) }, err: .invalidCookieEdit)
-        case .editHeaders(_, let ops):
-            for op in ops.map(\.kvOp) {
-                if case .findReplace(_, let f, let r, _) = op {
-                    try checkFind(f)
-                    try checkLen(r)
-                } else if case .regex(_, let p, let r, let cs) = op {
-                    try checkFind(p)
-                    try checkLen(r)
-                    try LegacyRule.compileRegex(p, mode: .find, caseInsensitive: !cs, field: field, tooLongCode: .findTooLong)
-                }
-            }
-        case .delay(let ms): guard (0...limits.delayMillisecondsMax).contains(ms) else { throw fail(.invalidDelay) }
-        case .returnHandwritten(let resp):
-            switch resp.parse(limits: limits) {
-            case .success: return
-            case .failure(.tooLarge): throw fail(.handwrittenResponseTooLarge)
-            case .failure: throw fail(.invalidHandwrittenResponse)
-            }
-        case .returnPreset(let p):
-            if (p.body?.utf8.count ?? 0) > limits.handwrittenResponseBytes { throw fail(.handwrittenResponseTooLarge) }
-            if (p.location?.utf8.count ?? 0) > limits.fieldBytes || (p.challenge?.utf8.count ?? 0) > limits.fieldBytes { throw fail(.invalidPresetField) }
-            switch p.build() {
-            case .success: return
-            case .failure(.locationRequired): throw fail(.presetNeedsLocation)
-            case .failure: throw fail(.invalidPresetField)
-            }
-        default: return
-        }
+  }
+  switch kind {
+  case .returnFile(let l):
+    try ok((200...599).contains(l.status), .invalidStatus, .mapStatus)
+    try chkRespHs(l.headers)
+  case .returnDirectory(let d, let pre):
+    if chkPre { try RMat(path: .prefix(pre)).validate(limits: lim) }
+    try ok(!d.bookmark.isEmpty && d.bookmark.count <= MDir.maxBookmarkBytes, .invalidDirectory, .directory)
+    try chkLen(d.displayName, lim, .directory)
+    try chkRespHs(d.headers)
+    if chkPre { try ok(pre.hasPrefix("/") && pre.hasSuffix("/"), .directoryNeedsPrefix, .path) }
+  case .mapRemote(let r):
+    try ok(["http", "https"].contains(r.targetScheme.lo), .invalidTarget, .targetScheme)
+    try chkLen(r.targetHost, lim, .targetHost)
+    try ok(MutVal.hostErr(r.targetHost) == nil, .invalidTarget, .targetHost)
+    try ok((1...65_535).contains(r.targetPort), .invalidTarget, .targetPort)
+    if case .replace(let p) = r.path {
+      try chkLen(p, lim, .targetPath)
+      try ok(p.hasPrefix("/") && MutVal.pathErr(p, "GET") == nil, .invalidTarget, .targetPath)
     }
+  case .editHeaders(_, let ops):
+    for (i, op) in ops.enumerated() {
+      let p = op.kvOp, hf = ValErr.Field.headerEdit(index: i)
+      try ok(p.name.u8n <= cap && (p.value?.u8n ?? 0) <= cap, .fieldTooLong, hf)
+      do { try MutVal.chkEdits([op]) }
+      catch let e as MutErr { throw vErr(.invalidHeaderEdit, hf, e) }
+      if chkExt {
+        if let fnd = p.find {
+          try chkFind(fnd)
+          try chkLens(p.value)
+        }
+        if let (rx, cs) = p.rx { try chkRx(rx, .find, !cs, af, big: .findTooLong) }
+      }
+    }
+  case .rewriteBody(_, let rw):
+    guard rw.hasPat else {
+      if rw.operation == .setValue { try chkLen(rw.replacement, lim, .bodyReplacement) }
+      return
+    }
+    if rw.operation == .streamReplace {
+      guard let raw = rw.streamJSONPath else { throw vErr(.invalidStreamJSONPath, .streamJSONPath) }
+      try chkLen(raw, lim, .streamJSONPath)
+      try ok(JSONPath.parse(raw) != nil, .invalidStreamJSONPath, .streamJSONPath)
+    }
+    try ok(!rw.find.isEmpty, .emptyFind, .bodyFind)
+    try ok(rw.find.u8n <= BAct.maxFindBytes, .findTooLong, .bodyFind)
+    try chkLen(rw.replacement, lim, .bodyReplacement)
+    try mapPat(.bodyFind, empty: .emptyFind, big: .findTooLong) {
+      _ = try RxPat(rw.find, mode: rw.effSyntax == .regex ? .find : .literal, caseInsensitive: !rw.caseSensitive)
+    }
+  case .rewriteStatus(let rw):
+    try ok((200...599).contains(rw.status) && (rw.reason.map { $0.count + 4 <= RewriteStatusAction.maxTextCharacters && MutVal.okVal($0) } ?? true), .invalidStatus, .rewriteStatus)
+  case .mark(let m) where chkExt:
+    try ok(MarkAction.isNoColorChoice(m.background) || FlowMark.normalizedHex(m.background) != nil, .invalidMarkColor, .markColor)
+    if let fg = m.foreground { try ok(MarkAction.isNoColorChoice(fg) || FlowMark.normalizedHex(fg) != nil, .invalidMarkColor, .markForeground) }
+    if let t = m.text { try ok(t.u8n <= lim.markTextBytes, .markTextTooLong, .markText) }
+  case .comment(let c) where chkExt && c.mode != .clear:
+    let fnd = c.mode == .findReplace || c.mode == .regex, tf: ValErr.Field = fnd ? .commentFind : .commentText
+    try ok(!c.text.isEmpty, fnd ? .emptyCommentFind : .emptyComment, tf)
+    if c.mode == .regex { try chkRx(c.text, .find, !c.caseSensitive, .commentFind, big: .findTooLong) }
+    try ok(c.text.u8n <= lim.commentBytes, .commentTooLong, tf)
+    try ok(c.replacement.u8n <= lim.commentBytes, .commentTooLong, .commentText)
+  case .modifyURL(let e) where chkExt:
+    try chkLens(e.replacement)
+    if e.mode == .set { try ok(URLEditing.parse(e.replacement, "GET") != nil, .invalidURLEdit) }
+    else if e.mode == .findReplace || e.mode == .regex {
+      try chkFind(e.find)
+      if e.mode == .regex { try chkRx(e.find, .find, !e.caseSensitive, af, big: .findTooLong) }
+    }
+  case .modifyQuery(let e) where chkExt:
+    try chkKVs(e.operations.map(\.kvOp), { !$0.isEmpty && QueryEditing.valid($0) && !$0.utf8.contains { $0 == 38 || $0 == 61 } }, { QueryEditing.valid($0) && !$0.utf8.contains(38) }, .invalidQueryEdit)
+  case .editCookies(_, let ops) where chkExt:
+    try chkKVs(ops.map(\.kvOp), { !$0.isEmpty && $0.utf8.allSatisfy { $0 > 32 && $0 != 127 && $0 != 61 && $0 != 59 && $0 != 44 } }, { MutVal.okVal($0) && !$0.utf8.contains(59) }, .invalidCookieEdit)
+  case .delay(let ms) where chkExt: try ok((0...lim.delayMillisecondsMax).contains(ms), .invalidDelay)
+  case .returnHandwritten(let resp) where chkExt:
+    if case .failure(let e) = resp.parse(limits: lim) { throw vErr(e == .tooLarge ? .handwrittenResponseTooLarge : .invalidHandwrittenResponse, af) }
+  case .returnPreset(let p) where chkExt:
+    try ok((p.body?.u8n ?? 0) <= lim.handwrittenResponseBytes, .handwrittenResponseTooLarge)
+    try ok((p.location?.u8n ?? 0) <= cap && (p.challenge?.u8n ?? 0) <= cap, .invalidPresetField)
+    if case .failure(let e) = p.build() { throw vErr(e == .needLoc ? .presetNeedsLocation : .invalidPresetField, af) }
+  default: break
+  }
 }
-
 extension Rule {
-    public func validate(limits: RulesLimits = RulesLimits()) throws {
-        try LegacyRule.check(name, limits, .name)
-        guard conditions.rows.count <= limits.ruleConditionRows else { throw RuleValidationError(code: .tooManyConditions, field: .conditions) }
-        for (i, row) in conditions.rows.enumerated() {
-            if row.usesLegacyChecks { try row.validate(limits: limits) } else { try row.validateNew(limits: limits, index: i) }
-        }
-        guard !actions.isEmpty else { throw RuleValidationError(code: .noActions, field: .action(index: 0)) }
-        guard actions.count <= limits.ruleActions else { throw RuleValidationError(code: .tooManyActions, field: .action(index: limits.ruleActions)) }
-        for (i, written) in actions.enumerated() {
-            let kind: ActionKind
-            if case .magicString(let text) = written.kind {
-                guard text.utf8.count <= limits.fieldBytes else { throw RuleValidationError(code: .fieldTooLong, field: .action(index: i)) }
-                guard case .success(let resolved) = MagicStringAction.resolve(text) else { throw RuleValidationError(code: .invalidMagicString, field: .action(index: i)) }
-                kind = MagicStringAction.isExit(text) ? .mark(MarkAction(background: "#000000")) : resolved
-            } else { kind = written.kind }
-            try kind.validatePayload(limits: limits)
-            try kind.validateExtra(limits: limits, index: i)
-        }
-        if conditions.judgmentPoint == .completion, let i = actions.firstIndex(where: { !$0.kind.isAnnotation }) {
-            throw RuleValidationError(code: .actionNotAllowedAtCompletion, field: .action(index: i))
-        }
-        if actions.contains(where: { $0.kind.isConnectOnly }) {
-            let allowed: Set<ConditionField> = [.allSessions, .url, .scheme, .host, .port, .clientIP, .clientApp]
-            guard conditions.judgmentPoint == .connect, conditions.rows.allSatisfy({ allowed.contains($0.field) }) else {
-                throw RuleValidationError(code: .connectActionCondition, field: .conditions)
-            }
-            if let i = actions.firstIndex(where: { !$0.kind.canRunAtConnect }) {
-                throw RuleValidationError(code: .connectActionMixed, field: .action(index: i))
-            }
-        }
+  func validate(limits lim: Lim = Lim()) throws {
+    let cs = conditions, acts = actions
+    try chkLen(name, lim, .name)
+    try chk(cs.rows.count <= lim.ruleConditionRows, .tooManyConditions, .conditions)
+    for (i, r) in cs.rows.enumerated() { try r.validate(limits: lim, index: i) }
+    try chk(!acts.isEmpty, .noActions, .action(index: 0))
+    try chk(acts.count <= lim.ruleActions, .tooManyActions, .action(index: lim.ruleActions))
+    for (i, w) in acts.enumerated() {
+      let k: AKind
+      if case .magicString(let t) = w.kind {
+        try chkLen(t, lim, .action(index: i))
+        guard case .success(let res) = MagicStringAction.resolve(t) else { throw vErr(.invalidMagicString, .action(index: i)) }
+        k = MagicStringAction.isExit(t) ? .mark(.init(background: "#000000")) : res
+      } else { k = w.kind }
+      try valAction(k, lim, i)
     }
-
-    public func preparePatterns(in cache: PatternCache = .shared) {
-        for row in conditions.rows {
-            row.legacyMatcher?.preparePatterns(in: cache)
-            if case .current = row.evaluationPath, row.op == .regex, !row.isLegacyNeverMatching, row.field != .magicString {
-                try? cache.prepareRegex(row.value, mode: .find, caseInsensitive: !row.caseSensitive)
-            }
-            if row.field == .magicString, let pat = MagicStringCondition.parse(row.value)?.regexPattern {
-                try? cache.prepareRegex(pat, mode: .find, caseInsensitive: true)
-            }
-        }
-        for action in actions {
-            if case .rewriteBody(_, let rw) = action.kind, rw.usesPattern { try? cache.prepareBodyPattern(rw) }
-        }
-        for r in editRegexes { try? cache.prepareRegex(r.pattern, mode: .find, caseInsensitive: r.caseInsensitive) }
+    if cs.judgmentPoint == .completion, let i = acts.firstIndex(where: { !$0.kind.isAnnotation }) { throw vErr(.actionNotAllowedAtCompletion, .action(index: i)) }
+    if acts.contains(where: { $0.kind.isConnectOnly }) {
+      let ok: Set<CFld> = [.allSessions, .url, .scheme, .host, .port, .clientIP, .clientApp]
+      try chk(cs.judgmentPoint == .connect && cs.rows.allSatisfy { ok.contains($0.field) }, .connectActionCondition, .conditions)
+      if let i = acts.firstIndex(where: { !$0.kind.canRunAtConnect }) { throw vErr(.connectActionMixed, .action(index: i)) }
     }
-
-    var editRegexes: [EditRegex] {
-        actions.flatMap { action -> [EditRegex] in
-            switch action.kind {
-            case .modifyURL(let e) where e.mode == .regex: [EditRegex(pattern: e.find, caseInsensitive: !e.caseSensitive)]
-            case .modifyQuery(let e): e.operations.compactMap(\.kvOp.editRegex)
-            case .editCookies(_, let ops): ops.compactMap(\.kvOp.editRegex)
-            case .editHeaders(_, let ops): ops.compactMap(\.kvOp.editRegex)
-            default: []
-            }
-        }
+  }
+  func prepPats(in c: PCache = .shared) {
+    for r in conditions.rows {
+      r.legacyMatcher?.prepPats(in: c)
+      if case .current = r.evaluationPath, r.op == .regex, !r.neverMatches, r.field != .magicString { try? c.prepRegex(r.value, .find, !r.caseSensitive) }
+      if r.field == .magicString, let p = MagicCond.parse(r.value)?.regexPattern { try? c.prepRegex(p, .find, true) }
     }
+    for a in actions { if case .rewriteBody(_, let rw) = a.kind, rw.hasPat { try? c.prepBody(rw) } }
+    for r in editRxs { try? c.prepRegex(r.pattern, .find, r.caseInsensitive) }
+  }
+  var editRxs: [EditRegex] {
+    actions.flatMap { a -> [EditRegex] in
+      switch a.kind {
+      case .modifyURL(let e) where e.mode == .regex: [.init(pattern: e.find, caseInsensitive: !e.caseSensitive)]
+      case .modifyQuery(let e): e.operations.compactMap(\.kvOp.editRegex)
+      case .editCookies(_, let ops): ops.compactMap(\.kvOp.editRegex)
+      case .editHeaders(_, let ops): ops.compactMap(\.kvOp.editRegex)
+      default: []
+      }
+    }
+  }
 }
-
-extension RuleSnapshot {
-    public func validateStructure(limits: RulesLimits, enforcingRuleCount: Bool = true) throws {
-        func fail(_ code: RuleValidationError.Code) -> RuleValidationError { RuleValidationError(code: code, field: .group) }
-        if enforcingRuleCount, rules.count > limits.ruleCount { throw fail(.tooManyRules) }
-        var groupsByID: [UUID: RuleGroup] = [:]
-        for g in groups { guard groupsByID.updateValue(g, forKey: g.id) == nil else { throw fail(.duplicateID) } }
-        var ruleIDs = Set<UUID>()
-        for r in rules {
-            guard ruleIDs.insert(r.id).inserted else { throw fail(.duplicateID) }
-            if let gid = r.groupID, groupsByID[gid] == nil { throw fail(.unknownGroup) }
-        }
-        var depths: [UUID: Int] = [:]
-        for group in groups {
-            var chain: [RuleGroup] = [], visited = Set<UUID>(), depth = 0, cur: RuleGroup? = group
-            while let g = cur {
-                if let known = depths[g.id] {
-                    depth = known
-                    break
-                }
-                guard visited.insert(g.id).inserted else { throw fail(.groupCycle) }
-                chain.append(g)
-                if let pid = g.parentID {
-                    guard let parent = groupsByID[pid] else { throw fail(.unknownGroup) }
-                    cur = parent
-                } else { cur = nil }
-            }
-            for g in chain.reversed() {
-                depth += 1
-                depths[g.id] = depth
-                if depth > limits.groupDepth { throw fail(.groupTooDeep) }
-            }
-        }
+extension RSnap {
+  func chkStruct(_ lim: Lim, _ count: Bool = false) throws { try validateStructure(limits: lim, enforcingRuleCount: count) }
+  func validateStructure(limits lim: Lim, enforcingRuleCount: Bool = true) throws {
+    if enforcingRuleCount { try chk(rules.count <= lim.ruleCount, .tooManyRules, .group) }
+    var byID: [UUID: RGrp] = [:], rIDs = Set<UUID>(), depths: [UUID: Int] = [:]
+    for g in groups { try chk(byID.updateValue(g, forKey: g.id) == nil, .duplicateID, .group) }
+    for r in rules {
+      try chk(rIDs.insert(r.id).inserted, .duplicateID, .group)
+      if let gid = r.groupID { try chk(byID[gid] != nil, .unknownGroup, .group) }
     }
-}
-
-public enum ActionExecutionWarning: Sendable, Equatable, Hashable, CaseIterable {
-    case requestActionVisibleOnly, matchPointUncertain, requestActionAfterResponseAction
-    case noDecryptNeedsSimpleConditions, multipleManualResponses, afterFinalAction
-    public var isError: Bool { self == .afterFinalAction }
-}
-
-public enum RuleValidation {
-    public static func executionWarnings(_ rule: Rule) -> [Int: [ActionExecutionWarning]] {
-        let recordOnly = rule.conditions.judgmentPoint >= .response, actions = rule.actions.map { $0.expandingMagicString() }
-        let allowNoDecrypt = rule.conditions.rows.allSatisfy {
-            [.allSessions, .url, .host, .scheme, .clientIP].contains($0.field) || ($0.field == .clientApp && ($0.name ?? "").isEmpty)
-        }
-        func isReqSide(_ a: RuleAction) -> Bool { a.kind.direction == .request && !a.kind.isAnnotation }
-        var found: [Int: Set<ActionExecutionWarning>] = [:], ended = false, seenResp = false, manualCount = 0
-        for (i, action) in actions.enumerated() {
-            if ended { found[i, default: []].insert(.afterFinalAction) }
-            if recordOnly, isReqSide(action) { found[i, default: []].insert(.requestActionVisibleOnly) }
-            if !recordOnly, isReqSide(action), seenResp { found[i, default: []].insert(.requestActionAfterResponseAction) }
-            if action.kind.direction == .response { seenResp = true }
-            if case .returnHandwritten = action.kind {
-                manualCount += 1
-                if manualCount > 1 { found[i, default: []].insert(.multipleManualResponses) }
-            }
-            if case .noDecrypt = action.kind, !allowNoDecrypt { found[i, default: []].insert(.noDecryptNeedsSimpleConditions) }
-            if action.isFinalEffective, !(recordOnly && isReqSide(action)) { ended = true }
-        }
-        for (i, set) in found where set.contains(.noDecryptNeedsSimpleConditions) { found[i]?.remove(.requestActionVisibleOnly) }
-        return found.mapValues { set in ActionExecutionWarning.allCases.filter(set.contains) }
+    func depth(_ id: UUID, _ vis: Set<UUID>) throws -> Int {
+      if let d = depths[id] { return d }
+      try chk(!vis.contains(id), .groupCycle, .group)
+      guard let g = byID[id] else { throw vErr(.unknownGroup, .group) }
+      let d = try g.parentID.map { try depth($0, vis.union([id])) + 1 } ?? 1
+      try chk(d <= lim.groupDepth, .groupTooDeep, .group)
+      depths[id] = d
+      return d
     }
+    for g in groups { _ = try depth(g.id, []) }
+  }
+}
+public enum ActionExecutionWarning: Sendable, Hashable, CaseIterable {
+  case requestActionVisibleOnly, matchPointUncertain, requestActionAfterResponseAction
+  case noDecryptNeedsSimpleConditions, multipleManualResponses, afterFinalAction
+  var isError: Bool { self == .afterFinalAction }
+}
+enum RuleValidation {
+  static func executionWarnings(_ rule: Rule) -> [Int: [ActionExecutionWarning]] {
+    let recOnly = rule.conditions.judgmentPoint >= .response, acts = rule.actions.map { $0.expanded() }
+    let okND = rule.conditions.rows.allSatisfy { [.allSessions, .url, .host, .scheme, .clientIP].contains($0.field) || ($0.field == .clientApp && ($0.name ?? "").isEmpty) }
+    func isReq(_ a: REAct) -> Bool { a.kind.direction == .request && !a.kind.isAnnotation }
+    var found: [Int: Set<ActionExecutionWarning>] = [:], ended = false, seenResp = false, man = 0
+    func warn(_ i: Int, _ w: ActionExecutionWarning) { found[i, default: []].insert(w) }
+    for (i, a) in acts.enumerated() {
+      if ended { warn(i, .afterFinalAction) }
+      if recOnly, isReq(a) { warn(i, .requestActionVisibleOnly) }
+      if !recOnly, isReq(a), seenResp { warn(i, .requestActionAfterResponseAction) }
+      if a.kind.direction == .response { seenResp = true }
+      if case .returnHandwritten = a.kind {
+        man += 1
+        if man > 1 { warn(i, .multipleManualResponses) }
+      }
+      if case .noDecrypt = a.kind, !okND { warn(i, .noDecryptNeedsSimpleConditions) }
+      if a.isFinalEffective, !(recOnly && isReq(a)) { ended = true }
+    }
+    for (i, s) in found where s.contains(.noDecryptNeedsSimpleConditions) { found[i]?.remove(.requestActionVisibleOnly) }
+    return found.mapValues { s in ActionExecutionWarning.allCases.filter(s.contains) }
+  }
 }
