@@ -12,7 +12,7 @@ public struct OwnedFileError: Error, Equatable, Sendable {
   public static func == (l: Self, r: Self) -> Bool { l.code == r.code }
 }
 private typealias OF = OwnedFiles
-private typealias Cat = BudgetCat
+typealias BCat = BudgetCat
 private let fRO = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, fDir = O_RDONLY | O_DIRECTORY | O_CLOEXEC
 private func ofErr(_ c: OFErr.Code, _ e: Int32? = nil) -> OFErr { .init(c, errno: e) }
 private func ioErr() -> OFErr { .init(.ioFailure, errno: errno) }
@@ -220,21 +220,21 @@ final class OwnedFileLease: Sendable {
 enum BudgetCat: String, Hashable, CaseIterable { case asset, breakpoint, compose, io, editor, bodyScan }
 public final class OwnedFileBudgets: Sendable {
   struct Snapshot: Equatable {
-    var bytes: [Cat: Int64], peak: [Cat: Int64]
+    var bytes: [BCat: Int64], peak: [BCat: Int64]
     var reservedBytes: Int64 { bytes.values.reduce(0, +) }
   }
-  private let caps: [Cat: Int64], minFree: Int64, freeDisk: @Sendable (URL) -> Int64?
-  private let st = RLock((b: [Cat: Int64](), p: [Cat: Int64]()))
+  private let caps: [BCat: Int64], minFree: Int64, freeDisk: @Sendable (URL) -> Int64?
+  private let st = RLock((b: [BCat: Int64](), p: [BCat: Int64]()))
   init(limits l: Lim, freeDiskBytes: @escaping @Sendable (URL) -> Int64? = volFree) {
     caps = [.asset: l.assetStoreBytes, .breakpoint: l.breakpointSpoolBytes, .compose: l.composeSpoolBytes, .io: l.ioBufferBytes, .editor: l.editorMemoryBytes, .bodyScan: l.bodyScanMemoryBytes].mapValues { Int64(max(0, $0)) }
     (minFree, freeDisk) = (Int64(max(0, l.minimumFreeDiskBytes)), freeDiskBytes)
   }
   func resIO(_ n: Int) throws -> OwnedFileReservation { try reserve(category: .io, bytes: Int64(n)) }
-  func reserve(category c: Cat, bytes n: Int64) throws -> OwnedFileReservation {
+  func reserve(category c: BCat, bytes n: Int64) throws -> OwnedFileReservation {
     try bump(c, n, true)
     return .init(self, c, n)
   }
-  func resExisting(category c: Cat, bytes b: Int64) -> OwnedFileReservation {
+  func resExisting(category c: BCat, bytes b: Int64) -> OwnedFileReservation {
     let n = max(0, b)
     _ = try? bump(c, n, false)
     return .init(self, c, n)
@@ -245,7 +245,7 @@ public final class OwnedFileBudgets: Sendable {
     let (after, ov) = free.subtractingReportingOverflow(max(0, n))
     try chk(!ov && after >= minFree, .insufficientDiskSpace)
   }
-  func bump(_ c: Cat, _ n: Int64, _ cap: Bool) throws {
+  func bump(_ c: BCat, _ n: Int64, _ cap: Bool) throws {
     if cap { try chk(n >= 0, .capacityExceeded) }
     let lim = caps[c] ?? 0
     try st.withLock { s in
@@ -255,7 +255,7 @@ public final class OwnedFileBudgets: Sendable {
       (s.b[c], s.p[c]) = (v, max(s.p[c] ?? 0, v))
     }
   }
-  func give(_ c: Cat, _ n: Int64) {
+  func give(_ c: BCat, _ n: Int64) {
     st.withLock { s in
       let cur = s.b[c] ?? 0
       precondition(n >= 0 && n <= cur, "budget underflow")
@@ -270,9 +270,9 @@ private func volFree(_ d: URL) -> Int64? {
   return ov ? .max : free
 }
 final class OwnedFileReservation: Sendable {
-  let category: Cat
+  let category: BCat
   private let budgets: OFBud, held: RLock<Int64?>
-  init(_ b: OFBud, _ c: Cat, _ n: Int64) { (budgets, category, held) = (b, c, RLock(n)) }
+  init(_ b: OFBud, _ c: BCat, _ n: Int64) { (budgets, category, held) = (b, c, RLock(n)) }
   deinit { release() }
   var bytes: Int64 { held.withLock { $0 ?? 0 } }
   func extend(by n: Int64) throws {
