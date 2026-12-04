@@ -371,14 +371,14 @@ enum ExternalRuleOutcome: Equatable { case saved(id: UUID, enabled: Bool, revisi
   func relocalizeTemplates(current cur: DefaultTemplatePresentation = .init(), others: [DefaultTemplatePresentation]) async {
     guard canMutate else { return }
     var ch = false
-    func reloc<T>(_ xs: [T], _ map: [UUID: (String, Set<String>)], _ id: (T) -> UUID, _ kp: WritableKeyPath<T, String>) -> [T] {
-      xs.map { x in
-        guard let (c, alt) = map[id(x)], x[keyPath: kp] != c, alt.contains(x[keyPath: kp]) else { return x }
+    @MainActor func reloc<T>(_ xs: [T], _ map: [UUID: (String, Set<String>)], _ id: (T) -> UUID, _ kp: WritableKeyPath<T, String>) -> [T] {
+      var out = xs
+      for i in out.indices {
+        guard let (c, alt) = map[id(out[i])], out[i][keyPath: kp] != c, alt.contains(out[i][keyPath: kp]) else { continue }
         ch = true
-        var copy = x
-        copy[keyPath: kp] = c
-        return copy
+        out[i][keyPath: kp] = c
       }
+      return out
     }
     let gm = Dictionary(uniqueKeysWithValues: DefaultTemplateGroupKey.allCases.map { k in (DefaultTemplateCatalog.groupID(k), (cur.groupName(k), Set(others.map { $0.groupName(k) }))) })
     let rm = Dictionary(uniqueKeysWithValues: DefaultTemplateRuleKey.allCases.map { k in (DefaultTemplateCatalog.ruleID(k), (cur.ruleName(k), Set(others.map { $0.ruleName(k) }))) })

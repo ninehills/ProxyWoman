@@ -82,8 +82,8 @@ extension Color {
 @MainActor func toMain(_ o: OpenWindowAction) { MainWindowLocator.bringToFront(openWindow: o) }
 @MainActor func pbCopy(_ s: String) { NSPasteboard.general.clearContents()
   NSPasteboard.general.setString(s, forType: .string) }
-@MainActor func bind<T>(_ g: @escaping @MainActor () -> T, _ s: @escaping @MainActor (T) -> Void) -> Bind<T> { Bind(get: g, set: s) }
-@MainActor func bindOn(_ p: @escaping @MainActor () -> Bool, dismiss: @escaping MAct = {}) -> Bind<Bool> { Bind(get: p, set: { if !$0 { dismiss() } }) }
+@MainActor func bind<T>(_ g: @escaping @MainActor () -> T, _ s: @escaping @MainActor (T) -> Void) -> Bind<T> { Bind(get: { g() }, set: { s($0) }) }
+@MainActor func bindOn(_ p: @escaping @MainActor () -> Bool, dismiss: @escaping MAct = {}) -> Bind<Bool> { Bind(get: { p() }, set: { if !$0 { dismiss() } }) }
 @MainActor func bTog(_ k: String, _ g: @escaping @MainActor () -> Bool, _ s: @escaping @MainActor (Bool) -> Void) -> some View { Toggle(L(k), isOn: bind(g, s)) }
 @MainActor @ViewBuilder func pick<T: Hashable>(_ k: String, _ sel: Bind<T>, _ opts: [(T, String)], hide: Bool = false) -> some View {
   let l = k.isEmpty ? "" : L(k), p = Picker(l, selection: sel) { ForEach(Array(opts.enumerated()), id: \.offset) { Text($1.1).tag($1.0) } }
