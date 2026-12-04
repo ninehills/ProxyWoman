@@ -1,277 +1,206 @@
 import Foundation
-import os
 
-public enum CommandError: Error, Equatable { case needsAuthorization, userCancelled, launchFailed(executable: String, reason: String), failed(String) }
-public protocol CommandRunner: Sendable {
-    func networksetup(_ args: [String]) throws(CommandError) -> String
-    func networksetupPrivileged(_ commands: [[String]]) throws(CommandError)
-    func networksetupPrivileged(groups: [[[String]]]) throws(CommandError)
+private typealias NSP = NetworkSetupParser
+typealias SPSnap = ServiceProxySnapshot
+typealias SPEP = ProxyEndpoint
+typealias SPCErr = CommandError
+enum CommandError: Error, Equatable { case needsAuthorization, userCancelled, launchFailed(executable: String, reason: String), failed(String) }
+protocol CommandRunner: Sendable {
+  func networksetup(_ args: [String]) throws(SPCErr) -> String
+  func networksetupPrivileged(_ commands: [[String]]) throws(SPCErr)
+  func networksetupPrivileged(groups: [[[String]]]) throws(SPCErr)
 }
-extension CommandRunner {
-    public func networksetupPrivileged(groups: [[[String]]]) throws(CommandError) { try networksetupPrivileged(groups.flatMap { $0 }) }
+extension CommandRunner { func networksetupPrivileged(groups: [[[String]]]) throws(SPCErr) { try networksetupPrivileged(groups.flatMap { $0 }) } }
+enum TerminalProxyCommand {
+  static func exportLine(host: String, port: Int) -> String { "export " + ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"].map { "\($0)=http://\(host.bracketedHost):\(port)" }.joined(separator: " ") }
+  static func shellQuoted(_ text: String) -> String { "'" + text.replacing("'", with: #"'\''"#) + "'" }
 }
-
-public enum TerminalProxyCommand {
-    public static func exportLine(host: String, port: Int) -> String {
-        let url = "http://\(host.contains(":") ? "[\(host)]" : host):\(port)"
-        return "export " + ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"].map { "\($0)=\(url)" }.joined(separator: " ")
+struct ProcessCommandRunner: CommandRunner {
+  static let networksetupPath = "/usr/sbin/networksetup"
+  func networksetup(_ args: [String]) throws(SPCErr) -> String {
+    let r = try Self.run(Self.networksetupPath, args)
+    if let err = Self.classify(status: r.status, stdout: r.stdout, stderr: r.stderr) { throw err }
+    return r.stdout
+  }
+  func networksetupPrivileged(_ cmds: [[String]]) throws(SPCErr) { if !cmds.isEmpty { try runPriv(Self.privilegedScript(for: cmds)) } }
+  func networksetupPrivileged(groups: [[[String]]]) throws(SPCErr) {
+    let g = groups.filter { !$0.isEmpty }
+    try g.count > 1 ? runPriv(Self.privilegedScript(forGroups: g)) : networksetupPrivileged(g.flatMap { $0 })
+  }
+  private func runPriv(_ s: String) throws(SPCErr) {
+    let r = try Self.run("/usr/bin/osascript", ["-e", Self.appleScript(forShellScript: s)])
+    if let err = Self.classifyOsascript(status: r.status, output: r.stderr + r.stdout) { throw err }
+  }
+  static func classify(status: Int32, stdout: String, stderr: String) -> SPCErr? {
+    let ps = [stderr, stdout].map(\.trimmed)
+    guard status != 0 || ps.contains(where: { $0.hasPrefix("** Error") }) else { return nil }
+    let t = ps.filter { !$0.isEmpty }.joined(separator: "\n")
+    return t.lwr.contains("admin") ? .needsAuthorization : .failed(t)
+  }
+  static func classifyOsascript(status: Int32, output: String) -> SPCErr? { status == 0 ? nil : (output.trimmed.contains("(-128)") ? .userCancelled : .failed(output.trimmed)) }
+  static func privilegedScript(for cmds: [[String]]) -> String { cmds.map { ([networksetupPath] + $0.map(TerminalProxyCommand.shellQuoted)).joined(separator: " ") }.joined(separator: " && ") }
+  static func privilegedScript(forGroups gs: [[[String]]]) -> String { (["fail=0"] + gs.map { "\(privilegedScript(for: $0)) || fail=1" } + ["exit $fail"]).joined(separator: "; ") }
+  static func appleScript(forShellScript s: String) -> String { "do shell script \"\(s.replacing("\\", with: "\\\\").replacing("\"", with: "\\\""))\" with administrator privileges" }
+  static func run(_ exe: String, _ args: [String]) throws(SPCErr) -> (status: Int32, stdout: String, stderr: String) {
+    let p = Process(), out = Pipe(), err = Pipe(), eb = PLock(initialState: Data()), g = DispatchGroup()
+    (p.executableURL, p.arguments, p.standardOutput, p.standardError) = (URL(fileURLWithPath: exe), args, out, err)
+    do { try p.run() } catch { throw .launchFailed(executable: exe, reason: error.localizedDescription) }
+    g.enter()
+    DispatchQueue.global().async {
+      eb.withLock { $0 = err.fileHandleForReading.readDataToEndOfFile() }
+      g.leave()
     }
-    public static func shellQuoted(_ text: String) -> String { "'" + text.replacing("'", with: #"'\''"#) + "'" }
+    let od = out.fileHandleForReading.readDataToEndOfFile()
+    g.wait()
+    p.waitUntilExit()
+    return (p.terminationStatus, String(decoding: od, as: UTF8.self), String(decoding: eb.withLock { $0 }, as: UTF8.self))
+  }
 }
-
-public struct ProcessCommandRunner: CommandRunner {
-    static let networksetupPath = "/usr/sbin/networksetup"
-    public init() {}
-    public func networksetup(_ args: [String]) throws(CommandError) -> String {
-        let r = try Self.run(Self.networksetupPath, args)
-        if let err = Self.classify(status: r.status, stdout: r.stdout, stderr: r.stderr) { throw err }
-        return r.stdout
-    }
-    public func networksetupPrivileged(_ commands: [[String]]) throws(CommandError) {
-        if !commands.isEmpty { try runPrivileged(script: Self.privilegedScript(for: commands)) }
-    }
-    public func networksetupPrivileged(groups: [[[String]]]) throws(CommandError) {
-        let nonEmpty = groups.filter { !$0.isEmpty }
-        guard nonEmpty.count > 1 else { return try networksetupPrivileged(nonEmpty.flatMap { $0 }) }
-        try runPrivileged(script: Self.privilegedScript(forGroups: nonEmpty))
-    }
-    private func runPrivileged(script: String) throws(CommandError) {
-        let r = try Self.run("/usr/bin/osascript", ["-e", Self.appleScript(forShellScript: script)])
-        if let err = Self.classifyOsascript(status: r.status, output: r.stderr + r.stdout) { throw err }
-    }
-    static func classify(status: Int32, stdout: String, stderr: String) -> CommandError? {
-        let trimmed = [stderr, stdout].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard status != 0 || trimmed.contains(where: { $0.hasPrefix("** Error") }) else { return nil }
-        let text = trimmed.filter { !$0.isEmpty }.joined(separator: "\n")
-        return text.lowercased().contains("admin") ? .needsAuthorization : .failed(text)
-    }
-    static func classifyOsascript(status: Int32, output: String) -> CommandError? {
-        guard status != 0 else { return nil }
-        let text = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.contains("(-128)") ? .userCancelled : .failed(text)
-    }
-    static func privilegedScript(for commands: [[String]]) -> String { commands.map { ([networksetupPath] + $0.map(shellQuote)).joined(separator: " ") }.joined(separator: " && ") }
-    static func privilegedScript(forGroups groups: [[[String]]]) -> String { (["fail=0"] + groups.map { "\(privilegedScript(for: $0)) || fail=1" } + ["exit $fail"]).joined(separator: "; ") }
-    static func shellQuote(_ arg: String) -> String { TerminalProxyCommand.shellQuoted(arg) }
-    static func appleScriptLiteral(_ text: String) -> String { text.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }
-    static func appleScript(forShellScript script: String) -> String { "do shell script \"\(appleScriptLiteral(script))\" with administrator privileges" }
-    static func run(_ executable: String, _ args: [String]) throws(CommandError) -> (status: Int32, stdout: String, stderr: String) {
-        let process = Process(), outPipe = Pipe(), errPipe = Pipe()
-        (process.executableURL, process.arguments, process.standardOutput, process.standardError) = (URL(fileURLWithPath: executable), args, outPipe, errPipe)
-        do { try process.run() } catch { throw .launchFailed(executable: executable, reason: error.localizedDescription) }
-        let errData = OSAllocatedUnfairLock(initialState: Data()), errDone = DispatchGroup()
-        errDone.enter()
-        DispatchQueue.global().async {
-            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
-            errData.withLock { $0 = data }
-            errDone.leave()
-        }
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        errDone.wait()
-        process.waitUntilExit()
-        return (process.terminationStatus, String(decoding: outData, as: UTF8.self), String(decoding: errData.withLock { $0 }, as: UTF8.self))
-    }
-}
-
-public enum SystemProxyError: Error, Equatable, Sendable { case invalidPort(Int), invalidBackup }
-public enum RestoreOutcome: Equatable, Sendable { case nothingToRestore, restored }
-public struct ProxyEndpoint: Codable, Equatable, Sendable {
-    public var enabled: Bool, host: String, port: Int
-    public init(enabled: Bool, host: String, port: Int) { (self.enabled, self.host, self.port) = (enabled, host, port) }
-}
-public struct ServiceProxySnapshot: Codable, Equatable, Sendable {
-    public var service: String, web: ProxyEndpoint, secureWeb: ProxyEndpoint, bypassDomains: [String]
-    public init(service: String, web: ProxyEndpoint, secureWeb: ProxyEndpoint, bypassDomains: [String]) {
-        (self.service, self.web, self.secureWeb, self.bypassDomains) = (service, web, secureWeb, bypassDomains)
-    }
-}
-
+enum SystemProxyError: Error, Equatable, Sendable { case invalidPort(Int), invalidBackup }
+enum RestoreOutcome: Equatable, Sendable { case nothingToRestore, restored }
+struct ProxyEndpoint: Codable, Equatable, Sendable { var enabled: Bool, host: String, port: Int }
+struct ServiceProxySnapshot: Codable, Equatable, Sendable { var service: String, web: ProxyEndpoint, secureWeb: ProxyEndpoint, bypassDomains: [String] }
 enum NetworkSetupParser {
-    static func services(_ output: String) -> [String] { lines(output).dropFirst().filter { !$0.hasPrefix("*") } }
-    static func allServices(_ output: String) -> [String] { lines(output).dropFirst().map { $0.hasPrefix("*") ? String($0.dropFirst()) : $0 } }
-    static func endpoint(_ output: String) -> ProxyEndpoint {
-        var r = ProxyEndpoint(enabled: false, host: "", port: 0)
-        for line in lines(output) {
-            guard let colon = line.firstIndex(of: ":") else { continue }
-            let key = line[..<colon].trimmingCharacters(in: .whitespaces), val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            switch key {
-            case "Enabled": r.enabled = val.lowercased() == "yes"
-            case "Server": r.host = val
-            case "Port": r.port = Int(val) ?? 0
-            default: break
-            }
-        }
-        return r
-    }
-    static func bypassDomains(_ output: String) -> [String] { output.contains("aren't any bypass domains") ? [] : lines(output) }
-    private static func lines(_ output: String) -> [String] { output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
+  static func services(_ s: String) -> [String] { lines(s).dropFirst().filter { !$0.hasPrefix("*") } }
+  static func allServices(_ s: String) -> [String] { lines(s).dropFirst().map { $0.hasPrefix("*") ? String($0.dropFirst()) : $0 } }
+  static func endpoint(_ s: String) -> SPEP {
+    let kv = Dictionary(lines(s).compactMap { l -> (String, String)? in l.firstIndex(of: ":").map { (l[..<$0].trimmed, l[l.index(after: $0)...].trimmed) } }, uniquingKeysWith: { _, b in b })
+    return SPEP(enabled: kv["Enabled"]?.lwr == "yes", host: kv["Server"] ?? "", port: kv["Port"].flatMap(Int.init) ?? 0)
+  }
+  static func bypassDomains(_ s: String) -> [String] { s.contains("aren't any bypass domains") ? [] : lines(s) }
+  private static func lines(_ s: String) -> [String] { s.split(whereSeparator: \.isNewline).map(\.trimmed).filter { !$0.isEmpty } }
 }
-
-struct ProxyBackup: Codable, Equatable, Sendable {
-    private struct LegacyPortRange: Decodable { var lower: Int, upper: Int }
-    static let legacyOwnPorts = Set(9090...9099), loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
-    var ownHost: String, ownPorts: Set<Int>, services: [ServiceProxySnapshot], addedBypass: [String] = []
-    private enum CodingKeys: String, CodingKey { case ownHost, ownPorts, services, addedBypass }
-    init(ownHost: String, ownPorts: Set<Int>, services: [ServiceProxySnapshot], addedBypass: [String] = []) {
-        (self.ownHost, self.ownPorts, self.services, self.addedBypass) = (ownHost, ownPorts, services, addedBypass)
-    }
-    init(from decoder: any Decoder) throws {
-        let v = try decoder.container(keyedBy: CodingKeys.self)
-        (ownHost, services, addedBypass) = (
-            try v.decode(String.self, forKey: .ownHost), try v.decode([ServiceProxySnapshot].self, forKey: .services),
-            try v.decodeIfPresent([String].self, forKey: .addedBypass) ?? [])
-        let ports: [Int]
-        if let exact = try? v.decode([Int].self, forKey: .ownPorts) { ports = exact }
-        else {
-            let old = try v.decode(LegacyPortRange.self, forKey: .ownPorts)
-            ports = [old.lower, old.upper]
-        }
-        guard !ports.isEmpty, ports.allSatisfy({ (1...65535).contains($0) }) else { throw SystemProxyError.invalidBackup }
-        ownPorts = Set(ports)
-    }
-    func encode(to encoder: any Encoder) throws {
-        var v = encoder.container(keyedBy: CodingKeys.self)
-        try v.encode(ownHost, forKey: .ownHost)
-        try v.encode(ownPorts.sorted(), forKey: .ownPorts)
-        try v.encode(services, forKey: .services)
-        if !addedBypass.isEmpty { try v.encode(addedBypass, forKey: .addedBypass) }
-    }
-    func isOurs(_ e: ProxyEndpoint) -> Bool {
-        e.enabled && ownPorts.contains(e.port) && (Self.loopbackHosts.contains(e.host.lowercased()) || e.host.lowercased() == ownHost.lowercased())
-    }
-    static func mergedBypass(_ original: [String], adding added: [String]) -> [String] {
-        var seen = Set(original.map { $0.lowercased() }), result = original
-        for host in added where seen.insert(host.lowercased()).inserted { result.append(host) }
-        return result
-    }
-    static func decode(_ data: Data) throws -> ProxyBackup {
-        let dec = JSONDecoder()
-        if let backup = try? dec.decode(ProxyBackup.self, from: data) { return backup }
-        guard let services = try? dec.decode([ServiceProxySnapshot].self, from: data) else { throw SystemProxyError.invalidBackup }
-        return ProxyBackup(ownHost: "127.0.0.1", ownPorts: legacyOwnPorts, services: services)
-    }
+struct ProxyBackup: Equatable, Sendable, Codable {
+  static let legacyOwnPorts = Set(9090...9099), loopbackHosts: Set<String> = ["127.0.0.1", "localhost", "::1"]
+  var ownHost: String, ownPorts: Set<Int>, services: [SPSnap], addedBypass: [String] = []
+  private struct LegacyRange: Decodable { var lower: Int, upper: Int }
+  private enum CodingKeys: String, CodingKey { case ownHost, ownPorts, services, addedBypass }
+  init(ownHost: String, ownPorts: Set<Int>, services: [SPSnap], addedBypass: [String] = []) { (self.ownHost, self.ownPorts, self.services, self.addedBypass) = (ownHost, ownPorts, services, addedBypass) }
+  init(from dec: any Decoder) throws {
+    let v = try dec.container(keyedBy: CodingKeys.self)
+    (ownHost, services, addedBypass) = (try v.decode(String.self, forKey: .ownHost), try v.decode([SPSnap].self, forKey: .services), try v.decodeIfPresent([String].self, forKey: .addedBypass) ?? [])
+    let ps = (try? v.decode([Int].self, forKey: .ownPorts)) ?? (try? v.decode(LegacyRange.self, forKey: .ownPorts)).map { [$0.lower, $0.upper] } ?? []
+    guard !ps.isEmpty, ps.allSatisfy({ (1...65535).contains($0) }) else { throw SystemProxyError.invalidBackup }
+    ownPorts = Set(ps)
+  }
+  func encode(to enc: any Encoder) throws {
+    var v = enc.container(keyedBy: CodingKeys.self)
+    try v.encode(ownHost, forKey: .ownHost)
+    try v.encode(ownPorts.sorted(), forKey: .ownPorts)
+    try v.encode(services, forKey: .services)
+    if !addedBypass.isEmpty { try v.encode(addedBypass, forKey: .addedBypass) }
+  }
+  func isOurs(_ e: SPEP) -> Bool { e.enabled && ownPorts.contains(e.port) && (Self.loopbackHosts.contains(e.host.lwr) || e.host.lwr == ownHost.lwr) }
+  static func mergedBypass(_ orig: [String], adding add: [String]) -> [String] {
+    var seen = Set(orig.map { $0.lwr })
+    return orig + add.filter { seen.insert($0.lwr).inserted }
+  }
+  static func decode(_ data: Data) throws -> ProxyBackup {
+    let d = JSONDecoder()
+    if let b = try? d.decode(ProxyBackup.self, from: data) { return b }
+    guard let s = try? d.decode([SPSnap].self, from: data) else { throw SystemProxyError.invalidBackup }
+    return ProxyBackup(ownHost: "127.0.0.1", ownPorts: legacyOwnPorts, services: s)
+  }
 }
-
-public final class SystemProxyController: Sendable {
-    private let runner: CommandRunner, backupURL: URL
-    public init(runner: CommandRunner, backupURL: URL) { (self.runner, self.backupURL) = (runner, backupURL) }
-    public var isEnabledByUs: Bool { FileManager.default.fileExists(atPath: backupURL.path) }
-    public func snapshot() throws -> [ServiceProxySnapshot] {
-        try NetworkSetupParser.services(try runner.networksetup(["-listallnetworkservices"])).map { s in
-            ServiceProxySnapshot(
-                service: s, web: NetworkSetupParser.endpoint(try runner.networksetup(["-getwebproxy", s])),
-                secureWeb: NetworkSetupParser.endpoint(try runner.networksetup(["-getsecurewebproxy", s])),
-                bypassDomains: NetworkSetupParser.bypassDomains(try runner.networksetup(["-getproxybypassdomains", s])))
-        }
+final class SystemProxyController: Sendable {
+  private let runner: CommandRunner, backupURL: URL
+  init(runner: CommandRunner, backupURL: URL) { (self.runner, self.backupURL) = (runner, backupURL) }
+  var isEnabledByUs: Bool { FileManager.default.fileExists(atPath: backupURL.path) }
+  private func ns(_ a: [String]) throws(SPCErr) -> String { try runner.networksetup(a) }
+  func snapshot() throws -> [SPSnap] {
+    try NSP.services(try ns(["-listallnetworkservices"])).map {
+      .init(service: $0, web: NSP.endpoint(try ns(["-getwebproxy", $0])),
+        secureWeb: NSP.endpoint(try ns(["-getsecurewebproxy", $0])), bypassDomains: NSP.bypassDomains(try ns(["-getproxybypassdomains", $0])))
     }
-    public func enable(host: String, port: Int, bypass: [String] = []) throws {
-        guard (1...65535).contains(port) else { throw SystemProxyError.invalidPort(port) }
-        let original: ProxyBackup, targets: [ServiceProxySnapshot]
-        if let loaded = try loadBackup() {
-            var existing = loaded
-            existing.ownPorts.insert(port)
-            if existing != loaded { try writeBackup(existing) }
-            (original, targets) = (existing, onlyExisting(existing.services))
-        } else {
-            let services = try snapshot()
-            (original, targets) = (ProxyBackup(ownHost: host, ownPorts: [port], services: services, addedBypass: bypass), services)
-            try writeBackup(original)
-        }
-        let groups: [(service: String, commands: [[String]])] = targets.map { snap in
-            var cmds = [["-setwebproxy", snap.service, host, String(port)], ["-setsecurewebproxy", snap.service, host, String(port)]]
-            if !original.addedBypass.isEmpty { cmds.append(["-setproxybypassdomains", snap.service] + ProxyBackup.mergedBypass(snap.bypassDomains, adding: original.addedBypass)) }
-            return (snap.service, cmds)
-        }
-        if let failure = apply(groups, independent: false, allowPrivileged: true).first {
-            rollback(to: original)
-            throw failure.error
-        }
+  }
+  func enable(host: String, port: Int, bypass: [String] = []) throws {
+    guard (1...65535).contains(port) else { throw SystemProxyError.invalidPort(port) }
+    let orig: ProxyBackup, targets: [SPSnap]
+    if var ex = try loadBackup() {
+      if ex.ownPorts.insert(port).inserted { try writeBackup(ex) }
+      (orig, targets) = (ex, onlyExisting(ex.services))
+    } else {
+      let svcs = try snapshot()
+      (orig, targets) = (ProxyBackup(ownHost: host, ownPorts: [port], services: svcs, addedBypass: bypass), svcs)
+      try writeBackup(orig)
     }
-    @discardableResult public func disable() throws -> RestoreOutcome {
-        guard let backup = try loadBackup() else { return .nothingToRestore }
-        try restore(backup, allowPrivileged: true)
-        return .restored
+    let gs = targets.map { s in
+      let bp = orig.addedBypass.isEmpty ? [] : [["-setproxybypassdomains", s.service] + ProxyBackup.mergedBypass(s.bypassDomains, adding: orig.addedBypass)]
+      return (s.service, [["-setwebproxy", s.service, host, "\(port)"], ["-setsecurewebproxy", s.service, host, "\(port)"]] + bp)
     }
-    @discardableResult public func recoverIfNeeded() throws -> RestoreOutcome { isEnabledByUs ? try disable() : .nothingToRestore }
-    public func originalSettings() throws -> [ServiceProxySnapshot] { try loadBackup()?.services ?? snapshot() }
-    public static func upstream(from snapshots: [ServiceProxySnapshot], ownPort: Int) -> (host: String, port: Int, bypass: [String])? { upstream(from: snapshots, ownPorts: ownPort...ownPort) }
-    public static func upstream(from snapshots: [ServiceProxySnapshot], ownPorts: ClosedRange<Int>) -> (host: String, port: Int, bypass: [String])? {
-        func isForeign(_ e: ProxyEndpoint) -> Bool { e.enabled && !e.host.isEmpty && !(ownPorts.contains(e.port) && ProxyBackup.loopbackHosts.contains(e.host.lowercased())) }
-        if let s = snapshots.first(where: { isForeign($0.secureWeb) }) { return (s.secureWeb.host, s.secureWeb.port, s.bypassDomains) }
-        if let s = snapshots.first(where: { isForeign($0.web) }) { return (s.web.host, s.web.port, s.bypassDomains) }
-        return nil
+    if let fail = apply(gs, false, true).first {
+      do { try restore(orig, false) } catch { if (try? snapshot()) == orig.services { try? FileManager.default.removeItem(at: backupURL) } }
+      throw fail.1
     }
-    private static func restoreCommands(service: String, kind: String, endpoint: ProxyEndpoint) -> [[String]] {
-        var cmds: [[String]] = []
-        if endpoint.enabled || !endpoint.host.isEmpty { cmds.append(["-set\(kind)", service, endpoint.host, String(endpoint.port)]) }
-        if !endpoint.enabled { cmds.append(["-set\(kind)state", service, "off"]) }
-        return cmds
-    }
-    private func apply(_ groups: [(service: String, commands: [[String]])], independent: Bool, allowPrivileged: Bool) -> [(service: String, error: CommandError)] {
-        var failures: [(service: String, error: CommandError)] = [], isFirst = true
-        for group in groups {
-            for command in group.commands {
-                let wasFirst = isFirst
-                isFirst = false
-                do { _ = try runner.networksetup(command) } catch {
-                    if wasFirst, allowPrivileged, error == .needsAuthorization {
-                        do {
-                            try runner.networksetupPrivileged(groups: groups.map(\.commands))
-                            return []
-                        } catch { return groups.map { ($0.service, error) } }
-                    }
-                    failures.append((group.service, error))
-                    if !independent { return failures }
-                    break
-                }
-            }
-        }
-        return failures
-    }
-    private func onlyExisting(_ snapshots: [ServiceProxySnapshot]) -> [ServiceProxySnapshot] {
-        guard let output = try? runner.networksetup(["-listallnetworkservices"]) else { return snapshots }
-        let existing = Set(NetworkSetupParser.allServices(output))
-        return snapshots.filter { existing.contains($0.service) }
-    }
-    private func restore(_ backup: ProxyBackup, allowPrivileged: Bool) throws {
-        let present = onlyExisting(backup.services)
-        var failures: [(service: String, error: CommandError)] = [], groups: [(service: String, commands: [[String]])] = []
-        for snap in present {
+  }
+  @discardableResult func disable() throws -> RestoreOutcome {
+    guard let b = try loadBackup() else { return .nothingToRestore }
+    try restore(b, true)
+    return .restored
+  }
+  @discardableResult func recoverIfNeeded() throws -> RestoreOutcome { isEnabledByUs ? try disable() : .nothingToRestore }
+  func originalSettings() throws -> [SPSnap] { try loadBackup()?.services ?? snapshot() }
+  static func upstream(from snaps: [SPSnap], ownPort: Int) -> (host: String, port: Int, bypass: [String])? { upstream(from: snaps, ownPorts: ownPort...ownPort) }
+  static func upstream(from snaps: [SPSnap], ownPorts: ClosedRange<Int>) -> (host: String, port: Int, bypass: [String])? {
+    func foreign(_ e: SPEP) -> Bool { e.enabled && !e.host.isEmpty && !(ownPorts.contains(e.port) && ProxyBackup.loopbackHosts.contains(e.host.lwr)) }
+    return snaps.first(where: { foreign($0.secureWeb) }).map { ($0.secureWeb.host, $0.secureWeb.port, $0.bypassDomains) } ?? snaps.first(where: { foreign($0.web) }).map { ($0.web.host, $0.web.port, $0.bypassDomains) }
+  }
+  private static func restoreCmds(_ svc: String, _ k: String, _ ep: SPEP) -> [[String]] { (ep.enabled || !ep.host.isEmpty ? [["-set\(k)", svc, ep.host, "\(ep.port)"]] : []) + (ep.enabled ? [] : [["-set\(k)state", svc, "off"]]) }
+  private func apply(_ gs: [(String, [[String]])], _ indep: Bool, _ priv: Bool) -> [(String, SPCErr)] {
+    var fails: [(String, SPCErr)] = [], first = true
+    for g in gs {
+      for cmd in g.1 {
+        let isFirst = first
+        first = false
+        do { _ = try ns(cmd) } catch {
+          if isFirst, priv, error == .needsAuthorization {
             do {
-                let web = NetworkSetupParser.endpoint(try runner.networksetup(["-getwebproxy", snap.service]))
-                let secure = NetworkSetupParser.endpoint(try runner.networksetup(["-getsecurewebproxy", snap.service]))
-                var cmds: [[String]] = []
-                if backup.isOurs(web) { cmds += Self.restoreCommands(service: snap.service, kind: "webproxy", endpoint: snap.web) }
-                if backup.isOurs(secure) { cmds += Self.restoreCommands(service: snap.service, kind: "securewebproxy", endpoint: snap.secureWeb) }
-                if !backup.addedBypass.isEmpty {
-                    let cur = NetworkSetupParser.bypassDomains(try runner.networksetup(["-getproxybypassdomains", snap.service]))
-                    if cur == ProxyBackup.mergedBypass(snap.bypassDomains, adding: backup.addedBypass) {
-                        cmds.append(["-setproxybypassdomains", snap.service] + (snap.bypassDomains.isEmpty ? ["Empty"] : snap.bypassDomains))
-                    }
-                }
-                if !cmds.isEmpty { groups.append((snap.service, cmds)) }
-            } catch { failures.append((snap.service, error)) }
+              try runner.networksetupPrivileged(groups: gs.map(\.1))
+              return []
+            } catch { return gs.map { ($0.0, error) } }
+          }
+          fails.append((g.0, error))
+          if !indep { return fails }
+          break
         }
-        failures += apply(groups, independent: true, allowPrivileged: allowPrivileged)
-        guard let first = failures.first else { return try FileManager.default.removeItem(at: backupURL) }
-        let failed = Set(failures.map(\.service))
-        var remaining = backup
-        remaining.services = present.filter { failed.contains($0.service) }
-        try? writeBackup(remaining)
-        throw first.error
+      }
     }
-    private func rollback(to original: ProxyBackup) {
-        do { try restore(original, allowPrivileged: false) }
-        catch { if let cur = try? snapshot(), cur == original.services { try? FileManager.default.removeItem(at: backupURL) } }
+    return fails
+  }
+  private func onlyExisting(_ snaps: [SPSnap]) -> [SPSnap] {
+    guard let out = try? ns(["-listallnetworkservices"]) else { return snaps }
+    let ex = Set(NSP.allServices(out))
+    return snaps.filter { ex.contains($0.service) }
+  }
+  private func restore(_ b: ProxyBackup, _ priv: Bool) throws {
+    let pres = onlyExisting(b.services)
+    var fails: [(String, SPCErr)] = [], gs: [(String, [[String]])] = []
+    for s in pres {
+      do {
+        var cmds: [[String]] = []
+        if b.isOurs(NSP.endpoint(try ns(["-getwebproxy", s.service]))) { cmds += Self.restoreCmds(s.service, "webproxy", s.web) }
+        if b.isOurs(NSP.endpoint(try ns(["-getsecurewebproxy", s.service]))) { cmds += Self.restoreCmds(s.service, "securewebproxy", s.secureWeb) }
+        if !b.addedBypass.isEmpty, NSP.bypassDomains(try ns(["-getproxybypassdomains", s.service])) == ProxyBackup.mergedBypass(s.bypassDomains, adding: b.addedBypass) {
+          cmds.append(["-setproxybypassdomains", s.service] + (s.bypassDomains.isEmpty ? ["Empty"] : s.bypassDomains))
+        }
+        if !cmds.isEmpty { gs.append((s.service, cmds)) }
+      } catch { fails.append((s.service, error)) }
     }
-    private func loadBackup() throws -> ProxyBackup? {
-        guard isEnabledByUs else { return nil }
-        do { return try ProxyBackup.decode(Data(contentsOf: backupURL)) } catch { throw SystemProxyError.invalidBackup }
-    }
-    private func writeBackup(_ backup: ProxyBackup) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try FileManager.default.createDirectory(at: backupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try encoder.encode(backup).write(to: backupURL, options: .atomic)
-    }
+    fails += apply(gs, true, priv)
+    guard let first = fails.first else { return try FileManager.default.removeItem(at: backupURL) }
+    var rem = b
+    rem.services = pres.filter { Set(fails.map(\.0)).contains($0.service) }
+    try? writeBackup(rem)
+    throw first.1
+  }
+  private func loadBackup() throws -> ProxyBackup? {
+    guard isEnabledByUs else { return nil }
+    do { return try ProxyBackup.decode(Data(contentsOf: backupURL)) } catch { throw SystemProxyError.invalidBackup }
+  }
+  private func writeBackup(_ b: ProxyBackup) throws {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    try FileManager.default.createDirectory(at: backupURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try enc.encode(b).write(to: backupURL, options: .atomic)
+  }
 }

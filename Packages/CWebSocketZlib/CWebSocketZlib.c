@@ -1,76 +1,65 @@
-// SPDX-License-Identifier: Apache-2.0
-// Original adapter for the public system zlib API. No vendored implementation.
 #include "CWebSocketZlib.h"
 #include <limits.h>
 #include <string.h>
-struct PWWSInflater {
-    z_stream stream;
-    void *context;
-    PWWSAlloc alloc;
-    PWWSFree free_fn;
-};
-// malloc alignment is preserved for zlib, and the header itself is budgeted.
-typedef union { max_align_t alignment; size_t bytes; } PWWSAllocation;
-static voidpf allocate_block(voidpf opaque, uInt items, uInt size) {
-    PWWSInflater *owner = opaque;
-    if (size && items > SIZE_MAX / size) return NULL;
-    size_t bytes = (size_t)items * size;
-    if (bytes > SIZE_MAX - sizeof(PWWSAllocation)) return NULL;
-    bytes += sizeof(PWWSAllocation);
-    PWWSAllocation *block = owner->alloc(owner->context, bytes);
-    if (!block) return NULL;
-    block->bytes = bytes;
-    return block + 1;
+struct PWWSInflater { z_stream s; void *ctx; PWWSAlloc alloc; PWWSFree free_fn; };
+typedef union { max_align_t a; size_t bytes; } PWWSAllocHdr;
+static voidpf alloc_blk(voidpf op, uInt n, uInt sz) {
+  PWWSInflater *o = op;
+  if (sz && n > SIZE_MAX / sz) return NULL;
+  size_t b = (size_t)n * sz;
+  if (b > SIZE_MAX - sizeof(PWWSAllocHdr)) return NULL;
+  b += sizeof(PWWSAllocHdr);
+  PWWSAllocHdr *h = o->alloc(o->ctx, b);
+  if (!h) return NULL;
+  h->bytes = b;
+  return h + 1;
 }
-static void free_block(voidpf opaque, voidpf pointer) {
-    if (!pointer) return;
-    PWWSInflater *owner = opaque;
-    PWWSAllocation *block = (PWWSAllocation *)pointer - 1;
-    owner->free_fn(owner->context, block, block->bytes);
+static void free_blk(voidpf op, voidpf p) {
+  if (!p) return;
+  PWWSInflater *o = op;
+  PWWSAllocHdr *h = (PWWSAllocHdr *)p - 1;
+  o->free_fn(o->ctx, h, h->bytes);
 }
-PWWSInflater *pwws_create(int bits, void *context, PWWSAlloc alloc, PWWSFree free_fn, int *status) {
-    if (!status) return NULL;
-    *status = Z_STREAM_ERROR;
-    if (bits < 8 || bits > 15 || !alloc || !free_fn) return NULL;
-    PWWSInflater *owner = alloc(context, sizeof(*owner));
-    if (!owner) { *status = Z_MEM_ERROR; return NULL; }
-    memset(owner, 0, sizeof(*owner));
-    owner->context = context; owner->alloc = alloc; owner->free_fn = free_fn;
-    owner->stream.zalloc = allocate_block; owner->stream.zfree = free_block; owner->stream.opaque = owner;
-    *status = inflateInit2_(&owner->stream, -bits, ZLIB_VERSION, sizeof(z_stream));
-    if (*status != Z_OK) { free_fn(context, owner, sizeof(*owner)); return NULL; }
-    return owner;
+PWWSInflater *pwws_create(int bits, void *ctx, PWWSAlloc alloc, PWWSFree free_fn, int *st) {
+  if (!st) return NULL;
+  *st = Z_STREAM_ERROR;
+  if (bits < 8 || bits > 15 || !alloc || !free_fn) return NULL;
+  PWWSInflater *o = alloc(ctx, sizeof(*o));
+  if (!o) { *st = Z_MEM_ERROR; return NULL; }
+  memset(o, 0, sizeof(*o));
+  o->ctx = ctx; o->alloc = alloc; o->free_fn = free_fn;
+  o->s.zalloc = alloc_blk; o->s.zfree = free_blk; o->s.opaque = o;
+  *st = inflateInit2_(&o->s, -bits, ZLIB_VERSION, sizeof(z_stream));
+  if (*st != Z_OK) { free_fn(ctx, o, sizeof(*o)); return NULL; }
+  return o;
 }
-int pwws_inflate(PWWSInflater *owner, const uint8_t *input, size_t count, size_t *consumed,
-                 uint8_t *output, size_t capacity, size_t *produced) {
-    if (!consumed || !produced) return Z_STREAM_ERROR;
-    *consumed = 0; *produced = 0;
-    if (!owner || count > UINT_MAX || capacity > UINT_MAX || (count && !input) || !output || !capacity) return Z_STREAM_ERROR;
-    owner->stream.next_in = (Bytef *)input; owner->stream.avail_in = (uInt)count;
-    owner->stream.next_out = output; owner->stream.avail_out = (uInt)capacity;
-    // Stop at block boundaries so empty-block floods consume native-operation tokens.
-    int status = inflate(&owner->stream, Z_BLOCK);
-    *consumed = count - owner->stream.avail_in; *produced = capacity - owner->stream.avail_out;
-    owner->stream.next_in = NULL; owner->stream.avail_in = 0;
-    owner->stream.next_out = NULL; owner->stream.avail_out = 0;
-    return status;
+int pwws_inflate(PWWSInflater *o, const uint8_t *in, size_t n, size_t *rd, uint8_t *out, size_t cap, size_t *wr) {
+  if (!rd || !wr) return Z_STREAM_ERROR;
+  *rd = 0; *wr = 0;
+  if (!o || n > UINT_MAX || cap > UINT_MAX || (n && !in) || !out || !cap) return Z_STREAM_ERROR;
+  o->s.next_in = (Bytef *)in; o->s.avail_in = (uInt)n;
+  o->s.next_out = out; o->s.avail_out = (uInt)cap;
+  int st = inflate(&o->s, Z_BLOCK);
+  *rd = n - o->s.avail_in; *wr = cap - o->s.avail_out;
+  o->s.next_in = NULL; o->s.avail_in = 0;
+  o->s.next_out = NULL; o->s.avail_out = 0;
+  return st;
 }
-int pwws_get_dictionary(PWWSInflater *owner, uint8_t *out, size_t capacity, size_t *count) {
-    if (!owner || !out || !count || capacity < 32768) return Z_STREAM_ERROR;
-    uInt length = 0;
-    int status = inflateGetDictionary(&owner->stream, out, &length);
-    *count = length; return status;
+int pwws_get_dictionary(PWWSInflater *o, uint8_t *out, size_t cap, size_t *n) {
+  if (!o || !out || !n || cap < 32768) return Z_STREAM_ERROR;
+  uInt len = 0;
+  int st = inflateGetDictionary(&o->s, out, &len);
+  *n = len;
+  return st;
 }
-int pwws_at_block_boundary(const PWWSInflater *owner) {
-    return owner && (owner->stream.data_type & 128) != 0;
+int pwws_at_block_boundary(const PWWSInflater *o) { return o && (o->s.data_type & 128) != 0; }
+int pwws_reset(PWWSInflater *o) { return o ? inflateReset(&o->s) : Z_STREAM_ERROR; }
+int pwws_set_dictionary(PWWSInflater *o, const uint8_t *d, size_t n) {
+  if (!o || n > 32768 || (n && !d)) return Z_STREAM_ERROR;
+  return inflateSetDictionary(&o->s, d, (uInt)n);
 }
-int pwws_reset(PWWSInflater *owner) { return owner ? inflateReset(&owner->stream) : Z_STREAM_ERROR; }
-int pwws_set_dictionary(PWWSInflater *owner, const uint8_t *dictionary, size_t count) {
-    if (!owner || count > 32768 || (count && !dictionary)) return Z_STREAM_ERROR;
-    return inflateSetDictionary(&owner->stream, dictionary, (uInt)count);
-}
-void pwws_destroy(PWWSInflater *owner) {
-    if (!owner) return;
-    inflateEnd(&owner->stream);
-    owner->free_fn(owner->context, owner, sizeof(*owner));
+void pwws_destroy(PWWSInflater *o) {
+  if (!o) return;
+  inflateEnd(&o->s);
+  o->free_fn(o->ctx, o, sizeof(*o));
 }

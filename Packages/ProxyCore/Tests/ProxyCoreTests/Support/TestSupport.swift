@@ -12,551 +12,353 @@ import NIOTLS
 import os
 import Testing
 
-struct WaitTimeoutError: Error, CustomStringConvertible { let description: String }
-
-func waitUntil(timeout: Duration = .seconds(5), _ label: String = "condition", condition: () async throws -> Bool) async throws {
-    let deadline = ContinuousClock.now + timeout
-    while ContinuousClock.now < deadline {
-        if try await condition() { return }
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    if try await condition() { return }
-    throw WaitTimeoutError(description: "Timed out waiting for \(label)")
+let lo = "127.0.0.1", plainCT = ("Content-Type", "text/plain"), testGroup = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+typealias HTTPResp = (st: Int, head: String, body: String)
+protocol Stoppable: Sendable { func stop() async }
+func pData(_ s: String) -> Data { Data(s.utf8) }
+func stopAll(_ xs: (any Stoppable)..., rm dirs: [URL] = []) {
+  Task {
+    for x in xs { await x.stop() }
+    for d in dirs { try? FileManager.default.removeItem(at: d) }
+  }
 }
-
-func makeTempDir(_ prefix: String = "pw-test") throws -> URL {
-    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
-    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    return dir
+struct WaitTimeoutError: Error {}
+func waitUntil(_ cond: () async throws -> Bool) async throws {
+  let dl = ContinuousClock.now + .seconds(5)
+  while ContinuousClock.now < dl {
+    if try await cond() { return }
+    try await Task.sleep(for: .milliseconds(10))
+  }
+  if try await cond() { return }
+  throw WaitTimeoutError()
+}
+func tmpDir() throws -> URL {
+  let d = FileManager.default.temporaryDirectory.appendingPathComponent("pw-\(UUID().uuidString)", isDirectory: true)
+  try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+  return d
+}
+func hf(_ n: String, _ v: String) -> HFld { .init(name: n, value: v) }
+func cond(_ f: ConditionField, _ v: String, op: ConditionOperator = .equals) -> ConditionRow { .init(field: f, op: op, value: v) }
+func mkRule(_ n: String = "r", ord: Int = 0, rows: [ConditionRow] = [], _ acts: [ActionKind]) -> Rule {
+  .init(id: UUID(), name: n, enabled: true, order: ord, conditions: .init(mode: .all, rows: rows), actions: acts.map { .init($0) })
+}
+func eqPath(_ p: String, _ acts: [ActionKind], ord: Int = 0) -> Rule { mkRule(p, ord: ord, rows: [cond(.path, p)], acts) }
+func makeAsset(_ dir: URL, _ name: String, _ txt: String) async throws -> (ManagedAssetStore, ManagedAsset) {
+  let st = ManagedAssetStore(directory: dir.appendingPathComponent("a"), limits: PxLim(), budgets: OFB(limits: PxLim()))
+  let f = dir.appendingPathComponent(name)
+  try pData(txt).write(to: f)
+  return (st, try await st.importFile(f, displayName: name))
+}
+func wsAccept(_ k: String) -> String {
+  Data(Insecure.SHA1.hash(data: pData(k + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))).base64EncodedString()
+}
+func deflateBytes(_ data: Data, wb: Int32, flush: Int32) throws -> Data {
+  var st = z_stream(), out = Data()
+  guard deflateInit2_(&st, Z_DEFAULT_COMPRESSION, Z_DEFLATED, wb, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { throw TxError.cancelled }
+  defer { deflateEnd(&st) }
+  try data.withUnsafeBytes { s in
+    (st.next_in, st.avail_in) = (UnsafeMutablePointer(mutating: s.baseAddress?.assumingMemoryBound(to: UInt8.self)), UInt32(data.count))
+    repeat {
+      var b = [UInt8](repeating: 0, count: 4096)
+      let rc = b.withUnsafeMutableBufferPointer { d in
+        (st.next_out, st.avail_out) = (d.baseAddress, UInt32(d.count))
+        return deflate(&st, flush)
+      }
+      guard rc == Z_OK || rc == Z_STREAM_END else { throw TxError.cancelled }
+      out.append(contentsOf: b.prefix(4096 - Int(st.avail_out)))
+    } while st.avail_in > 0 || st.avail_out == 0
+  }
+  return out
+}
+func wsDeflate(_ s: String) throws -> Data { try deflateBytes(pData(s), wb: -15, flush: Z_SYNC_FLUSH).dropLast(4) }
+func wsFrame(_ op: UInt8, fin: Bool = true, rsv1: Bool = false, _ p: Data = Data()) -> [UInt8] {
+  let k: [UInt8] = [0x12, 0x34, 0x56, 0x78]
+  return [(fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | (op & 0x0F), 0x80 | UInt8(p.count)] + k + p.enumerated().map { $0.element ^ k[$0.offset & 3] }
 }
 
 struct OriginReply: Sendable {
-    var status: HTTPResponseStatus = .ok, headers: [(String, String)] = [], body = Data(), trailers: [(String, String)] = []
-    var closeAfter = false, dropSilently = false, delayMs = 0, earlyOnHead = false, resetNoErrorOnHead = false
-    var wsProtocol: String? = nil, wsExtensions: String? = nil
+  var st: Status = .ok, hs: [(String, String)] = [plainCT], body = Data(), ts: [(String, String)] = []
+  var close = false, drop = false, delayMs = 0, rstH2 = false, wsP: String? = nil, wsE: String? = nil
+}
+final class TestOrigin: Stoppable {
+  typealias Resp = @Sendable (ReqHead, Data, Hdrs?) -> OriginReply
+  typealias LogBox = PLock<(conns: Int, neg: [HTTPProto], reqs: [(h: ReqHead, b: Data, t: Hdrs?)])>
+  let trust: NIOSSLTrustRoots?, port: Int
+  private let ch: Channel, log: LogBox
+  var conns: Int { log.withLock(\.conns) }
+  var neg: [HTTPProto] { log.withLock(\.neg) }
+  var reqs: [(h: ReqHead, b: Data, t: Hdrs?)] { log.withLock(\.reqs) }
+  private init(_ tr: NIOSSLTrustRoots?, _ p: Int, _ c: Channel, _ l: LogBox) { (trust, port, ch, log) = (tr, p, c, l) }
+  static func start(tls: String? = nil, alpn: [String] = ["http/1.1"], _ resp: @escaping Resp = TestOrigin.defResp) async throws -> TestOrigin {
+    let ca = try tls.map { _ in try CertificateAuthority.generate(commonName: "Origin CA") }
+    let tr = try ca.map { NIOSSLTrustRoots.certificates([try NIOSSLCertificate(bytes: $0.rootCertificateDER, format: .der)]) }
+    let ssl: NIOSSLContext? = try tls.map { h in
+      let l = try ca!.leaf(for: h), cert = try NIOSSLCertificate(bytes: l.certificateDER, format: .der)
+      var c = TLSConfiguration.makeServerConfiguration(certificateChain: [.certificate(cert)], privateKey: .privateKey(try NIOSSLPrivateKey(bytes: l.privateKeyDER, format: .der)))
+      c.applicationProtocols = alpn
+      return try NIOSSLContext(configuration: c)
+    }
+    let box = PLock(initialState: (conns: 0, neg: [HTTPProto](), reqs: [(h: ReqHead, b: Data, t: Hdrs?)]())), h2 = alpn.contains("h2")
+    @Sendable func h1(_ c: Channel) -> Future<Void> {
+      c.loop.done { try c.sync.addHandlers([HTTPWire.responseEncoder(), HTTP1Framer<ResHead>(), ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), H(resp, box, false)]) }
+    }
+    let ch = try await ServerBootstrap(group: testGroup).serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1).childChannelInitializer { c in
+      box.withLock { $0.conns += 1 }
+      guard let ssl else { return h1(c) }
+      return c.loop.done { try c.sync.addHandler(NIOSSLServerHandler(context: ssl)) }.flatMap {
+        guard h2 else { return h1(c) }
+        return HTTP2Pipeline.installNegotiation(on: c) { s, c in
+          box.withLock { $0.neg.append(s) }
+          guard s == .http2 else { return h1(c) }
+          return HTTP2Pipeline.installServer(on: c, limits: .init()) { child in
+            child.loop.done { try child.sync.addHandlers([H2StreamMeta(role: .request, limits: .init()), HTTP2FramePayloadToHTTP1ServerCodec(), H(resp, box, true)]) }
+          }
+        }.map { _ in () }
+      }
+    }.bind(host: lo, port: 0).get()
+    return TestOrigin(tr, ch.localAddress!.port!, ch, box)
+  }
+  func stop() async { try? await ch.close().get() }
+  private static let gzSample = (try? deflateBytes(pData(#"{"token":"old-secret"}"#), wb: 31, flush: Z_FINISH)) ?? Data()
+  @Sendable static func defResp(_ h: ReqHead, _ b: Data, _ t: Hdrs?) -> OriginReply {
+    switch h.uri {
+    case "/hello": .init(body: pData("hello"))
+    case "/echo": .init(hs: [("Content-Type", h.headers.first(name: "content-type") ?? "text/plain")], body: b)
+    case "/trailers": .init(hs: [plainCT, ("Trailer", "x-done")], body: pData("with-trailers"), ts: [("x-done", "yes")])
+    case "/early413": .init(st: .payloadTooLarge, body: pData("too large"), close: true)
+    case "/reject-h2": .init(st: .payloadTooLarge, body: pData("rejected"), rstH2: true)
+    case "/slow": .init(body: pData("slow"), delayMs: 2000)
+    case "/ws": .init(st: .switchingProtocols, wsP: "chat")
+    case "/ws-deflate": .init(st: .switchingProtocols, wsE: "permessage-deflate")
+    case "/gzip": .init(hs: [("Content-Type", "application/json"), ("Content-Encoding", "gzip")], body: gzSample)
+    case "/cache": .init(hs: [plainCT, ("Cache-Control", "max-age=3600"), ("ETag", "\"v1\""), ("X-Inm", h.headers.first(name: "if-none-match") ?? "none")], body: pData("ok"))
+    default: .init(body: h.method == .POST ? b : pData("ok:\(h.uri)"))
+    }
+  }
+  private final class H: InHandler, RemHandler {
+    typealias InboundIn = SrvReq
+    typealias OutboundOut = SrvRes
+    let resp: Resp, log: LogBox, h2: Bool
+    var head: ReqHead?, body = Data(), ign = false
+    init(_ r: @escaping Resp, _ l: LogBox, _ h2: Bool) { (resp, log, self.h2) = (r, l, h2) }
+    func channelRead(context: Ctx, data: NIOAny) {
+      switch unwrapInboundIn(data) {
+      case .head(let h):
+        (head, ign) = (h, false)
+        body.removeAll(keepingCapacity: true)
+        if h.headers.contains(name: "expect") { context.writeAndFlush(wrapOutboundOut(.head(.init(version: h.version, status: .continue))), promise: nil) }
+        if h.uri == "/early413" || h.uri == "/reject-h2" {
+          ign = true
+          log.withLock { $0.reqs.append((h, Data(), nil)) }
+          send(resp(h, Data(), nil), h, context)
+        }
+      case .body(let b): if !ign { body.append(contentsOf: b.view) }
+      case .end(let ts):
+        if ign { return (ign, head) = (false, nil) }
+        guard let h = head.pop() else { return }
+        let cb = body
+        log.withLock { $0.reqs.append((h, cb, ts)) }
+        let r = resp(h, cb, ts)
+        if r.drop { return context.closeNow() }
+        if r.st == .switchingProtocols, !h2 { return upgWS(h, r, context) }
+        if r.delayMs > 0 { _ = context.loop.after(.milliseconds(Int64(r.delayMs))) { self.send(r, h, context) } } else { send(r, h, context) }
+      }
+    }
+    func errorCaught(context: Ctx, error: Error) { context.closeNow() }
+    private func send(_ r: OriginReply, _ req: ReqHead, _ c: Ctx) {
+      var hs = Hdrs(r.hs)
+      if !h2 {
+        if !r.ts.isEmpty { hs.set("Transfer-Encoding", "chunked") }
+        else if !hs.hasCL && !hs.hasTE && r.st != .noContent && r.st != .notModified { hs.add("Content-Length", "\(r.body.count)") }
+        if r.close { hs.set("Connection", "close") }
+      }
+      c.write(wrapOutboundOut(.head(.init(version: h2 ? .http2 : .http1_1, status: r.st, headers: hs))), promise: nil)
+      if req.method != .HEAD && !r.body.isEmpty { c.write(wrapOutboundOut(.body(.byteBuffer(Buf(bytes: r.body)))), promise: nil) }
+      let f = c.writeAndFlush(wrapOutboundOut(.end(r.ts.isEmpty ? nil : Hdrs(r.ts))))
+      if r.rstH2, h2 {
+        f.onLoop { _ in if let x = try? c.channel.sync.context(handlerType: HTTP2FramePayloadToHTTP1ServerCodec.self) { x.writeAndFlush(NIOAny(HTTP2Frame.FramePayload.rstStream(.noError)), promise: nil) } }
+      } else if r.close && !h2 { f.onLoop { _ in c.closeNow() } }
+    }
+    private func upgWS(_ req: ReqHead, _ r: OriginReply, _ c: Ctx) {
+      let acc = wsAccept(req.headers.first(name: "sec-websocket-key") ?? "")
+      let ex = (r.wsP.map { "Sec-WebSocket-Protocol: \($0)\r\n" } ?? "") + (r.wsE.map { "Sec-WebSocket-Extensions: \($0)\r\n" } ?? "")
+      let txt = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acc)\r\n\(ex)\r\n"
+      do {
+        let p = c.channel.sync
+        try p.addHandler(Echo())
+        p.rm(c)
+        p.rm(try p.handler(type: HTTPResponseEncoder.self))
+        p.rm(try p.handler(type: HTTP1Framer<ResHead>.self))
+        p.rm(try p.handler(type: ByteToMessageHandler<HTTPRequestDecoder>.self))
+        c.channel.writeAndFlush(Buf(string: txt), promise: nil)
+      } catch { c.closeNow() }
+    }
+  }
+  private final class Echo: InHandler {
+    typealias InboundIn = Buf
+    func channelRead(context: Ctx, data: NIOAny) { context.writeAndFlush(data, promise: nil) }
+  }
 }
 
-struct CapturedRequest: Sendable { let head: HTTPRequestHead, body: Data, trailers: HTTPHeaders?, streamID: Int? }
-
-final class TestOrigin: Sendable {
-    typealias Responder = @Sendable (HTTPRequestHead, Data, HTTPHeaders?) -> OriginReply
-    private struct Log: Sendable { var connections = 0, negotiated: [NegotiatedHTTPProtocol] = [], requests: [CapturedRequest] = [] }
-    let ca: CertificateAuthority?, port: Int
-    private let group: MultiThreadedEventLoopGroup, channel: Channel, log: OSAllocatedUnfairLock<Log>
-    var connections: Int { log.withLock { $0.connections } }
-    var negotiated: [NegotiatedHTTPProtocol] { log.withLock { $0.negotiated } }
-    var requests: [CapturedRequest] { log.withLock { $0.requests } }
-
-    private init(ca: CertificateAuthority?, port: Int, group: MultiThreadedEventLoopGroup, channel: Channel, log: OSAllocatedUnfairLock<Log>) {
-        (self.ca, self.port, self.group, self.channel, self.log) = (ca, port, group, channel, log)
+final class TestProxy: Stoppable {
+  let srv: ProxyServer, store: FlowStore, ca: CertificateAuthority, traffic: TrafficPolicyProvider?
+  private let tmp: URL
+  var port: Int { srv.boundPort! }
+  var trust: NIOSSLTrustRoots { .certificates([try! NIOSSLCertificate(bytes: ca.rootCertificateDER, format: .der)]) }
+  private init(_ s: ProxyServer, _ st: FlowStore, _ ca: CertificateAuthority, _ tp: TrafficPolicyProvider?, _ t: URL) { (srv, store, self.ca, traffic, tmp) = (s, st, ca, tp, t) }
+  static func start(cfg inCfg: ProxyConfiguration? = nil, trust: NIOSSLTrustRoots? = nil, rules: [Rule] = [], bp: BPCoord? = nil,
+                    traffic: TrafficPolicy? = nil, assets: ManagedAssetStore? = nil, compose: ComposeService.Limits? = nil) async throws -> TestProxy {
+    let ca = try CertificateAuthority.generate(commonName: "Test CA"), tmp = try tmpDir(), store = FlowStore(bodyDirectory: tmp.appendingPathComponent("b"), maxFlows: 200)
+    var cfg = inCfg ?? ProxyConfiguration()
+    if inCfg == nil { cfg.port = 0 }
+    cfg.rootCertificatePEM = cfg.rootCertificatePEM ?? ca.rootCertificatePEM
+    if let trust { cfg.upstreamTrustRoots = trust }
+    let rp: RuleSnapshotProvider? = rules.isEmpty ? nil : .init(.init(revision: 1, rules: rules)), tp = traffic.map { TrafficPolicyProvider($0) }, sp = tmp.appendingPathComponent("s")
+    let dl = ProxyDrainDeadline { l, e in
+      let t = l.scheduleTask(in: .milliseconds(400), e)
+      return { t.cancel() }
     }
-
-    static func start(tlsHost: String? = nil, alpn: [String] = ["http/1.1"], ca providedCA: CertificateAuthority? = nil,
-                      responder: @escaping Responder = TestOrigin.defaultResponder) async throws -> TestOrigin {
-        let ca: CertificateAuthority?, sslContext: NIOSSLContext?
-        if let tlsHost {
-            let authority = try providedCA ?? CertificateAuthority.generate(commonName: "Test Origin CA"), leaf = try authority.leaf(for: tlsHost)
-            var cfg = TLSConfiguration.makeServerConfiguration(
-                certificateChain: [.certificate(try NIOSSLCertificate(bytes: leaf.certificateDER, format: .der))],
-                privateKey: .privateKey(try NIOSSLPrivateKey(bytes: leaf.privateKeyDER, format: .der)))
-            cfg.applicationProtocols = alpn
-            (ca, sslContext) = (authority, try NIOSSLContext(configuration: cfg))
-        } else { (ca, sslContext) = (nil, nil) }
-        let log = OSAllocatedUnfairLock(initialState: Log()), group = MultiThreadedEventLoopGroup(numberOfThreads: 1), usesH2 = alpn.contains("h2")
-        @Sendable func installHTTP1(_ ch: Channel) -> EventLoopFuture<Void> {
-            ch.eventLoop.makeCompletedFuture {
-                try ch.pipeline.syncOperations.addHandlers([
-                    HTTPMessageTranslation.responseEncoder(), HTTP1TransferCodingFramer<HTTPResponseHead>(),
-                    ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), OriginHTTPHandler(responder: responder, log: log, metadata: nil),
-                ])
-            }
-        }
-        do {
-            let channel = try await ServerBootstrap(group: group)
-                .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                .childChannelInitializer { channel in
-                    log.withLock { $0.connections += 1 }
-                    guard let sslContext else { return installHTTP1(channel) }
-                    return channel.eventLoop.makeCompletedFuture {
-                        try channel.pipeline.syncOperations.addHandler(NIOSSLServerHandler(context: sslContext))
-                    }.flatMap {
-                        guard usesH2 else { return installHTTP1(channel) }
-                        return HTTP2Pipeline.installNegotiation(on: channel) { selected, ch in
-                            log.withLock { $0.negotiated.append(selected) }
-                            guard selected == .http2 else { return installHTTP1(ch) }
-                            return HTTP2Pipeline.installServer(on: ch, limits: .init()) { child in
-                                child.eventLoop.makeCompletedFuture {
-                                    let meta = HTTP2StreamMetadataHandler(role: .request, limits: .init())
-                                    try child.pipeline.syncOperations.addHandlers([meta, HTTP2FramePayloadToHTTP1ServerCodec(), OriginHTTPHandler(responder: responder, log: log, metadata: meta)])
-                                }
-                            }
-                        }.map { _ in () }
-                    }
-                }.bind(host: "127.0.0.1", port: 0).get()
-            return TestOrigin(ca: ca, port: channel.localAddress!.port!, group: group, channel: channel, log: log)
-        } catch {
-            try? await group.shutdownGracefully()
-            throw error
-        }
-    }
-
-    func stop() async {
-        try? await channel.close().get()
-        try? await group.shutdownGracefully()
-    }
-    var trustRoots: NIOSSLTrustRoots? { ca.flatMap { try? NIOSSLCertificate(bytes: $0.rootCertificateDER, format: .der) }.map { .certificates([$0]) } }
-
-    @Sendable static func defaultResponder(_ head: HTTPRequestHead, _ body: Data, _ trailers: HTTPHeaders?) -> OriginReply {
-        switch head.uri {
-        case "/hello": return OriginReply(headers: [("Content-Type", "text/plain")], body: Data("hello".utf8))
-        case "/json": return OriginReply(headers: [("Content-Type", "application/json")], body: Data(#"{"ok":true,"msg":"hello"}"#.utf8))
-        case "/echo": return OriginReply(headers: [("Content-Type", head.headers.first(name: "content-type") ?? "application/octet-stream"), ("X-Method", head.method.rawValue)], body: body)
-        case "/trailers": return OriginReply(headers: [("Content-Type", "text/plain"), ("Trailer", "x-done")], body: Data("with-trailers".utf8), trailers: [("x-done", "yes")])
-        case "/close": return OriginReply(headers: [("Content-Type", "text/plain")], body: Data("bye".utf8), closeAfter: true)
-        case "/early413": return OriginReply(status: .payloadTooLarge, headers: [("Content-Type", "text/plain")], body: Data("too large".utf8), closeAfter: true, earlyOnHead: true)
-        case "/reject-h2": return OriginReply(status: .payloadTooLarge, headers: [("Content-Type", "text/plain")], body: Data("rejected".utf8), resetNoErrorOnHead: true)
-        case "/ws": return OriginReply(status: .switchingProtocols, wsProtocol: head.headers.first(name: "sec-websocket-protocol"))
-        default:
-            if head.uri.hasPrefix("/status/"), let code = Int(head.uri.dropFirst(8)) {
-                return OriginReply(status: .init(statusCode: code), headers: [("Content-Type", "text/plain")], body: (code == 204 || code == 304) ? Data() : Data("status-\(code)".utf8))
-            }
-            return OriginReply(headers: [("Content-Type", "text/plain"), ("X-URI", head.uri)], body: Data("ok:\(head.uri)".utf8))
-        }
-    }
-
-    private final class OriginHTTPHandler: ChannelInboundHandler, RemovableChannelHandler {
-        typealias InboundIn = HTTPServerRequestPart
-        typealias OutboundOut = HTTPServerResponsePart
-        let responder: Responder, log: OSAllocatedUnfairLock<Log>, metadata: HTTP2StreamMetadataHandler?
-        var head: HTTPRequestHead?, body = Data(), ignoring = false
-        init(responder: @escaping Responder, log: OSAllocatedUnfairLock<Log>, metadata: HTTP2StreamMetadataHandler?) {
-            (self.responder, self.log, self.metadata) = (responder, log, metadata)
-        }
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-            switch unwrapInboundIn(data) {
-            case .head(let h):
-                (head, ignoring) = (h, false)
-                body.removeAll(keepingCapacity: true)
-                if h.headers.contains(name: "expect") { context.writeAndFlush(wrapOutboundOut(.head(.init(version: h.version, status: .continue))), promise: nil) }
-                if h.uri == "/early413" || h.uri == "/reject-h2" {
-                    let probe = responder(h, Data(), nil)
-                    if probe.earlyOnHead || probe.resetNoErrorOnHead {
-                        ignoring = true
-                        let sid = metadata?.initialHeaders.map { Int($0.streamID) }
-                        log.withLock { $0.requests.append(CapturedRequest(head: h, body: Data(), trailers: nil, streamID: sid)) }
-                        writeReply(probe, for: h, context: context)
-                    }
-                }
-            case .body(let buf): if !ignoring { body.append(contentsOf: buf.readableBytesView) }
-            case .end(let trailers):
-                if ignoring {
-                    (ignoring, head) = (false, nil)
-                    return
-                }
-                guard let h = head else { return }
-                let capturedBody = body, sid = metadata?.initialHeaders.map { Int($0.streamID) }
-                head = nil
-                log.withLock { $0.requests.append(CapturedRequest(head: h, body: capturedBody, trailers: trailers, streamID: sid)) }
-                let reply = responder(h, capturedBody, trailers)
-                if reply.dropSilently { return context.close(promise: nil) }
-                if reply.status == .switchingProtocols, metadata == nil { return upgradeWebSocket(h, reply: reply, context: context) }
-                if reply.delayMs > 0 { context.eventLoop.assumeIsolated().scheduleTask(in: .milliseconds(Int64(reply.delayMs))) { self.writeReply(reply, for: h, context: context) } }
-                else { writeReply(reply, for: h, context: context) }
-            }
-        }
-        func errorCaught(context: ChannelHandlerContext, error: Error) { context.close(promise: nil) }
-        private func writeReply(_ reply: OriginReply, for req: HTTPRequestHead, context: ChannelHandlerContext) {
-            let isH2 = metadata != nil
-            var headers = HTTPHeaders(reply.headers)
-            if !isH2 {
-                if !reply.trailers.isEmpty { headers.replaceOrAdd(name: "Transfer-Encoding", value: "chunked") }
-                else if !headers.contains(name: "content-length") && !headers.contains(name: "transfer-encoding") && reply.status != .noContent && reply.status != .notModified {
-                    headers.add(name: "Content-Length", value: String(reply.body.count))
-                }
-                if reply.closeAfter { headers.replaceOrAdd(name: "Connection", value: "close") }
-            }
-            context.write(wrapOutboundOut(.head(.init(version: isH2 ? .http2 : .http1_1, status: reply.status, headers: headers))), promise: nil)
-            if req.method != .HEAD && !reply.body.isEmpty { context.write(wrapOutboundOut(.body(.byteBuffer(ByteBuffer(bytes: reply.body)))), promise: nil) }
-            let future = context.writeAndFlush(wrapOutboundOut(.end(reply.trailers.isEmpty ? nil : HTTPHeaders(reply.trailers))))
-            if reply.resetNoErrorOnHead, isH2 {
-                future.assumeIsolated().whenComplete { _ in
-                    if let codec = try? context.pipeline.syncOperations.context(handlerType: HTTP2FramePayloadToHTTP1ServerCodec.self) {
-                        codec.writeAndFlush(NIOAny(HTTP2Frame.FramePayload.rstStream(.noError)), promise: nil)
-                    }
-                }
-            } else if reply.closeAfter && !isH2 { future.assumeIsolated().whenComplete { _ in context.close(promise: nil) } }
-        }
-        private func upgradeWebSocket(_ req: HTTPRequestHead, reply: OriginReply, context: ChannelHandlerContext) {
-            let key = req.headers.first(name: "sec-websocket-key") ?? ""
-            let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
-            var text = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n"
-            if let proto = reply.wsProtocol { text += "Sec-WebSocket-Protocol: \(proto)\r\n" }
-            if let ext = reply.wsExtensions { text += "Sec-WebSocket-Extensions: \(ext)\r\n" }
-            let raw = Data((text + "\r\n").utf8)
-            let p = context.pipeline.syncOperations
-            do {
-                let enc = try p.handler(type: HTTPResponseEncoder.self), framer = try p.handler(type: HTTP1TransferCodingFramer<HTTPResponseHead>.self)
-                let dec = try p.handler(type: ByteToMessageHandler<HTTPRequestDecoder>.self)
-                try p.addHandler(EchoRawHandler())
-                p.removeHandler(context: context, promise: nil)
-                p.removeHandler(enc, promise: nil)
-                p.removeHandler(framer, promise: nil)
-                p.removeHandler(dec, promise: nil)
-                context.channel.writeAndFlush(ByteBuffer(bytes: raw), promise: nil)
-            } catch { context.close(promise: nil) }
-        }
-    }
-    private final class EchoRawHandler: ChannelInboundHandler {
-        typealias InboundIn = ByteBuffer
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) { context.writeAndFlush(data, promise: nil) }
-    }
+    let rt = BodyRT(directory: sp, budgets: assets?.bodyBudgets ?? OFB(limits: PxLim()), limits: PxLim())
+    let s = ProxyServer(configuration: cfg, certificateAuthority: ca, store: store, passthrough: .init(), processLookup: .none, drainDeadline: dl,
+                        rules: rp, assets: assets, breakpoints: bp, bodyRuntime: rt, breakpointSpoolDirectory: sp, composeLimits: compose, traffic: tp)
+    try await s.start()
+    return TestProxy(s, store, ca, tp, tmp)
+  }
+  func once(_ p: Int, _ path: String, m: String = "GET", extra: String = "", body: String = "", ver: String = "1.1") async throws -> HTTPResp {
+    let c = try await RawClient.connect(port), r = try await c.req(p, path, m: m, extra: extra, body: body, ver: ver)
+    await c.stop()
+    return r
+  }
+  func stop() async {
+    try? await srv.stop()
+    try? FileManager.default.removeItem(at: tmp)
+  }
 }
 
-final class TestProxy: Sendable {
-    let server: ProxyServer, store: FlowStore, ca: CertificateAuthority, passthrough: PassthroughRegistry
-    let rules: RuleSnapshotProvider?, breakpoints: BreakpointCoordinator?, traffic: TrafficPolicyProvider?, assets: ManagedAssetStore?
-    private let tempRoot: URL
-    var port: Int { server.boundPort! }
-
-    private init(server: ProxyServer, store: FlowStore, ca: CertificateAuthority, passthrough: PassthroughRegistry,
-                 rules: RuleSnapshotProvider?, breakpoints: BreakpointCoordinator?, traffic: TrafficPolicyProvider?, assets: ManagedAssetStore?, tempRoot: URL) {
-        (self.server, self.store, self.ca, self.passthrough, self.rules, self.breakpoints, self.traffic, self.assets, self.tempRoot) = (
-            server, store, ca, passthrough, rules, breakpoints, traffic, assets, tempRoot)
-    }
-
-    static func start(
-        configuration: ProxyConfiguration? = nil, trustRoots: NIOSSLTrustRoots? = nil, rules: [Rule] = [], enableRules: Bool = false,
-        breakpoints: BreakpointCoordinator? = nil, traffic: TrafficPolicy? = nil, assets: ManagedAssetStore? = nil,
-        processLookup: ProcessLookup = .none, store providedStore: FlowStore? = nil, passthrough: PassthroughRegistry = PassthroughRegistry(),
-        composeLimits: ComposeService.Limits? = nil, limits: RulesLimits = RulesLimits()
-    ) async throws -> TestProxy {
-        let ca = try CertificateAuthority.generate(commonName: "ProxyWoman Test CA")
-        let tempRoot = try makeTempDir("pw-proxy")
-        let store = providedStore ?? FlowStore(bodyDirectory: tempRoot.appendingPathComponent("bodies"), maxFlows: 200)
-        var config = configuration ?? ProxyConfiguration()
-        if configuration == nil { config.port = 0 }
-        if config.rootCertificatePEM == nil { config.rootCertificatePEM = ca.rootCertificatePEM }
-        if let trustRoots { config.upstreamTrustRoots = trustRoots }
-        let ruleProvider: RuleSnapshotProvider? = (enableRules || !rules.isEmpty) ? RuleSnapshotProvider(RuleSnapshot(revision: 1, rules: rules)) : nil
-        let trafficProvider = traffic.map { TrafficPolicyProvider($0) }
-        let spoolDir = tempRoot.appendingPathComponent("spool")
-        let runtime = BreakpointBodyRuntime(directory: spoolDir, budgets: assets?.bodyBudgets ?? OwnedFileBudgets(limits: limits), limits: limits)
-        let drain = ProxyDrainDeadline { loop, expire in
-            let task = loop.scheduleTask(in: .milliseconds(400), expire)
-            return { task.cancel() }
+final class RawClient: Stoppable {
+  struct H2Res: Sendable { var st = 0, body = "", ts: Hdrs? = nil }
+  private let ch: Channel, rx: PLock<[UInt8]>, col: Col
+  private init(_ c: Channel, _ r: PLock<[UInt8]>, _ col: Col) { (ch, rx, self.col) = (c, r, col) }
+  static func connect(_ port: Int) async throws -> RawClient {
+    let rx = PLock<[UInt8]>(initialState: []), col = Col(rx)
+    let ch = try await ClientBootstrap(group: testGroup).channelInitializer { ch in ch.loop.done { try ch.sync.addHandler(col) } }.connect(host: lo, port: port).get()
+    return RawClient(ch, rx, col)
+  }
+  func send(_ s: String) async throws { try await send(Array(s.utf8)) }
+  func send(_ bs: [UInt8]) async throws { try await ch.writeAndFlush(Buf(bytes: bs)).get() }
+  func sendReq(_ p: Int, _ path: String, m: String = "GET", extra: String = "", body: String = "", ver: String = "1.1") async throws {
+    try await send("\(m) http://\(lo):\(p)\(path) HTTP/\(ver)\r\nHost: \(lo):\(p)\r\n\(body.isEmpty ? "" : "Content-Length: \(body.utf8.count)\r\n")\(extra)\r\n\(body)")
+  }
+  func req(_ p: Int, _ path: String, m: String = "GET", extra: String = "", body: String = "", ver: String = "1.1") async throws -> HTTPResp {
+    try await sendReq(p, path, m: m, extra: extra, body: body, ver: ver)
+    return try await readHTTP()
+  }
+  func tunnelOK(_ p: Int) async throws -> Bool {
+    try await send("CONNECT \(lo):\(p) HTTP/1.1\r\nHost: \(lo):\(p)\r\n\r\n")
+    return try await recv(until: "\r\n\r\n").contains("200 Connection Established")
+  }
+  @discardableResult func tls(_ trust: NIOSSLTrustRoots, h2: Bool = false) async throws -> HTTPProto {
+    var cfg = TLSConfiguration.makeClientConfiguration()
+    (cfg.trustRoots, cfg.applicationProtocols) = (trust, h2 ? ["h2", "http/1.1"] : ["http/1.1"])
+    let ssl = try NIOSSLContext(configuration: cfg), c = ch, col = self.col
+    return try await c.loop.flatSubmit {
+      c.loop.done {
+        if h2 { c.sync.rm(col) }
+        try c.sync.addHandler(NIOSSLClientHandler(context: ssl, serverHostname: nil), position: .first)
+      }.flatMap {
+        HTTP2Pipeline.installNegotiation(on: c) { p, ch in h2 && p == .http2 ? ch.configureHTTP2Pipeline(mode: .client) { $0.close() }.map { _ in () } : ch.loop.ok }
+      }.flatMap { $0 }
+    }.get()
+  }
+  func h2(_ path: String, m: String = "GET", auth: String, body: String? = nil) async throws -> H2Res {
+    try await ch.loop.flatSubmit { [ch] in
+      let p = ch.loop.makePromise(of: H2Res.self)
+      do {
+        try ch.sync.handler(type: H2Mux.self).createStreamChannel { child in child.loop.done { try child.sync.addHandler(H2Col(p)) } }.whenComplete { r in
+          guard case .success(let child) = r else { return p.fail(r.err!) }
+          child.write(HTTP2Frame.FramePayload.headers(.init(headers: HPACKHeaders([(":method", m), (":scheme", "https"), (":authority", auth), (":path", path)]), endStream: body == nil)), promise: nil)
+          if let body { child.write(HTTP2Frame.FramePayload.data(.init(data: .byteBuffer(Buf(string: body)), endStream: true)), promise: nil) }
+          child.flush()
         }
-        let server = ProxyServer(
-            configuration: config, certificateAuthority: ca, store: store, passthrough: passthrough, processLookup: processLookup,
-            drainDeadline: drain, rules: ruleProvider, assets: assets, breakpoints: breakpoints, bodyRuntime: runtime,
-            breakpointSpoolDirectory: spoolDir, composeLimits: composeLimits, traffic: trafficProvider)
-        try await server.start()
-        return TestProxy(server: server, store: store, ca: ca, passthrough: passthrough, rules: ruleProvider, breakpoints: breakpoints,
-                         traffic: trafficProvider, assets: assets, tempRoot: tempRoot)
+      } catch { p.fail(error) }
+      return p.futureResult
+    }.get()
+  }
+  func recv(until m: String) async throws -> String {
+    let n = Array(m.utf8)
+    var out: [UInt8]?
+    try await waitUntil {
+      out = rx.withLock { bs in
+        guard let r = bs.firstRange(of: n) else { return nil }
+        defer { bs.removeFirst(r.upperBound) }
+        return Array(bs[..<r.upperBound])
+      }
+      return out != nil
     }
-
-    var caTrustRoots: NIOSSLTrustRoots { .certificates([try! NIOSSLCertificate(bytes: ca.rootCertificateDER, format: .der)]) }
-    func stop() async {
-        try? await server.stop()
-        try? FileManager.default.removeItem(at: tempRoot)
+    return String(decoding: out!, as: UTF8.self)
+  }
+  func recv(_ n: Int) async throws -> [UInt8] {
+    try await waitUntil { rx.withLock { $0.count >= n } }
+    return rx.withLock { bs in
+      defer { bs.removeFirst(n) }
+      return Array(bs.prefix(n))
     }
-}
-
-final class RawClient: Sendable {
-    private let group: MultiThreadedEventLoopGroup, channel: Channel, received: OSAllocatedUnfairLock<[UInt8]>
-    private init(group: MultiThreadedEventLoopGroup, channel: Channel, received: OSAllocatedUnfairLock<[UInt8]>) {
-        (self.group, self.channel, self.received) = (group, channel, received)
+  }
+  func readHTTP() async throws -> HTTPResp {
+    let h = try await recv(until: "\r\n\r\n"), ls = h.components(separatedBy: "\r\n"), st = Int(ls.first?.split(separator: " ").dropFirst().first ?? "") ?? 0
+    if let cl = ls.first(where: { $0.lwr.hasPrefix("content-length:") }), let n = Int(cl.split(separator: ":", maxSplits: 1).last?.trimmed ?? "") {
+      return (st, h, String(decoding: n > 0 ? try await recv(n) : [], as: UTF8.self))
     }
-    static func connect(port: Int) async throws -> RawClient {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1), received = OSAllocatedUnfairLock<[UInt8]>(initialState: [])
-        do {
-            let channel = try await ClientBootstrap(group: group)
-                .channelInitializer { ch in ch.eventLoop.makeCompletedFuture { try ch.pipeline.syncOperations.addHandler(Collector(received: received)) } }
-                .connect(host: "127.0.0.1", port: port).get()
-            return RawClient(group: group, channel: channel, received: received)
-        } catch {
-            try? await group.shutdownGracefully()
-            throw error
+    if ls.contains(where: { $0.lwr.hasPrefix("transfer-encoding:") && $0.lwr.contains("chunked") }) {
+      var body = Data()
+      while true {
+        let sz = Int(try await recv(until: "\r\n").split(separator: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0", radix: 16) ?? 0
+        if sz == 0 {
+          while try await recv(until: "\r\n") != "\r\n" {}
+          break
         }
+        body.append(contentsOf: try await recv(sz))
+        _ = try await recv(2)
+      }
+      return (st, h, String(decoding: body, as: UTF8.self))
     }
-    func send(_ string: String) async throws { try await send(bytes: Array(string.utf8)) }
-    func send(bytes: [UInt8]) async throws { try await channel.writeAndFlush(ByteBuffer(bytes: bytes)).get() }
-    func startTLS(trustRoots: NIOSSLTrustRoots, serverName: String?, alpn: [String] = ["http/1.1"]) async throws {
-        var cfg = TLSConfiguration.makeClientConfiguration()
-        cfg.trustRoots = trustRoots
-        cfg.applicationProtocols = alpn
-        let ctx = try NIOSSLContext(configuration: cfg), promise = channel.eventLoop.makePromise(of: Void.self), ch = self.channel
-        ch.eventLoop.execute {
-            do {
-                let tls = try NIOSSLClientHandler(context: ctx, serverHostname: serverName)
-                try ch.pipeline.syncOperations.addHandler(tls, position: .first)
-                try ch.pipeline.syncOperations.addHandler(HandshakeWaiter(promise: promise), position: .after(tls))
-            } catch { promise.fail(error) }
-        }
-        try await promise.futureResult.get()
+    return (st, h, "")
+  }
+  func waitClosed() async throws { try await waitUntil { !ch.isActive } }
+  func stop() async { try? await ch.close().get() }
+  private final class Col: InHandler, RemHandler, @unchecked Sendable {
+    typealias InboundIn = Buf
+    let rx: PLock<[UInt8]>
+    init(_ r: PLock<[UInt8]>) { rx = r }
+    func channelRead(context: Ctx, data: NIOAny) {
+      let b = unwrapInboundIn(data)
+      rx.withLock { $0.append(contentsOf: b.view) }
     }
-    func receive(until marker: String, timeout: Duration = .seconds(5)) async throws -> String {
-        let needle = Array(marker.utf8)
-        var out: [UInt8]?
-        try await waitUntil(timeout: timeout, "marker \(marker.debugDescription)") {
-            out = received.withLock { bytes in
-                guard bytes.count >= needle.count else { return nil }
-                for start in 0...(bytes.count - needle.count) where bytes[start..<(start + needle.count)].elementsEqual(needle) {
-                    let end = start + needle.count
-                    defer { bytes.removeFirst(end) }
-                    return Array(bytes[..<end])
-                }
-                return nil
-            }
-            return out != nil
-        }
-        return String(decoding: out!, as: UTF8.self)
+  }
+  private final class H2Col: InHandler {
+    typealias InboundIn = HTTP2Frame.FramePayload
+    let p: Promise<H2Res>
+    var res = H2Res(), done = false
+    init(_ p: Promise<H2Res>) { self.p = p }
+    func channelRead(context: Ctx, data: NIOAny) {
+      guard !done else { return }
+      switch unwrapInboundIn(data) {
+      case .headers(let pl):
+        if res.st == 0 { res.st = Int(pl.headers.first(name: ":status") ?? "") ?? 0 } else { res.ts = Hdrs(pl.headers.map { ($0.name, $0.value) }) }
+        if pl.endStream { fin(.success(res)) }
+      case .data(let pl):
+        if case .byteBuffer(let b) = pl.data { res.body += String(buffer: b) }
+        if pl.endStream { fin(.success(res)) }
+      case .rstStream: fin(.failure(TxError.closed))
+      default: break
+      }
     }
-    func receive(count: Int, timeout: Duration = .seconds(5)) async throws -> [UInt8] {
-        try await waitUntil(timeout: timeout, "\(count) bytes") { received.withLock { $0.count >= count } }
-        return received.withLock { bytes in
-            defer { bytes.removeFirst(count) }
-            return Array(bytes.prefix(count))
-        }
+    func errorCaught(context: Ctx, error: Error) { fin(.failure(error)) }
+    func channelInactive(context: Ctx) { fin(.failure(ChannelError.eof)) }
+    private func fin(_ r: Result<H2Res, Error>) {
+      guard !done else { return }
+      done = true
+      p.completeWith(r)
     }
-    func readHTTPResponse(timeout: Duration = .seconds(5)) async throws -> (status: Int, head: String, body: String) {
-        let head = try await receive(until: "\r\n\r\n", timeout: timeout)
-        let status = Int(head.split(separator: "\r\n", maxSplits: 1).first?.split(separator: " ").dropFirst().first ?? "") ?? 0
-        let lines = head.components(separatedBy: "\r\n")
-        if let clLine = lines.first(where: { $0.lowercased().hasPrefix("content-length:") }),
-           let len = Int(clLine.split(separator: ":", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces) ?? "") {
-            return (status, head, String(decoding: len > 0 ? try await receive(count: len, timeout: timeout) : [], as: UTF8.self))
-        }
-        if lines.contains(where: { $0.lowercased().hasPrefix("transfer-encoding:") && $0.lowercased().contains("chunked") }) {
-            var body = Data()
-            while true {
-                let sizeHex = try await receive(until: "\r\n", timeout: timeout).split(separator: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "0"
-                let size = Int(sizeHex, radix: 16) ?? 0
-                if size == 0 {
-                    while try await receive(until: "\r\n", timeout: timeout) != "\r\n" {}
-                    break
-                }
-                body.append(contentsOf: try await receive(count: size, timeout: timeout))
-                _ = try await receive(count: 2, timeout: timeout)
-            }
-            return (status, head, String(decoding: body, as: UTF8.self))
-        }
-        return (status, head, "")
-    }
-    func waitUntilClosed(timeout: Duration = .seconds(5)) async throws { try await waitUntil(timeout: timeout, "close") { !channel.isActive } }
-    func close() async {
-        try? await channel.close().get()
-        try? await group.shutdownGracefully()
-    }
-    private final class Collector: ChannelInboundHandler {
-        typealias InboundIn = ByteBuffer
-        let received: OSAllocatedUnfairLock<[UInt8]>
-        init(received: OSAllocatedUnfairLock<[UInt8]>) { self.received = received }
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-            let buf = unwrapInboundIn(data)
-            received.withLock { $0.append(contentsOf: buf.readableBytesView) }
-        }
-    }
-    private final class HandshakeWaiter: ChannelInboundHandler {
-        typealias InboundIn = ByteBuffer
-        let promise: EventLoopPromise<Void>
-        init(promise: EventLoopPromise<Void>) { self.promise = promise }
-        func handlerAdded(context: ChannelHandlerContext) { if !context.channel.isActive { promise.fail(ChannelError.eof) } }
-        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-            if case TLSUserEvent.handshakeCompleted = event { promise.succeed() }
-            context.fireUserInboundEventTriggered(event)
-        }
-        func errorCaught(context: ChannelHandlerContext, error: Error) {
-            promise.fail(error)
-            context.fireErrorCaught(error)
-        }
-        func channelInactive(context: ChannelHandlerContext) {
-            promise.fail(ChannelError.eof)
-            context.fireChannelInactive()
-        }
-    }
-}
-
-final class H2Client: Sendable {
-    struct Response: Sendable { var status = 0, headers = HTTPHeaders(), body = "", trailers: HTTPHeaders? = nil }
-    let channel: Channel, selected: NegotiatedHTTPProtocol
-    private let group: MultiThreadedEventLoopGroup
-    private init(channel: Channel, selected: NegotiatedHTTPProtocol, group: MultiThreadedEventLoopGroup) { (self.channel, self.selected, self.group) = (channel, selected, group) }
-    static func connectThroughProxy(proxyPort: Int, targetHost: String = "localhost", targetPort: Int,
-                                    trustRoots: NIOSSLTrustRoots, alpn: [String] = ["h2", "http/1.1"]) async throws -> H2Client {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1), loop = group.next()
-        var cfg = TLSConfiguration.makeClientConfiguration()
-        cfg.trustRoots = trustRoots
-        cfg.applicationProtocols = alpn
-        let sslContext = try NIOSSLContext(configuration: cfg), tunnel = loop.makePromise(of: Void.self)
-        do {
-            let channel = try await ClientBootstrap(group: loop)
-                .channelInitializer { ch in ch.eventLoop.makeCompletedFuture { try ch.pipeline.syncOperations.addHandler(ConnectAckHandler(promise: tunnel)) } }
-                .connect(host: "127.0.0.1", port: proxyPort).get()
-            let authority = "\(targetHost):\(targetPort)"
-            try await channel.writeAndFlush(ByteBuffer(string: "CONNECT \(authority) HTTP/1.1\r\nHost: \(authority)\r\n\r\n")).get()
-            try await tunnel.futureResult.get()
-            let sni = TLSInterception.isIPLiteral(targetHost) ? nil : targetHost
-            let selected = try await loop.flatSubmit {
-                channel.eventLoop.makeCompletedFuture { try channel.pipeline.syncOperations.addHandler(NIOSSLClientHandler(context: sslContext, serverHostname: sni)) }.flatMap {
-                    HTTP2Pipeline.installNegotiation(on: channel) { proto, ch in
-                        guard proto == .http2 else { return ch.eventLoop.makeSucceededVoidFuture() }
-                        return ch.configureHTTP2Pipeline(mode: .client, inboundStreamInitializer: { $0.close() }).map { _ in () }
-                    }
-                }.flatMap(\.readyProtocol)
-            }.get()
-            return H2Client(channel: channel, selected: selected, group: group)
-        } catch {
-            try? await group.shutdownGracefully()
-            throw error
-        }
-    }
-    func request(method: String = "GET", path: String = "/", authority: String = "localhost",
-                 headers extra: [(String, String)] = [], body: String? = nil, trailers: [(String, String)]? = nil) async throws -> Response {
-        let ch = self.channel
-        return try await ch.eventLoop.flatSubmit {
-            let promise = ch.eventLoop.makePromise(of: Response.self)
-            do {
-                let mux = try ch.pipeline.syncOperations.handler(type: HTTP2StreamMultiplexer.self)
-                mux.createStreamChannel { child in child.eventLoop.makeCompletedFuture { try child.pipeline.syncOperations.addHandler(StreamCollector(promise: promise)) } }.whenComplete { result in
-                    switch result {
-                    case .failure(let error): promise.fail(error)
-                    case .success(let child):
-                        var hpack = HPACKHeaders([(":method", method), (":scheme", "https"), (":authority", authority), (":path", path)])
-                        for (k, v) in extra { hpack.add(name: k.lowercased(), value: v) }
-                        child.write(HTTP2Frame.FramePayload.headers(.init(headers: hpack, endStream: body == nil && trailers == nil)), promise: nil)
-                        if let body { child.write(HTTP2Frame.FramePayload.data(.init(data: .byteBuffer(ByteBuffer(string: body)), endStream: trailers == nil)), promise: nil) }
-                        if let trailers { child.write(HTTP2Frame.FramePayload.headers(.init(headers: HPACKHeaders(trailers), endStream: true)), promise: nil) }
-                        child.flush()
-                    }
-                }
-            } catch { promise.fail(error) }
-            return promise.futureResult
-        }.get()
-    }
-    func stop() async {
-        try? await channel.close().get()
-        try? await group.shutdownGracefully()
-    }
-    private final class ConnectAckHandler: ChannelInboundHandler, RemovableChannelHandler {
-        typealias InboundIn = ByteBuffer
-        let promise: EventLoopPromise<Void>
-        var buf = Data()
-        init(promise: EventLoopPromise<Void>) { self.promise = promise }
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-            buf.append(contentsOf: unwrapInboundIn(data).readableBytesView)
-            guard let range = buf.range(of: Data("\r\n\r\n".utf8)) else { return }
-            let status = String(decoding: buf[..<range.lowerBound], as: UTF8.self), rem = buf[range.upperBound...]
-            context.pipeline.syncOperations.removeHandler(context: context, promise: nil)
-            if status.contains(" 200 ") {
-                promise.succeed(())
-                if !rem.isEmpty { context.fireChannelRead(NIOAny(ByteBuffer(bytes: rem))) }
-            } else { promise.fail(HTTPTransportError.closed) }
-        }
-        func errorCaught(context: ChannelHandlerContext, error: Error) { promise.fail(error) }
-        func channelInactive(context: ChannelHandlerContext) { promise.fail(ChannelError.eof) }
-    }
-    private final class StreamCollector: ChannelInboundHandler {
-        typealias InboundIn = HTTP2Frame.FramePayload
-        let promise: EventLoopPromise<Response>
-        var response = Response(), done = false
-        init(promise: EventLoopPromise<Response>) { self.promise = promise }
-        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-            guard !done else { return }
-            switch unwrapInboundIn(data) {
-            case .headers(let payload):
-                if response.status == 0 {
-                    for h in payload.headers { if h.name == ":status" { response.status = Int(h.value) ?? 0 } else { response.headers.add(name: h.name, value: h.value) } }
-                } else { response.trailers = HTTPHeaders(payload.headers.map { ($0.name, $0.value) }) }
-                if payload.endStream {
-                    done = true
-                    promise.succeed(response)
-                }
-            case .data(let payload):
-                if case .byteBuffer(let bytes) = payload.data { response.body += String(buffer: bytes) }
-                if payload.endStream {
-                    done = true
-                    promise.succeed(response)
-                }
-            case .rstStream:
-                done = true
-                promise.fail(HTTPTransportError.closed)
-            default: break
-            }
-        }
-        func errorCaught(context: ChannelHandlerContext, error: Error) {
-            guard !done else { return }
-            done = true
-            promise.fail(error)
-        }
-        func channelInactive(context: ChannelHandlerContext) {
-            guard !done else { return }
-            done = true
-            promise.fail(ChannelError.eof)
-        }
-    }
-}
-
-enum WSWire {
-    static func frame(opcode: UInt8, fin: Bool = true, rsv1: Bool = false, masked: Bool = true, payload: Data = Data()) -> [UInt8] {
-        var out: [UInt8] = [(fin ? 0x80 : 0) | (rsv1 ? 0x40 : 0) | (opcode & 0x0F)]
-        let maskBit: UInt8 = masked ? 0x80 : 0
-        if payload.count < 126 { out.append(maskBit | UInt8(payload.count)) }
-        else if payload.count <= Int(UInt16.max) { out += [maskBit | 126, UInt8((payload.count >> 8) & 0xFF), UInt8(payload.count & 0xFF)] }
-        else {
-            out.append(maskBit | 127)
-            for shift in stride(from: 56, through: 0, by: -8) { out.append(UInt8((UInt64(payload.count) >> shift) & 0xFF)) }
-        }
-        if masked {
-            let key: [UInt8] = [0x12, 0x34, 0x56, 0x78]
-            out += key
-            for (i, byte) in payload.enumerated() { out.append(byte ^ key[i & 3]) }
-        } else { out.append(contentsOf: payload) }
-        return out
-    }
-}
-
-final class WebSocketDeflater {
-    private let stream: UnsafeMutablePointer<z_stream>
-    private var initialized = false
-    init(windowBits: Int = 15) throws {
-        stream = .allocate(capacity: 1)
-        stream.initialize(to: z_stream())
-        guard deflateInit2_(stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -Int32(windowBits), 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else {
-            throw HTTPTransportError.cancelled
-        }
-        initialized = true
-    }
-    func message(_ input: Data) throws -> Data {
-        var output = Data()
-        try input.withUnsafeBytes { src in
-            stream.pointee.next_in = UnsafeMutablePointer(mutating: src.baseAddress?.assumingMemoryBound(to: UInt8.self))
-            stream.pointee.avail_in = UInt32(input.count)
-            defer {
-                stream.pointee.next_in = nil
-                stream.pointee.next_out = nil
-            }
-            repeat {
-                var chunk = [UInt8](repeating: 0, count: 32_768)
-                let status = chunk.withUnsafeMutableBufferPointer { dst in
-                    stream.pointee.next_out = dst.baseAddress
-                    stream.pointee.avail_out = UInt32(dst.count)
-                    return deflate(stream, Z_SYNC_FLUSH)
-                }
-                guard status == Z_OK else { throw HTTPTransportError.cancelled }
-                output.append(contentsOf: chunk.prefix(32_768 - Int(stream.pointee.avail_out)))
-            } while stream.pointee.avail_in > 0 || stream.pointee.avail_out == 0
-        }
-        guard output.suffix(4) == Data([0, 0, 255, 255]) else { throw HTTPTransportError.cancelled }
-        output.removeLast(4)
-        return output
-    }
-    deinit {
-        if initialized { deflateEnd(stream) }
-        stream.deinitialize(count: 1)
-        stream.deallocate()
-    }
-}
-
-func makeRule(name: String = "rule", order: Int = 0, rows: [ConditionRow] = [], actions: [ActionKind], isFinal: Bool = false) -> Rule {
-    Rule(id: UUID(), name: name, enabled: true, order: order, conditions: ConditionGroup(mode: .all, rows: rows), actions: actions.map { RuleAction($0, isFinal: isFinal) })
+  }
 }
