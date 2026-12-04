@@ -1,620 +1,409 @@
 import Foundation
-import Localization
 import Observation
-
-public enum RuleDocumentField: Hashable, Sendable {
-    case name, group, conditions, conditionRow(UUID), occurrence, actions, action(UUID, ActionField)
+enum RuleDocumentField: Hashable { case name, group, conditions, conditionRow(UUID), occurrence, actions, action(UUID, ActField) }
+enum RuleDocumentConfirmation {
+  case everySessionFinal
+  var titleKey: String { "rules.warning.everySessionFinal.title" }
+  var messageKey: String { "rules.warning.everySessionFinal.message" }
 }
-
-public enum RuleDocumentConfirmation: Equatable, Sendable {
-    case everySessionFinal
-    public var titleKey: String { "rules.warning.everySessionFinal.title" }
-    public var messageKey: String { "rules.warning.everySessionFinal.message" }
-}
-
 extension ActionWarning {
-    public var localizationKey: String {
-        switch self {
-        case .contentLengthCorrected: "rules.warning.contentLengthCorrected"
-        case .hideCutsLowerRules: "rules.warning.hideIsFinal"
-        case .markTextColorNeedsBackground: "rules.warning.markTextColorNeedsBackground"
-        }
-    }
+  var localizationKey: String { "rules.warning." + (self == .contentLengthCorrected ? "contentLengthCorrected" : self == .hideCutsLowerRules ? "hideIsFinal" : "markTextColorNeedsBackground") }
 }
-
-public struct RuleDocumentValidation: Equatable, Sendable {
-    public var rule: Rule?
-    public var issues: [RuleDocumentField: RuleDraftIssue] = [:]
-    public var cardStates: [UUID: ActionCardState] = [:]
-    public var warnings: [UUID: [ActionWarning]] = [:]
-    public var confirmations: [RuleDocumentConfirmation] = []
-    public var notices: [UUID: [ActionCardNotice]] = [:]
-    public var banner: ActionBanner?
+struct RuleDocumentValidation: Equatable {
+  var rule: Rule? = nil, issues: [RuleDocumentField: DraftIss] = [:], cardStates: [UUID: ActionCardState] = [:], warnings: [UUID: [ActionWarning]] = [:]
+  var confirmations: [RuleDocumentConfirmation] = [], notices: [UUID: [ActionCardNotice]] = [:], banner: ActionBanner? = nil
 }
-
-public struct RuleDocument: Equatable, Sendable, Identifiable {
-    public var id: UUID
-    public var name: String
-    public var enabled: Bool
-    public var groupID: UUID?
-    public var note: String
-    public var order: Int
-    public var conditions: ConditionsDraft
-    public var actions: [ActionDraft]
-    public var displayName: String { RulePresentation.displayName(name) }
-    public var judgmentPoint: EvaluationPoint { conditions.judgmentPoint }
-    public var canRemoveAction: Bool { actions.count > 1 }
-    private static let connectFields: Set<ConditionField> = [.allSessions, .url, .scheme, .host, .port, .clientIP, .clientApp]
-    public var conditionsAreConnectOnly: Bool { judgmentPoint == .connect && conditions.rows.allSatisfy { Self.connectFields.contains($0.row.field) } }
-    private var matchesEverySession: Bool { conditions.rows.isEmpty || (conditions.mode != .none && conditions.rows.allSatisfy { $0.row.field == .allSessions }) }
-    public init(newIn groupID: UUID?) {
-        (id, name, enabled, self.groupID, note, order, conditions, actions) = (UUID(), "", true, groupID, "", 0, ConditionsDraft(), [])
+struct RuleDocument: Equatable, Identifiable {
+  var id = UUID(), name = "", note = "", enabled = true, groupID: UUID? = nil, order = 0, conditions = ConditionsDraft(), actions: [ActDraft] = []
+  var displayName: String { RulePresentation.displayName(name) }
+  var judgmentPoint: EvaluationPoint { conditions.judgmentPoint }
+  var canRemoveAction: Bool { actions.count > 1 }
+  static let connFields: Set<CField> = [.allSessions, .url, .scheme, .host, .port, .clientIP, .clientApp]
+  var conditionsAreConnectOnly: Bool { judgmentPoint == .connect && conditions.rows.allSatisfy { Self.connFields.contains($0.row.field) } }
+  var matchesAll: Bool { conditions.rows.isEmpty || (conditions.mode != .none && conditions.rows.allSatisfy { $0.row.field == .allSessions }) }
+  init(newIn groupID: UUID?) { self.groupID = groupID }
+  init(startingIn groupID: UUID?) {
+    self.groupID = groupID
+    conditions.addRow()
+    actions = [ActDraft(type: .mark)]
+  }
+  init(rule r: Rule) {
+    (id, name, enabled, groupID, note, order) = (r.id, r.name, r.enabled, r.groupID, r.note ?? "", r.order)
+    (conditions, actions) = (ConditionsDraft(group: r.conditions), r.actions.flatMap(ActDraft.cards(for:)))
+  }
+  func availability(of t: ActType, replacing id: UUID?) -> ActType.Availability {
+    t.availability(of: t.traits, at: judgmentPoint, conditionsAreConnectOnly: conditionsAreConnectOnly, siblings: actions.filter { $0.id != id }.map(\.traits))
+  }
+  func validate(limits l: RLim) -> RuleDocumentValidation {
+    var iss: [RuleDocumentField: DraftIss] = [:], warns: [UUID: [ActionWarning]] = [:]
+    if (try? Rule(name: name, actions: [RAct(.hide)]).validate(limits: l)) == nil { iss[.name] = .fieldTooLong }
+    for (rid, i) in conditions.validate(limits: l) { iss[rid == ConditionsDraft.groupIssueID ? .conditions : .conditionRow(rid)] = i }
+    if let i = conditions.occurrence.issue { iss[.occurrence] = i }
+    let res = actions.map { c -> ActionBuildResult in
+      let r = c.build(limits: l)
+      r.issues.forEach { iss[.action(c.id, $0.key)] = $0.value }
+      if !r.warnings.isEmpty { warns[c.id] = r.warnings }
+      return r
     }
-    public init(startingIn groupID: UUID?) {
-        self.init(newIn: groupID)
-        conditions.addRow()
-        actions = [ActionDraft(type: .mark)]
+    if actions.isEmpty { iss[.actions] = .noActions } else if pieces(l, merging: true).count > l.ruleActions { iss[.actions] = .tooManyActions }
+    let pt = judgmentPoint, an = cardAnalysis(res)
+    var states: [UUID: ActionCardState] = [:], notices: [UUID: [ActionCardNotice]] = [:]
+    for (i, c) in actions.enumerated() {
+      states[c.id] = an.states[i]
+      if !an.notices[i].isEmpty { notices[c.id] = an.notices[i] }
+      if case .blocked(let r) = an.states[i] { iss[.action(c.id, .type)] = Self.issue(r) }
+      if c.isFinal, pt >= .response, c.type != .hide { iss[.action(c.id, .final)] = .finalActionAtLaterPoint }
     }
-    public init(rule: Rule) {
-        (id, name, enabled, groupID, note, order) = (rule.id, rule.name, rule.enabled, rule.groupID, rule.note ?? "", rule.order)
-        conditions = ConditionsDraft(group: rule.conditions)
-        actions = rule.actions.flatMap(ActionDraft.cards(for:))
+    let confs: [RuleDocumentConfirmation] = matchesAll && an.states.contains(.final) ? [.everySessionFinal] : []
+    var rule: Rule?
+    if iss.isEmpty, let g = conditions.conditionGroup(), let asm = assemble(res, l) {
+      let cand = Rule(id: id, name: name, enabled: enabled, groupID: groupID, order: order, conditions: g, actions: asm.0, note: note.nilIfEmpty)
+      do {
+        try cand.validate(limits: l)
+        rule = cand
+      } catch let e as RuleValidationError { iss[field(e, asm.1)] = DraftIss(e, document: true) }
+      catch { iss[.name] = .headerInvalid }
     }
-    public func availability(of type: ActionType, replacing id: UUID?) -> ActionType.Availability {
-        type.availability(of: type.traits, at: judgmentPoint, conditionsAreConnectOnly: conditionsAreConnectOnly, siblings: actions.filter { $0.id != id }.map(\.traits))
+    return .init(rule: rule, issues: iss, cardStates: states, warnings: warns, confirmations: confs, notices: notices, banner: an.banner)
+  }
+  func pieces(_ l: RLim, merging: Bool) -> [(range: Range<Int>, restored: RAct?)] {
+    var out: [(Range<Int>, RAct?)] = [], i = 0
+    while i < actions.count {
+      if let o = actions[i].split, o.index == 0, i + o.count <= actions.count,
+        (0..<o.count).allSatisfy({ k in
+          let c = actions[i + k]
+          return c.split?.group == o.group && c.split?.index == k && c.split?.count == o.count && c.isUntouched(limits: l) && c.isFinal == c.baseline?.original.isFinal
+        }), actions[i + o.count - 1].isFinal == o.original.isFinal
+      {
+        out.append((i..<(i + o.count), o.original))
+        i += o.count
+        continue
+      }
+      if merging, let last = out.last, last.1 == nil, let a = actions[last.0.upperBound - 1].split, let b = actions[i].split,
+        a.group == b.group, actions[last.0.upperBound - 1].type == actions[i].type, !actions[last.0.upperBound - 1].isFinal, ActionEditorDescriptor.hasKey(actions[i].type)
+      { out[out.count - 1].0 = last.0.lowerBound..<(i + 1) } else { out.append((i..<(i + 1), nil)) }
+      i += 1
     }
-    public func validate(limits: RulesLimits) -> RuleDocumentValidation {
-        var issues: [RuleDocumentField: RuleDraftIssue] = [:]
-        var warnings: [UUID: [ActionWarning]] = [:]
-        if (try? Rule(name: name, actions: [RuleAction(.hide)]).validate(limits: limits)) == nil { issues[.name] = .fieldTooLong }
-        for (rowID, issue) in conditions.validate(limits: limits) {
-            issues[rowID == ConditionsDraft.groupIssueID ? .conditions : .conditionRow(rowID)] = issue
+    return out
+  }
+  func plan(limits l: RLim = .init()) -> [(range: Range<Int>, restored: RAct?)] {
+    let p = pieces(l, merging: false)
+    return p.count > l.ruleActions ? pieces(l, merging: true) : p
+  }
+  func assemble(_ res: [ActionBuildResult], _ l: RLim) -> ([RAct], [Int])? {
+    guard res.count == actions.count else { return nil }
+    var built: [RAct] = [], owners: [Int] = []
+    for p in plan(limits: l) {
+      if let o = p.restored { built.append(o) } else {
+        let cs = p.range.compactMap { res[$0].action }
+        guard cs.count == p.range.count, var m = cs.first else { return nil }
+        for n in cs.dropFirst() {
+          guard let k = m.kind.appendingEdits(of: n.kind) else { return nil }
+          m = RAct(k, isFinal: n.isFinal)
         }
-        if let issue = conditions.occurrenceIssue() { issues[.occurrence] = issue }
-        let results = actions.map { card -> ActionBuildResult in
-            let r = card.build(limits: limits)
-            for (field, issue) in r.issues { issues[.action(card.id, field)] = issue }
-            if !r.warnings.isEmpty { warnings[card.id] = r.warnings }
-            return r
-        }
-        if actions.isEmpty { issues[.actions] = .noActions }
-        else if assembledActionCount(limits: limits) > limits.ruleActions { issues[.actions] = .tooManyActions }
-        let point = judgmentPoint
-        let analysis = cardAnalysis(results: results, limits: limits)
-        var cardStates: [UUID: ActionCardState] = [:]
-        var notices: [UUID: [ActionCardNotice]] = [:]
-        for (index, card) in actions.enumerated() {
-            let state = analysis.states[index]
-            cardStates[card.id] = state
-            if !analysis.notices[index].isEmpty { notices[card.id] = analysis.notices[index] }
-            if case .blocked(let reason) = state { issues[.action(card.id, .type)] = Self.issue(of: reason) }
-            if card.isFinal, point >= .response, card.type != .hide { issues[.action(card.id, .final)] = .finalActionAtLaterPoint }
-        }
-        let confirmations: [RuleDocumentConfirmation] = matchesEverySession && analysis.states.contains(.final) ? [.everySessionFinal] : []
-        var rule: Rule?
-        if issues.isEmpty, let group = conditions.conditionGroup(), let assembled = assemble(results, limits: limits) {
-            let candidate = Rule(id: id, name: name, enabled: enabled, groupID: groupID, order: order, conditions: group, actions: assembled.actions, note: note.nilIfEmpty)
-            do {
-                try candidate.validate(limits: limits)
-                rule = candidate
-            } catch let error as RuleValidationError {
-                issues[field(of: error, owners: assembled.owners)] = RuleDraftIssue(documentError: error)
-            } catch {
-                issues[.name] = .headerInvalid
-            }
-        }
-        return RuleDocumentValidation(rule: rule, issues: issues, cardStates: cardStates, warnings: warnings, confirmations: confirmations, notices: notices, banner: analysis.banner)
+        built.append(m)
+      }
+      owners.append(p.range.lowerBound)
     }
-    private struct Piece {
-        var range: Range<Int>
-        var restored: RuleAction?
+    return (built, owners)
+  }
+  func liveCardReport(limits l: RLim = .init()) -> (analysis: ActionCardAnalysis, buildWarnings: [[ActionWarning]]) {
+    let r = actions.map { $0.build(limits: l) }
+    return (cardAnalysis(r), r.map(\.warnings))
+  }
+  func cardAnalysis(_ res: [ActionBuildResult]) -> ActionCardAnalysis {
+    let probe = Rule(name: "", conditions: .init(mode: conditions.mode, rows: conditions.rows.map(\.row)), actions: zip(actions, res).map { $1.action ?? $0.standInAction() })
+    return ActionCardAnalysis.analyze(rule: probe, types: actions.map(\.type), conditionsAreConnectOnly: conditionsAreConnectOnly)
+  }
+  static func issue(_ r: ActType.Reason) -> DraftIss {
+    switch r {
+    case .requestSideAtResponsePoint: .actionNotAllowedAtResponsePoint case .onlyAnnotationAtCompletion: .actionNotAllowedAtCompletionPoint
+    case .needsConnectPointConditions: .connectActionCondition case .connectOnlyMixed: .connectActionMixed
     }
-    private func pieces(limits: RulesLimits, merging: Bool) -> [Piece] {
-        var pieces: [Piece] = []
-        var index = 0
-        while index < actions.count {
-            if let origin = actions[index].split, origin.index == 0, index + origin.count <= actions.count,
-                (0..<origin.count).allSatisfy({ share in
-                    let c = actions[index + share]
-                    return c.split?.group == origin.group && c.split?.index == share && c.split?.count == origin.count
-                        && c.isUntouched(limits: limits) && c.isFinal == c.baseline?.original.isFinal
-                }),
-                actions[index + origin.count - 1].isFinal == origin.original.isFinal
-            {
-                pieces.append(Piece(range: index..<index + origin.count, restored: origin.original))
-                index += origin.count
-                continue
-            }
-            if merging, let last = pieces.last, last.restored == nil, canMerge(actions[last.range.upperBound - 1], actions[index]) {
-                pieces[pieces.count - 1].range = last.range.lowerBound..<index + 1
-            } else {
-                pieces.append(Piece(range: index..<index + 1, restored: nil))
-            }
-            index += 1
-        }
-        return pieces
+  }
+  func field(_ e: RuleValidationError, _ own: [Int]) -> RuleDocumentField {
+    switch e.field {
+    case .name: .name case .group: .group case .conditionRow(let i): conditions.rows.indices.contains(i) ? .conditionRow(conditions.rows[i].id) : .conditions
+    case .action(let i): own.indices.contains(i) && actions.indices.contains(own[i]) ? .action(actions[own[i]].id, .type) : .actions
+    case .conditions, .scheme, .hostPattern, .port, .method, .path, .statusRange: .conditions default: .actions
     }
-    private func canMerge(_ a: ActionDraft, _ b: ActionDraft) -> Bool {
-        guard let sa = a.split, let sb = b.split, sa.group == sb.group, a.type == b.type, !a.isFinal else { return false }
-        return ActionEditorDescriptor.hasKey(a.type)
-    }
-    private func plan(limits: RulesLimits) -> [Piece] {
-        let plain = pieces(limits: limits, merging: false)
-        return plain.count > limits.ruleActions ? pieces(limits: limits, merging: true) : plain
-    }
-    func assembledActionCount(limits: RulesLimits) -> Int { pieces(limits: limits, merging: true).count }
-    func assemble(_ results: [ActionBuildResult], limits: RulesLimits = RulesLimits()) -> (actions: [RuleAction], owners: [Int])? {
-        guard results.count == actions.count else { return nil }
-        var built: [RuleAction] = []
-        var owners: [Int] = []
-        for piece in plan(limits: limits) {
-            if let original = piece.restored {
-                built.append(original)
-            } else {
-                let cards = piece.range.compactMap { results[$0].action }
-                guard cards.count == piece.range.count, var merged = cards.first else { return nil }
-                for next in cards.dropFirst() {
-                    guard let kind = merged.kind.appendingEdits(of: next.kind) else { return nil }
-                    merged = RuleAction(kind, isFinal: next.isFinal)
-                }
-                built.append(merged)
-            }
-            owners.append(piece.range.lowerBound)
-        }
-        return (built, owners)
-    }
-    public func storedActionOwners(limits: RulesLimits = RulesLimits()) -> [Int] { plan(limits: limits).map(\.range.lowerBound) }
-    public func storedActionLastCards(limits: RulesLimits = RulesLimits()) -> [Int] { plan(limits: limits).map { $0.range.upperBound - 1 } }
-    public func cardIndex(forStoredAction index: Int, limits: RulesLimits = RulesLimits()) -> Int? {
-        let owners = storedActionOwners(limits: limits)
-        return owners.indices.contains(index) ? owners[index] : nil
-    }
-    public func cardAnalysis(limits: RulesLimits = RulesLimits()) -> ActionCardAnalysis.Result {
-        cardAnalysis(results: actions.map { $0.build(limits: limits) }, limits: limits)
-    }
-    public func liveCardReport(limits: RulesLimits = RulesLimits()) -> (analysis: ActionCardAnalysis.Result, buildWarnings: [[ActionWarning]]) {
-        let results = actions.map { $0.build(limits: limits) }
-        return (cardAnalysis(results: results, limits: limits), results.map(\.warnings))
-    }
-    private func cardAnalysis(results: [ActionBuildResult], limits: RulesLimits) -> ActionCardAnalysis.Result {
-        let probes = zip(actions, results).map { $1.action ?? $0.standInAction() }
-        let probe = Rule(name: "", conditions: ConditionGroup(mode: conditions.mode, rows: conditions.rows.map(\.row)), actions: probes)
-        return ActionCardAnalysis.analyze(rule: probe, types: actions.map(\.type), conditionsAreConnectOnly: conditionsAreConnectOnly)
-    }
-    private static func issue(of reason: ActionType.Reason) -> RuleDraftIssue {
-        switch reason {
-        case .requestSideAtResponsePoint: .actionNotAllowedAtResponsePoint
-        case .onlyAnnotationAtCompletion: .actionNotAllowedAtCompletionPoint
-        case .needsConnectPointConditions: .connectActionCondition
-        case .connectOnlyMixed: .connectActionMixed
-        }
-    }
-    private func field(of error: RuleValidationError, owners: [Int]) -> RuleDocumentField {
-        switch error.field {
-        case .name: .name
-        case .group: .group
-        case .conditionRow(let i): conditions.rows.indices.contains(i) ? .conditionRow(conditions.rows[i].id) : .conditions
-        case .action(let i): owners.indices.contains(i) && actions.indices.contains(owners[i]) ? .action(actions[owners[i]].id, .type) : .actions
-        case .conditions, .scheme, .hostPattern, .port, .method, .path, .statusRange: .conditions
-        default: .actions
-        }
-    }
-    public mutating func addAction(_ type: ActionType, after id: UUID? = nil) {
-        var card = ActionDraft(type: type)
-        card.defaultKeyCaseOff()
-        if let id, let i = actions.firstIndex(where: { $0.id == id }) { actions.insert(card, at: i + 1) } else { actions.append(card) }
-    }
-    public mutating func duplicateAction(_ id: UUID) {
-        if let i = actions.firstIndex(where: { $0.id == id }) { actions.insert(actions[i].detachedCopy(), at: i + 1) }
-    }
-    public mutating func removeAction(_ id: UUID) {
-        if canRemoveAction { actions.removeAll { $0.id == id } }
-    }
-    public mutating func moveAction(_ id: UUID, by delta: Int) {
-        guard let i = actions.firstIndex(where: { $0.id == id }) else { return }
-        let target = min(max(i + delta, 0), actions.count - 1)
-        if target != i { actions.insert(actions.remove(at: i), at: target) }
-    }
-    public mutating func changeType(of id: UUID, to type: ActionType) {
-        if let i = actions.firstIndex(where: { $0.id == id }) { actions[i].setType(type) }
-    }
-    public static func fromFlow(_ flow: Flow, kind: RuleKind = .mapLocal) -> RuleDocument {
-        seed(from: RuleEditorDraft.fromFlow(flow, kind: kind), limits: RulesLimits())
-    }
-    public static func seed(from draft: RuleEditorDraft, limits: RulesLimits) -> RuleDocument {
-        var document = RuleDocument(newIn: nil)
-        (document.id, document.name, document.enabled) = (draft.id, draft.name, draft.enabled)
-        document.conditions = ConditionsDraft(group: draft.lenientConditions)
-        var card = ActionDraft(type: draft.actionType)
-        card.remote = draft.mapRemote
-        card.file = draft.mapLocal
-        card.directory = draft.mapLocalDirectory
-        if draft.match.pathMode == .prefix, !draft.match.path.isEmpty { card.directoryPrefix = draft.match.path }
-        (card.status, card.breakpointMode, card.mark, card.comment) = (draft.rewriteStatus, draft.breakpointMode, draft.mark, draft.comment)
-        document.actions = [card]
-        return document
-    }
+  }
+  mutating func addAction(_ t: ActType, after id: UUID? = nil) {
+    var c = ActDraft(type: t)
+    c.defaultKeyCaseOff()
+    if let id, let i = actions.idx(id) { actions.insert(c, at: i + 1) } else { actions.append(c) }
+  }
+  mutating func duplicateAction(_ id: UUID) { if let i = actions.idx(id) { actions.insert(actions[i].detachedCopy(), at: i + 1) } }
+  mutating func removeAction(_ id: UUID) { if canRemoveAction { actions.removeAll { $0.id == id } } }
+  mutating func moveAction(_ id: UUID, by d: Int) {
+    guard let i = actions.idx(id) else { return }
+    let t = min(max(i + d, 0), actions.count - 1)
+    if t != i { actions.insert(actions.remove(at: i), at: t) }
+  }
+  mutating func changeType(of id: UUID, to t: ActType) { if let i = actions.idx(id) { actions[i].setType(t) } }
+  static func fromFlow(_ f: Flow, kind: RuleKind = .mapLocal) -> RuleDocument { RuleEditorDraft.fromFlow(f, kind: kind).document }
 }
-
-private extension RuleEditorDraft {
-    var lenientConditions: ConditionGroup {
-        var m = RuleMatcher()
-        m.scheme = match.scheme == .any ? nil : match.scheme.rawValue
-        let host = match.host.trimmed
-        (m.hostPattern, m.hostSyntax) = (host.nilIfEmpty, host.isEmpty ? .literal : match.syntax)
-        m.port = Int(match.port.trimmed)
-        m.method = match.method.trimmed.nilIfEmpty
-        m.path = switch (match.syntax, match.pathMode, match.path.isEmpty) {
-        case (_, _, true), (.literal, .any, _): .any
-        case (.literal, .exact, false): .exact(match.path)
-        case (.literal, .prefix, false): .prefix(match.path)
-        case (.wildcard, _, false): .wildcard(match.path)
-        case (.regex, _, false): .regex(match.path)
+@MainActor @Observable final class RuleEditorSession {
+  enum PendingSwitch: Equatable { case rule(UUID), new(inGroup: UUID?), seed(RuleEditorDraft) }
+  enum PendingChoice { case save, discard, cancel }
+  enum CloseDecision: Equatable { case closeNow, askSave(name: String), askDiscardOnly }
+  enum SaveResult: Equatable { case saved, invalid, needsConfirmation([RuleDocumentConfirmation]), failed(RulesEditorError), busy }
+  struct IO {
+    let model: RulesEditorModel
+    var baseRule: Rule? = nil, imports: Set<UUID> = [], assets: [UUID: ManagedAsset] = [:], sugTypes: [UUID: HdrRow] = [:], cleanup: Task<Void, Never>? = nil
+  }
+  private(set) var document: RuleDocument?
+  private(set) var isNew = false
+  private(set) var isBusy = false
+  private(set) var validation: RuleDocumentValidation?
+  private(set) var pendingSwitch: PendingSwitch?
+  private(set) var importState: RulesEditorModel.ImportState = .idle
+  var baseline: RuleDocument?
+  @ObservationIgnored var io: IO
+  init(model: RulesEditorModel) { io = .init(model: model) }
+  var m: RulesEditorModel { io.model }
+  var limits: RLim { m.limits }
+  var liveBreakpoints: Bool { m.liveBreakpoints }
+  var reusableAssets: [ManagedAsset] { m.reusableAssets }
+  var groups: [RuleGroup] { m.groups }
+  var modelRevision: UInt64 { m.revision }
+  var isDirty: Bool { document != nil && document != baseline }
+  var hasExternalChange: Bool {
+    guard !isNew, let b = io.baseRule, let s = m.rule(b.id) else { return false }
+    return Self.content(s) != Self.content(b)
+  }
+  static func content(_ r: Rule) -> Rule {
+    var x = r
+    (x.enabled, x.order, x.groupID) = (true, 0, nil)
+    return x
+  }
+  func rec(_ f: () -> Void) {
+    reconcile()
+    f()
+  }
+  func openRule(_ id: UUID) { rec { if document?.id != id, m.rule(id) != nil { req(.rule(id)) } } }
+  func openNew(inGroup g: UUID?) { rec { req(.new(inGroup: g)) } }
+  func openSeed(_ d: RuleEditorDraft) { rec { req(.seed(d)) } }
+  func req(_ t: PendingSwitch) {
+    guard !isBusy else { return discardSeed(t) }
+    if document != nil, isDirty {
+      if let old = pendingSwitch { discardSeed(old) }
+      pendingSwitch = t
+      return
+    }
+    perform(t)
+  }
+  func loadRule(_ r: Rule) {
+    var o = RuleDocument(rule: r), miss: Set<UUID> = []
+    for i in o.actions.indices {
+      guard let ph = o.actions[i].file.asset, ph.displayName.isEmpty, ph.size == 0 else { continue }
+      if let real = m.knownAssets[ph.id] ?? io.assets[ph.id] { o.actions[i].file.asset = real } else { miss.insert(ph.id) }
+    }
+    (document, baseline, io.baseRule, isNew, validation) = (o, o, r, false, nil)
+    fetch(miss, for: o.id)
+  }
+  func perform(_ t: PendingSwitch) {
+    guard !isBusy else { return }
+    if case .rule(let id) = t, m.rule(id) == nil {
+      pendingSwitch = nil
+      return
+    }
+    close()
+    switch t {
+    case .rule(let id): if let r = m.rule(id) { loadRule(r) }
+    case .new(let g):
+      let o = RuleDocument(startingIn: g.flatMap { m.hasGroup($0) ? $0 : nil })
+      (document, baseline, isNew) = (o, o, true)
+    case .seed(let d):
+      var o = d.document
+      o.groupID = nil
+      (document, baseline, isNew) = (o, o, true)
+      if let a = d.mockAsset, !m.rules.referencedAssetIDs.contains(a.id) {
+        io.imports.insert(a.id)
+        io.assets[a.id] = a
+      }
+    }
+  }
+  func resolvePendingSwitch(_ c: PendingChoice) async {
+    guard let t = pendingSwitch else { return }
+    switch c {
+    case .cancel:
+      pendingSwitch = nil
+      discardSeed(t)
+    case .discard: perform(t)
+    case .save:
+      if isDirty { guard await save() == .saved, pendingSwitch == t else { return } }
+      perform(t)
+    }
+  }
+  func discardSeed(_ t: PendingSwitch) {
+    guard case .seed(let d) = t, let a = d.mockAsset, !io.imports.contains(a.id), !m.rules.referencedAssetIDs.contains(a.id), document?.actions.contains(where: { $0.file.asset?.id == a.id }) != true else { return }
+    scheduleDiscard([a.id])
+  }
+  func closeDecision() -> CloseDecision {
+    reconcile()
+    guard var cur = document, isDirty else { return .closeNow }
+    if cur.name.trimNL.isEmpty { cur.name = RuleEditorWindowPresentation.autoName() }
+    return cur.validate(limits: m.limits).rule == nil ? .askDiscardOnly : .askSave(name: cur.name)
+  }
+  func discard() { if !isBusy { close() } }
+  func close() {
+    scheduleDiscard(io.imports.subtracting(m.rules.referencedAssetIDs))
+    (io.imports, io.assets, io.sugTypes, io.baseRule) = ([], [:], [:], nil)
+    (document, baseline, isNew, validation, pendingSwitch, importState) = (nil, nil, false, nil, nil, .idle)
+  }
+  func reconcile() {
+    guard var cur = document, m.loadState == .loaded else { return }
+    if isNew {
+      guard !m.hasGroup(cur.groupID) else { return }
+      (cur.groupID, document) = (nil, cur)
+      baseline?.groupID = nil
+      return
+    }
+    guard let saved = m.rule(cur.id) else {
+      if !m.hasGroup(cur.groupID) { cur.groupID = nil }
+      (isNew, baseline, io.baseRule, document) = (true, nil, nil, cur)
+      return
+    }
+    guard var base = baseline, var old = io.baseRule else { return }
+    if saved.enabled != old.enabled { (cur.enabled, base.enabled, old.enabled) = (saved.enabled, saved.enabled, saved.enabled) }
+    if saved.order != old.order { (cur.order, base.order, old.order) = (saved.order, saved.order, saved.order) }
+    if saved.groupID != old.groupID {
+      if cur.groupID == base.groupID { cur.groupID = saved.groupID }
+      (base.groupID, old.groupID) = (saved.groupID, saved.groupID)
+    }
+    if !m.hasGroup(cur.groupID) { cur.groupID = saved.groupID }
+    (document, baseline, io.baseRule) = (cur, base, old)
+  }
+  func keepMyVersion() { rec { if let id = document?.id, let s = m.rule(id) { io.baseRule = s } } }
+  func reloadSaved() { rec { if let id = document?.id, let s = m.rule(id) { loadRule(s) } } }
+  func update(_ edit: (inout RuleDocument) -> Void) {
+    reconcile()
+    guard !isBusy, var ch = document else { return }
+    let id = ch.id
+    edit(&ch)
+    ch.id = id
+    document = ch
+    if validation != nil { validation = ch.validate(limits: m.limits) }
+  }
+  @discardableResult func save(confirmed: Bool = false) async -> SaveResult {
+    reconcile()
+    guard !isBusy, importState != .importing else { return .busy }
+    guard var sv = document else { return .invalid }
+    if hasExternalChange { return .failed(.conflict) }
+    if sv.name.trimNL.isEmpty { sv.name = RuleEditorWindowPresentation.autoName() }
+    let v = sv.validate(limits: m.limits)
+    guard var r = v.rule else {
+      validation = v
+      return .invalid
+    }
+    if validation != nil { validation = v }
+    if !confirmed, !v.confirmations.isEmpty { return .needsConfirmation(v.confirmations) }
+    if isNew {
+      if m.tree.allIDs.contains(sv.id) || !m.hasGroup(sv.groupID) { return .failed(.invalidRule) }
+      if m.rules.count >= m.limits.ruleCount { return .failed(.configurationTooLarge) }
+    }
+    guard m.loadState == .loaded else { return .failed(.notLoaded) }
+    guard m.conflict == nil else { return .failed(.conflict) }
+    guard m.canMutate else { return .busy }
+    if r.enabled, r.containsBreakpoint, !m.liveBreakpoints { (r.enabled, sv.enabled) = (false, false) }
+    isBusy = true
+    defer { isBusy = false }
+    m.error = nil
+    let ok = isNew ? await m.commitNewRule(r, inParent: r.groupID) : await m.commitEditedRule(r)
+    guard ok, let st = m.rule(r.id) else { return .failed(m.error ?? (m.conflict != nil ? .conflict : .invalidRule)) }
+    guard document?.id == sv.id else { return .saved }
+    (sv.order, sv.groupID, sv.enabled) = (st.order, st.groupID, st.enabled)
+    (document, baseline, io.baseRule, isNew, validation) = (sv, sv, st, false, nil)
+    let unused = io.imports.subtracting(m.rules.referencedAssetIDs.union(Self.heldAssets(sv)))
+    io.imports.subtract(unused)
+    scheduleDiscard(unused)
+    return .saved
+  }
+  @discardableResult func runImp<T>(_ id: UUID, work: () async throws -> T, onErr: (any Error) -> RulesEditorModel.ImportState, onStale: (T) -> Void = { _ in }, apply: (T, inout ActDraft, inout RuleDocument) -> Void) async -> Bool {
+    reconcile()
+    guard let docID = document?.id, document?.actions.idx(id) != nil, !isBusy, importState != .importing else { return false }
+    importState = .importing
+    let val: T
+    do { val = try await work() } catch {
+      importState = onErr(error)
+      return false
+    }
+    guard document?.id == docID, var ch = document, let i = ch.actions.idx(id) else {
+      importState = .idle
+      onStale(val)
+      return false
+    }
+    var c = ch.actions[i]
+    apply(val, &c, &ch)
+    ch.actions[i] = c
+    (document, importState) = (ch, .idle)
+    if validation != nil { validation = ch.validate(limits: m.limits) }
+    return true
+  }
+  func importFile(_ u: URL, forAction id: UUID) async { _ = await importFileOK(u, id) }
+  func importFileOK(_ u: URL, _ id: UUID) async -> Bool {
+    await runImp(id, work: { try await m.importManagedFile(from: u) },
+      onErr: { e in
+        let c = (e as? OwnedFileError)?.code ?? .ioFailure
+        return (c == .cancelled || e is CancellationError) ? .idle : .failed(.importFailed(c))
+      },
+      onStale: { scheduleDiscard([$0.id]) }) { asset, c, ch in
+      let prev = c.file.asset
+      c.file.asset = asset
+      suggestCT(u.lastPathComponent, in: &c)
+      io.imports.insert(asset.id)
+      io.assets[asset.id] = asset
+      if let prev, prev.id != asset.id, io.imports.contains(prev.id), !Self.heldAssets(ch).contains(prev.id), !m.rules.referencedAssetIDs.contains(prev.id) {
+        io.imports.remove(prev.id)
+        scheduleDiscard([prev.id])
+      }
+    }
+  }
+  func convertMagicStringToReturnFile(forAction id: UUID) async {
+    reconcile()
+    guard let c = document?.actions.byID(id), let u = c.magicStringFileURL(), await importFileOK(u, id) else { return }
+    update { $0.changeType(of: id, to: .returnFile) }
+  }
+  func chooseDirectory(_ u: URL, forAction id: UUID) async {
+    await runImp(id, work: { try await m.makeDirectoryBookmark(for: u) }, onErr: { _ in .failed(.directoryFailed) }) { bm, c, _ in
+      (c.directory.bookmark, c.directory.displayName) = (bm, u.lastPathComponent)
+    }
+  }
+  func suggestCT(_ name: String, in c: inout ActDraft) {
+    let t = RulesEditorModel.contentType(for: name)
+    if let s = io.sugTypes[c.id], let i = c.file.headers.firstIndex(of: s) {
+      c.file.headers[i].value = t
+      io.sugTypes[c.id] = c.file.headers[i]
+    } else if !c.file.headers.contains(where: { eqCI($0.name, "Content-Type") }) {
+      let row = HdrRow(name: "Content-Type", value: t)
+      c.file.headers.insert(row, at: 0)
+      io.sugTypes[c.id] = row
+    }
+  }
+  static func heldAssets(_ d: RuleDocument) -> Set<UUID> { Set(d.actions.flatMap { [$0.file.asset?.id].compactMap { $0 } + Array($0.referencedAssetIDs()) }) }
+  func fetch(_ ids: Set<UUID>, for docID: UUID) {
+    guard !ids.isEmpty else { return }
+    let lookup = m.client.asset
+    Task { @MainActor in
+      for id in ids {
+        guard let a = await lookup(id), document?.id == docID else { continue }
+        io.assets[id] = a
+        for kp in [\RuleEditorSession.document, \.baseline] {
+          guard var ch = self[keyPath: kp] else { continue }
+          for i in ch.actions.indices where ch.actions[i].file.asset?.id == id { ch.actions[i].file.asset = a }
+          self[keyPath: kp] = ch
         }
-        if let lo = Int(match.statusLower.trimmed), let hi = Int(match.statusUpper.trimmed), lo <= hi { m.statusRange = lo...hi }
-        var group = Rule(id: id, name: "", enabled: true, order: 0, matcher: m, annotation: .hide).conditions
-        group.mode = matchMode
-        return group
+      }
     }
-    var actionType: ActionType {
-        switch kind {
-        case .mapLocal: .returnFile
-        case .mapLocalDirectory: .returnDirectory
-        case .mapRemote: .mapRemote
-        case .editHeaders: effectiveDirection == .request ? .editRequestHeaders : .editResponseHeaders
-        case .breakpoint: effectiveDirection == .request ? .requestBreakpoint : .responseBreakpoint
-        case .rewriteBody: effectiveDirection == .request ? .rewriteRequestBody : .rewriteResponseBody
-        case .rewriteStatus: .rewriteStatus
-        case .mark: .mark
-        case .comment: .comment
-        case .hide: .hide
-        }
+  }
+  func scheduleDiscard(_ ids: Set<UUID>) {
+    guard !ids.isEmpty else { return }
+    let (prev, mod) = (io.cleanup, m)
+    io.cleanup = Task { @MainActor in
+      await prev?.value
+      await mod.discardManagedAssets(ids)
     }
-}
-
-@MainActor @Observable public final class RuleEditorSession {
-    public enum PendingSwitch: Equatable, Sendable { case rule(UUID), new(inGroup: UUID?), seed(RuleEditorDraft) }
-    public enum PendingChoice: Sendable { case save, discard, cancel }
-    public enum CloseDecision: Equatable, Sendable { case closeNow, askSave(name: String), askDiscardOnly }
-    public enum SaveResult: Equatable, Sendable { case saved, invalid, needsConfirmation([RuleDocumentConfirmation]), failed(RulesEditorError), busy }
-    public private(set) var document: RuleDocument?
-    public private(set) var isNew = false
-    public private(set) var validation: RuleDocumentValidation?
-    public private(set) var pendingSwitch: PendingSwitch?
-    public private(set) var importState: RulesEditorModel.ImportState = .idle
-    public private(set) var isBusy = false
-    @ObservationIgnored private let model: RulesEditorModel
-    private var baseline: RuleDocument?
-    @ObservationIgnored private var baselineRule: Rule?
-    @ObservationIgnored private var sessionImports: Set<UUID> = []
-    @ObservationIgnored private var sessionAssets: [UUID: ManagedAsset] = [:]
-    @ObservationIgnored private var suggestedTypes: [UUID: HeaderFieldRow] = [:]
-    @ObservationIgnored private var cleanup: Task<Void, Never>?
-    public init(model: RulesEditorModel) { self.model = model }
-    public var limits: RulesLimits { model.limits }
-    public var liveBreakpoints: Bool { model.liveBreakpoints }
-    public var reusableAssets: [ManagedAsset] { model.reusableAssets }
-    public var groups: [RuleGroup] { model.groups }
-    public var modelRevision: UInt64 { model.revision }
-    public var isDirty: Bool { document != nil && document != baseline }
-    public var hasExternalChange: Bool {
-        guard !isNew, let baselineRule, let saved = model.rules.first(where: { $0.id == baselineRule.id }) else { return false }
-        return Self.content(of: saved) != Self.content(of: baselineRule)
-    }
-    private static func content(of rule: Rule) -> Rule {
-        var r = rule
-        (r.enabled, r.order, r.groupID) = (true, 0, nil)
-        return r
-    }
-    public func openRule(_ id: UUID) {
-        reconcile()
-        if document?.id != id, model.rules.contains(where: { $0.id == id }) { request(.rule(id)) }
-    }
-    public func openNew(inGroup groupID: UUID?) {
-        reconcile()
-        request(.new(inGroup: groupID))
-    }
-    public func openNew(from flow: Flow) { openSeed(RuleEditorDraft.fromFlow(flow, kind: RuleKind.kindForNewDraft(selected: nil))) }
-    public func openSeed(_ draft: RuleEditorDraft) {
-        reconcile()
-        request(.seed(draft))
-    }
-    private func request(_ target: PendingSwitch) {
-        guard !isBusy else {
-            discardSeedAsset(of: target)
-            return
-        }
-        if document != nil, isDirty {
-            if let old = pendingSwitch { discardSeedAsset(of: old) }
-            pendingSwitch = target
-            return
-        }
-        perform(target)
-    }
-    private func loadRule(_ rule: Rule) {
-        var opened = RuleDocument(rule: rule)
-        let missing = resolveAssets(in: &opened)
-        (document, baseline, baselineRule, isNew, validation) = (opened, opened, rule, false, nil)
-        fetch(missing, for: opened.id)
-    }
-    private func perform(_ target: PendingSwitch) {
-        guard !isBusy else { return }
-        if case .rule(let id) = target, !model.rules.contains(where: { $0.id == id }) {
-            pendingSwitch = nil
-            return
-        }
-        close()
-        switch target {
-        case .rule(let id):
-            if let rule = model.rules.first(where: { $0.id == id }) { loadRule(rule) }
-        case .new(let groupID):
-            let opened = RuleDocument(startingIn: groupID.flatMap { g in model.groups.contains { $0.id == g } ? g : nil })
-            (document, baseline, isNew) = (opened, opened, true)
-        case .seed(let draft):
-            var opened = RuleDocument.seed(from: draft, limits: model.limits)
-            opened.groupID = nil
-            (document, baseline, isNew) = (opened, opened, true)
-            if let asset = draft.mapLocal.asset, opened.actions.contains(where: { $0.file.asset?.id == asset.id }),
-                !model.rules.referencedAssetIDs.contains(asset.id)
-            {
-                sessionImports.insert(asset.id)
-                sessionAssets[asset.id] = asset
-            }
-        }
-    }
-    public func resolvePendingSwitch(_ choice: PendingChoice) async {
-        guard let target = pendingSwitch else { return }
-        switch choice {
-        case .cancel:
-            pendingSwitch = nil
-            discardSeedAsset(of: target)
-        case .discard: perform(target)
-        case .save:
-            if isDirty { guard await save() == .saved, pendingSwitch == target else { return } }
-            perform(target)
-        }
-    }
-    private func discardSeedAsset(of target: PendingSwitch) {
-        guard case .seed(let draft) = target, let asset = draft.mapLocal.asset, !sessionImports.contains(asset.id),
-            !model.rules.referencedAssetIDs.contains(asset.id),
-            document?.actions.contains(where: { $0.file.asset?.id == asset.id }) != true
-        else { return }
-        scheduleDiscard([asset.id])
-    }
-    public func closeDecision() -> CloseDecision {
-        reconcile()
-        guard var current = document, isDirty else { return .closeNow }
-        if current.name.trimmedLines.isEmpty { current.name = RuleEditorWindowPresentation.autoName() }
-        return current.validate(limits: model.limits).rule == nil ? .askDiscardOnly : .askSave(name: current.name)
-    }
-    public func discard() { if !isBusy { close() } }
-    private func close() {
-        scheduleDiscard(sessionImports.subtracting(model.rules.referencedAssetIDs))
-        (sessionImports, sessionAssets, suggestedTypes) = ([], [:], [:])
-        (document, baseline, baselineRule, isNew, validation, pendingSwitch, importState) = (nil, nil, nil, false, nil, nil, .idle)
-    }
-    public func reconcile() {
-        guard var current = document, model.loadState == .loaded else { return }
-        let groupExists = { (id: UUID?) in id == nil || self.model.groups.contains { $0.id == id } }
-        if isNew {
-            guard !groupExists(current.groupID) else { return }
-            current.groupID = nil
-            baseline?.groupID = nil
-            document = current
-            return
-        }
-        guard let saved = model.rules.first(where: { $0.id == current.id }) else {
-            if !groupExists(current.groupID) { current.groupID = nil }
-            (isNew, baseline, baselineRule, document) = (true, nil, nil, current)
-            return
-        }
-        guard var base = baseline, var old = baselineRule else { return }
-        if saved.enabled != old.enabled { (current.enabled, base.enabled, old.enabled) = (saved.enabled, saved.enabled, saved.enabled) }
-        if saved.order != old.order { (current.order, base.order, old.order) = (saved.order, saved.order, saved.order) }
-        if saved.groupID != old.groupID {
-            if current.groupID == base.groupID { current.groupID = saved.groupID }
-            (base.groupID, old.groupID) = (saved.groupID, saved.groupID)
-        }
-        if !groupExists(current.groupID) { current.groupID = saved.groupID }
-        (document, baseline, baselineRule) = (current, base, old)
-    }
-    public func keepMyVersion() {
-        reconcile()
-        if let saved = model.rules.first(where: { $0.id == document?.id }) { baselineRule = saved }
-    }
-    public func reloadSaved() {
-        reconcile()
-        if let saved = model.rules.first(where: { $0.id == document?.id }) { loadRule(saved) }
-    }
-    public func update(_ edit: (inout RuleDocument) -> Void) {
-        reconcile()
-        guard !isBusy, var changed = document else { return }
-        let id = changed.id
-        edit(&changed)
-        changed.id = id
-        document = changed
-        if validation != nil { validation = changed.validate(limits: model.limits) }
-    }
-    @discardableResult public func save(confirmed: Bool = false) async -> SaveResult {
-        reconcile()
-        guard !isBusy, importState != .importing else { return .busy }
-        guard var saving = document else { return .invalid }
-        if hasExternalChange { return .failed(.conflict) }
-        if saving.name.trimmedLines.isEmpty { saving.name = RuleEditorWindowPresentation.autoName() }
-        let verdict = saving.validate(limits: model.limits)
-        guard var rule = verdict.rule else {
-            validation = verdict
-            return .invalid
-        }
-        if validation != nil { validation = verdict }
-        if !confirmed, !verdict.confirmations.isEmpty { return .needsConfirmation(verdict.confirmations) }
-        if isNew {
-            if model.rules.contains(where: { $0.id == saving.id }) || model.groups.contains(where: { $0.id == saving.id }) { return .failed(.invalidRule) }
-            if let group = saving.groupID, !model.groups.contains(where: { $0.id == group }) { return .failed(.invalidRule) }
-            if model.rules.count >= model.limits.ruleCount { return .failed(.configurationTooLarge) }
-        }
-        guard model.loadState == .loaded else { return .failed(.notLoaded) }
-        guard model.conflict == nil else { return .failed(.conflict) }
-        guard model.canMutate else { return .busy }
-        if rule.enabled, rule.containsBreakpoint, !model.liveBreakpoints { (rule.enabled, saving.enabled) = (false, false) }
-        isBusy = true
-        defer { isBusy = false }
-        model.error = nil
-        let written = isNew ? await model.commitNewRule(rule, inParent: rule.groupID) : await model.commitEditedRule(rule)
-        guard written, let stored = model.rules.first(where: { $0.id == rule.id }) else {
-            return .failed(model.error ?? (model.conflict != nil ? .conflict : .invalidRule))
-        }
-        guard document?.id == saving.id else { return .saved }
-        (saving.order, saving.groupID, saving.enabled) = (stored.order, stored.groupID, stored.enabled)
-        (document, baseline, baselineRule, isNew, validation) = (saving, saving, stored, false, nil)
-        let unused = sessionImports.subtracting(model.rules.referencedAssetIDs.union(Self.heldAssets(in: saving)))
-        sessionImports.subtract(unused)
-        scheduleDiscard(unused)
-        return .saved
-    }
-    @discardableResult private func runActionImport<T>(
-        forAction id: UUID, work: () async throws -> T, onError: (any Error) -> RulesEditorModel.ImportState,
-        onStale: (T) -> Void = { _ in }, apply: (T, inout ActionDraft, inout RuleDocument) -> Void
-    ) async -> Bool {
-        reconcile()
-        guard let docID = document?.id, document?.actions.contains(where: { $0.id == id }) == true, !isBusy, importState != .importing else { return false }
-        importState = .importing
-        let value: T
-        do { value = try await work() } catch {
-            importState = onError(error)
-            return false
-        }
-        guard document?.id == docID, var changed = document, let index = changed.actions.firstIndex(where: { $0.id == id }) else {
-            importState = .idle
-            onStale(value)
-            return false
-        }
-        var card = changed.actions[index]
-        apply(value, &card, &changed)
-        changed.actions[index] = card
-        (document, importState) = (changed, .idle)
-        if validation != nil { validation = changed.validate(limits: model.limits) }
-        return true
-    }
-    public func importFile(_ url: URL, forAction id: UUID) async { _ = await importFileReportingSuccess(url, forAction: id) }
-    private func importFileReportingSuccess(_ url: URL, forAction id: UUID) async -> Bool {
-        await runActionImport(
-            forAction: id,
-            work: { try await model.importManagedFile(from: url) },
-            onError: { error in
-                let code = (error as? OwnedFileError)?.code ?? .ioFailure
-                return (code == .cancelled || error is CancellationError) ? .idle : .failed(.importFailed(code))
-            },
-            onStale: { scheduleDiscard([$0.id]) }
-        ) { asset, card, changed in
-            let previous = card.file.asset
-            card.file.asset = asset
-            suggestContentType(for: url.lastPathComponent, in: &card)
-            sessionImports.insert(asset.id)
-            sessionAssets[asset.id] = asset
-            if let previous, previous.id != asset.id, sessionImports.contains(previous.id),
-                !Self.heldAssets(in: changed).contains(previous.id), !model.rules.referencedAssetIDs.contains(previous.id)
-            {
-                sessionImports.remove(previous.id)
-                scheduleDiscard([previous.id])
-            }
-        }
-    }
-    public func convertMagicStringToReturnFile(forAction id: UUID) async {
-        reconcile()
-        guard let card = document?.actions.first(where: { $0.id == id }), let url = card.magicStringFileURL(),
-            await importFileReportingSuccess(url, forAction: id)
-        else { return }
-        update { $0.changeType(of: id, to: .returnFile) }
-    }
-    public func chooseDirectory(_ url: URL, forAction id: UUID) async {
-        await runActionImport(
-            forAction: id,
-            work: { try await model.makeDirectoryBookmark(for: url) },
-            onError: { _ in .failed(.directoryFailed) }
-        ) { bookmark, card, _ in
-            card.directory.bookmark = bookmark
-            card.directory.displayName = url.lastPathComponent
-        }
-    }
-    private func suggestContentType(for name: String, in card: inout ActionDraft) {
-        let type = RulesEditorModel.contentType(for: name)
-        if let suggested = suggestedTypes[card.id], let index = card.file.headers.firstIndex(of: suggested) {
-            card.file.headers[index].value = type
-            suggestedTypes[card.id] = card.file.headers[index]
-        } else if !card.file.headers.contains(where: { $0.name.caseInsensitiveCompare("Content-Type") == .orderedSame }) {
-            let row = HeaderFieldRow(name: "Content-Type", value: type)
-            card.file.headers.insert(row, at: 0)
-            suggestedTypes[card.id] = row
-        }
-    }
-    private static func heldAssets(in document: RuleDocument) -> Set<UUID> {
-        Set(document.actions.flatMap { [$0.file.asset?.id].compactMap { $0 } + Array($0.referencedAssetIDs()) })
-    }
-    private func resolveAssets(in document: inout RuleDocument) -> Set<UUID> {
-        var missing: Set<UUID> = []
-        for i in document.actions.indices {
-            guard let ph = document.actions[i].file.asset, ph.displayName.isEmpty, ph.size == 0 else { continue }
-            if let real = model.knownAssets[ph.id] ?? sessionAssets[ph.id] { document.actions[i].file.asset = real } else { missing.insert(ph.id) }
-        }
-        return missing
-    }
-    private func fetch(_ ids: Set<UUID>, for documentID: UUID) {
-        guard !ids.isEmpty else { return }
-        let lookup = model.client.asset
-        Task { @MainActor in
-            for id in ids {
-                guard let asset = await lookup(id), document?.id == documentID else { continue }
-                sessionAssets[id] = asset
-                func apply(_ target: inout RuleDocument?) {
-                    guard var changed = target else { return }
-                    for i in changed.actions.indices where changed.actions[i].file.asset?.id == id { changed.actions[i].file.asset = asset }
-                    target = changed
-                }
-                apply(&document)
-                apply(&baseline)
-            }
-        }
-    }
-    private func scheduleDiscard(_ ids: Set<UUID>) {
-        guard !ids.isEmpty else { return }
-        let (previous, model) = (cleanup, self.model)
-        cleanup = Task { @MainActor in
-            await previous?.value
-            await model.discardManagedAssets(ids)
-        }
-    }
-    func settled() async { await cleanup?.value }
-}
-
-@MainActor public final class RuleCardNumbering {
-    private struct Entry {
-        var revision: UInt64
-        var firstCards: [Int]
-        var lastCards: [Int]
-    }
-    private static let stopCodes: Set<RuleOutcomeCode> = [.finalStop, .skippedAfterFinal]
-    private var entries: [UUID: Entry] = [:]
-    private var latestRevision: UInt64 = 0
-    var cachedRuleCount: Int { entries.count }
-    private(set) var builds = 0
-    public init() {}
-    public func index(rule: Rule?, revision: UInt64, stored: Int, code: RuleOutcomeCode) -> Int? {
-        if revision > latestRevision {
-            latestRevision = revision
-            entries = entries.filter { $0.value.revision == revision }
-        }
-        guard let rule else { return nil }
-        let entry: Entry
-        if let cached = entries[rule.id], cached.revision == revision {
-            entry = cached
-        } else {
-            let doc = RuleDocument(rule: rule)
-            builds += 1
-            entry = Entry(revision: revision, firstCards: doc.storedActionOwners(), lastCards: doc.storedActionLastCards())
-            entries[rule.id] = entry
-        }
-        let cards = Self.stopCodes.contains(code) ? entry.lastCards : entry.firstCards
-        return cards.indices.contains(stored) ? cards[stored] : nil
-    }
+  }
+  func settled() async { await io.cleanup?.value }
 }

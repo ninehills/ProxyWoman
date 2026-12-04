@@ -1,280 +1,166 @@
 import Foundation
-import Localization
-
-public enum HandwrittenCounter {
-    public static func bytes(_ text: String) -> Int { text.utf8.count }
-    public static func isOver(_ text: String, limit: Int) -> Bool { bytes(text) > limit }
+enum HandwrittenCounter {
+  static func bytes(_ t: String) -> Int { t.utf8.count }
+  static func isOver(_ t: String, limit l: Int) -> Bool { t.utf8.count > l }
 }
-
-extension BodyRewriteOperation { public var titleKey: String { "rules.bodyOperation.\(rawValue)" } }
-extension ActionType.Side { public var titleKey: String { self == .none ? "rules.side.neither" : "rules.side.\(self)" } }
-
-public struct ActionCatalogEntry: Equatable, Sendable {
-    public var type: ActionType
-    public var direction: ConditionDirection
+extension BodyRewriteOperation { var titleKey: String { "rules.bodyOperation.\(rawValue)" } }
+extension ActionType.Side { var titleKey: String { self == .none ? "rules.side.neither" : "rules.side.\(self)" } }
+struct ActionMenuItem: Equatable, Identifiable {
+  var type: ActType, direction: ConditionDirection, reason: ActType.Reason?
+  var id: String { type.id }
+  var isAvailable: Bool { reason == nil }
 }
-
-public enum ActionCatalog {
-    private static let rawGroups: [[ActionType]] = [
-        [.mark], [.modifyURL, .modifyQuery, .rewriteStatus], [.rewriteRequestBody, .rewriteResponseBody],
-        [.editRequestHeaders, .editResponseHeaders], [.editRequestCookies, .editResponseCookies],
-        [.requestBreakpoint, .responseBreakpoint], [.returnFile, .returnHandwritten, .returnPreset, .returnConnectTunnel],
-        [.hide, .noDecrypt], [.closeConnectionGraceful, .closeConnectionReset], [.delay], [.comment], [.magicString],
-    ]
-    public static let menuGroups: [[ActionCatalogEntry]] = rawGroups.map { $0.map { ActionCatalogEntry(type: $0, direction: direction(of: $0)) } }
-    public static let legacyOnlyTypes: [ActionType] = [.mapRemote, .returnDirectory]
-    public static func isLegacyOnly(_ type: ActionType) -> Bool { legacyOnlyTypes.contains(type) }
-    public static func direction(of type: ActionType) -> ConditionDirection { type.side == .request ? .request : (type.side == .response ? .response : .both) }
+struct ActionMenuSection: Equatable, Identifiable {
+  var index: Int, items: [ActionMenuItem]
+  var id: Int { index }
 }
-
-extension ActionType {
-    public var direction: ConditionDirection { ActionCatalog.direction(of: self) }
-    public var isLegacyOnly: Bool { ActionCatalog.isLegacyOnly(self) }
+enum ActionMenuPresentation {
+  static let defaultNewType = ActType.mark
+  static let rawGroups: [[ActType]] = [
+    [.mark], [.modifyURL, .modifyQuery, .rewriteStatus], [.rewriteRequestBody, .rewriteResponseBody], [.editRequestHeaders, .editResponseHeaders], [.editRequestCookies, .editResponseCookies],
+    [.requestBreakpoint, .responseBreakpoint], [.returnFile, .returnHandwritten, .returnPreset, .returnConnectTunnel], [.hide, .noDecrypt], [.closeConnectionGraceful, .closeConnectionReset], [.delay], [.comment], [.magicString],
+  ]
+  static func sections(availability av: (ActType) -> ActType.Availability) -> [ActionMenuSection] {
+    rawGroups.enumerated().map { i, g in .init(index: i, items: g.map { t in .init(type: t, direction: t.direction, reason: { if case .unavailable(let x) = av(t) { x } else { nil } }()) }) }
+  }
 }
-
-public struct ActionMenuItem: Equatable, Sendable, Identifiable {
-    public var type: ActionType
-    public var direction: ConditionDirection
-    public var reason: ActionType.Reason?
-    public var id: String { type.id }
-    public var isAvailable: Bool { reason == nil }
+enum RuleBuilderPresentation {
+  struct StopProcessing: Equatable { var isOn, isLocked: Bool, reasonKey: String? = nil }
+  static func stopProcessing(for a: ActDraft) -> StopProcessing { a.isIntrinsicallyFinal ? .init(isOn: true, isLocked: true, reasonKey: "rules.builder.stop.lockedReason") : .init(isOn: a.isFinal, isLocked: false) }
+  static func stopProcessingHintKey(for a: ActDraft) -> String { a.isIntrinsicallyFinal ? "rules.builder.stop.lockedReason" : "rules.builder.stop.help" }
+  static func canSave(hasDocument d: Bool, isBusy b: Bool, isImporting i: Bool) -> Bool { d && !b && !i }
 }
-
-public struct ActionMenuSection: Equatable, Sendable, Identifiable {
-    public var index: Int
-    public var items: [ActionMenuItem]
-    public var id: Int { index }
+struct ActionModeItem: Equatable { var id, title: String, isLegacy: Bool }
+enum ActionFindControl: Equatable { case none, singleLine(suggestions: Bool), multiLine }
+enum ActionValueControl: Equatable { case none, line(placeholder: String), bigEditor, multiLine, multiLineReplace(placeholder: String) }
+enum ActionKeyControl: Equatable { case none, autocomplete(placeholder: String) }
+struct BodyEditorLanguage: Equatable, Identifiable {
+  var id, title: String
+  static let ids = ["plaintext", "json", "css", "xml", "html", "typescript"]
+  static func all() -> [Self] { ids.map { .init(id: $0, title: rtr("action.language.\($0)")) } }
+  static func entryID(forStored s: String?) -> String { s == "javascript" ? "typescript" : s.flatMap { ids.contains($0) ? $0 : nil } ?? "plaintext" }
 }
-
-public enum ActionMenuPresentation {
-    public static var defaultNewType: ActionType { .mark }
-    public static func sections(availability: (ActionType) -> ActionType.Availability) -> [ActionMenuSection] {
-        ActionCatalog.menuGroups.enumerated().map { index, group in
-            ActionMenuSection(index: index, items: group.map { entry in
-                let reason: ActionType.Reason? = if case .unavailable(let r) = availability(entry.type) { r } else { nil }
-                return ActionMenuItem(type: entry.type, direction: entry.direction, reason: reason)
-            })
-        }
-    }
+struct PredefinedResponseItem: Equatable, Identifiable {
+  var preset: PresetResponse.Preset, title: String, isLegacy: Bool
+  var id: String { preset.rawValue }
 }
-
-public enum RuleBuilderPresentation {
-    public struct StopProcessing: Equatable, Sendable {
-        public var isOn: Bool
-        public var isLocked: Bool
-        public var reasonKey: String?
+struct ActionEditorDescriptor: Equatable {
+  var type: ActType, keyControl: ActionKeyControl, showsKeyCase, keyCaseOn, showsValueCase: Bool
+  var modes: [ActionModeItem], selectedMode, selectedLanguage, legacyNoteKey: String?
+  var find: ActionFindControl, value: ActionValueControl, languages: [BodyEditorLanguage], maxValueCharacters: Int?
+  var presetGroups: [[PredefinedResponseItem]], showsPresetLocation, showsPresetChallenge, showsPresetBody, showsMarkText: Bool
+  var backgroundChoices, foregroundChoices: [MarkColorChoice], showsBodyScope, showsStreamJSONPath, showsIncludeLocalResponses, showsURLPreserveCredentials: Bool
+  let magicPath: String?, hint: String
+  var offersReturnFile: Bool { magicPath.map { ActDraft.isExistingRegularFile(atPath: $0) } ?? false }
+  var showsValue: Bool { value != .none }
+  static let presets: [PresetResponse.Preset] = [
+    .emptyHTML200, .gif200, .transparentPixel200, .noContent204, .found302, .seeOther303, .notModified304, .temporaryRedirect307,
+    .unauthorized401, .digestAuth401, .forbidden403, .notFound404, .proxyAuthRequired407, .unreachable502,
+  ]
+  init(draft d: ActDraft) {
+    let (t, m) = (d.type, d.modeID), k = m.flatMap { Self.modeKind(t, $0) }, isB = d.isBody, isP = t == .returnPreset, isM = t == .mark
+    (type, hint, showsKeyCase, keyCaseOn, selectedMode) = (t, tr(t.hintKey), Self.hasKey(t), d.keyCaseOn ?? false, m)
+    modes = Self.modes(t, cur: m)
+    keyControl = showsKeyCase ? .autocomplete(placeholder: rtr("action.key.all")) : .none
+    find = (k == .findReplace || k == .regex || k == .streamReplace) ? ((k == .regex || k == .streamReplace || isB) ? .multiLine : .singleLine(suggestions: true)) : .none
+    showsValueCase = find != .none
+    value = Self.value(t, k, isBody: isB)
+    let big = value == .bigEditor
+    (languages, selectedLanguage) = (big ? BodyEditorLanguage.all() : [], big ? BodyEditorLanguage.entryID(forStored: d.body.editorLanguage) : nil)
+    maxValueCharacters = t == .rewriteStatus ? RewriteStatusAction.maxTextCharacters : nil
+    presetGroups = isP ? Self.presetGroups(including: d.preset) : []
+    (showsPresetLocation, showsPresetChallenge, showsPresetBody) = (isP && PresetResponse(preset: d.preset).requiresLocation, isP && !d.presetChallenge.isEmpty, isP && !d.presetBody.isEmpty)
+    backgroundChoices = isM ? MarkColorCatalog.choices(including: d.mark.backgroundChoice) : []
+    foregroundChoices = isM ? MarkColorCatalog.choices(including: d.mark.foregroundChoice) : []
+    showsMarkText = isM && !d.mark.text.isEmpty
+    legacyNoteKey = (t == .requestBreakpoint || t == .responseBreakpoint) && d.breakpointMode != .headers ? "rules.action.legacy.fullBody" : nil
+    (showsBodyScope, showsStreamJSONPath) = (value != .none && isB && d.body.scope != .all, t == .rewriteResponseBody && k == .streamReplace)
+    (showsIncludeLocalResponses, showsURLPreserveCredentials) = (t == .rewriteStatus && d.status.includeLocalResponses, t == .modifyURL && d.url.preserveCredentials)
+    magicPath = d.isLocalFilePathText ? d.magicStringExpandedPath : nil
+  }
+  enum ModeKind { case set, findReplace, regex, streamReplace, addIfMissing, appendToValue, remove, legacy }
+  static func hasKey(_ t: ActType) -> Bool { [.editRequestHeaders, .editResponseHeaders, .editRequestCookies, .editResponseCookies, .modifyQuery].contains(t) }
+  static func presetGroups(including cur: PresetResponse.Preset) -> [[PredefinedResponseItem]] {
+    var out: [[PredefinedResponseItem]] = []
+    for p in presets {
+      let it = PredefinedResponseItem(preset: p, title: tr(p.titleKey), isLegacy: false)
+      if out.last?.first?.title.first == it.title.first { out[out.count - 1].append(it) } else { out.append([it]) }
     }
-    public static func stopProcessing(for action: ActionDraft) -> StopProcessing {
-        action.isIntrinsicallyFinal ? StopProcessing(isOn: true, isLocked: true, reasonKey: "rules.builder.stop.lockedReason") : StopProcessing(isOn: action.isFinal, isLocked: false, reasonKey: nil)
+    if !presets.contains(cur) { out.append([.init(preset: cur, title: rtr("editor3.legacyOption", tr(cur.titleKey)), isLegacy: true)]) }
+    return out
+  }
+  static func modeKind(_ t: ActType, _ id: String) -> ModeKind? {
+    switch (t, id) {
+    case (_, "set"), (_, "setValue"): .set case (_, "findReplace"): .findReplace case (_, "regex"): .regex
+    case (_, "streamReplace"): .streamReplace case (_, "addIfMissing"): .addIfMissing case (.modifyURL, "append"), (.comment, "append"), (_, "appendToValue"): .appendToValue
+    case (_, "remove"), (_, "clear"): .remove case (.editRequestHeaders, "append"), (.editResponseHeaders, "append"), (.modifyQuery, "add"): .legacy
+    default: nil
     }
-    public static func stopProcessingHintKey(for action: ActionDraft) -> String { stopProcessing(for: action).isLocked ? "rules.builder.stop.lockedReason" : "rules.builder.stop.help" }
-    public static func matchCountLine(_ count: Int?, localizer: Localizer = L10n.localizer) -> (text: String, tone: BadgeTone)? {
-        count.map { (localizer.format("rules.builder.matchCount", arguments: [$0]), $0 == 0 ? .failure : .success) }
+  }
+  static func modes(_ t: ActType, cur: String?) -> [ActionModeItem] {
+    func it(_ id: String, _ k: String, legacy: Bool = false) -> ActionModeItem {
+      let s = tr(k)
+      return .init(id: id, title: legacy ? rtr("editor3.legacyOption", s) : s, isLegacy: legacy)
     }
-    public static func dot(for side: ActionType.Side) -> ShellStyle.Token { side == .request ? .request : (side == .response ? .response : .success) }
-    public static func dot(for side: ConditionSide) -> ShellStyle.Token { side == .request ? .request : (side == .response ? .response : .success) }
-    public static func canSave(hasDocument: Bool, isBusy: Bool, isImporting: Bool) -> Bool {
-        RuleEditorWindowPresentation.canSave(hasDocument: hasDocument, isBusy: isBusy, isImporting: isImporting)
+    func keyed(_ pre: String, legacy: KeyedMethod?) -> [ActionModeItem] {
+      KeyedMethod.standard.map { it($0.rawValue, "\(pre).\($0.rawValue)") } + (legacy.flatMap { cur == $0.rawValue ? [it($0.rawValue, "\(pre).\($0.rawValue)", legacy: true)] : nil } ?? [])
     }
+    return switch t {
+    case .modifyQuery: keyed("rules.queryMethod", legacy: .add) case .editRequestHeaders, .editResponseHeaders: keyed("rules.headerMethod", legacy: .append)
+    case .editRequestCookies, .editResponseCookies: keyed("rules.cookieMethod", legacy: nil)
+    case .comment: [CommentAction.Mode.set, .findReplace, .regex, .addIfMissing, .append, .clear].map { it($0.rawValue, $0.localizationKey) }
+    case .rewriteRequestBody: [BodyMode.setValue, .findReplace, .regex, .remove].map { it($0.rawValue, $0.titleKey) }
+    case .rewriteResponseBody: BodyMode.allCases.map { it($0.rawValue, $0.titleKey) }
+    case .modifyURL: [URLEditAction.Mode.set, .findReplace, .regex, .append].map { it($0.rawValue, $0.titleKey) }
+    default: []
+    }
+  }
+  static func value(_ t: ActType, _ k: ModeKind?, isBody: Bool) -> ActionValueControl {
+    func ph(_ s: String) -> String { rtr("action.placeholder.\(s)") }
+    if t == .rewriteStatus { return .line(placeholder: ph("status")) }
+    if t == .delay { return .line(placeholder: ph("milliseconds")) }
+    if t == .magicString { return .multiLine }
+    guard let k, k != .remove, t == .modifyURL || t == .comment || isBody || hasKey(t) else { return .none }
+    if isBody, k == .set || k == .findReplace { return .bigEditor }
+    return switch k {
+    case .streamReplace: .multiLineReplace(placeholder: ph("replaceWith")) case .findReplace, .regex: .line(placeholder: ph("replaceWith"))
+    case .appendToValue: .line(placeholder: ph("append")) default: .line(placeholder: ph("set"))
+    }
+  }
 }
-
-public struct ActionModeItem: Equatable, Sendable {
-    public var id: String
-    public var title: String
-    public var isLegacy: Bool
-}
-public enum ActionFindControl: Equatable, Sendable { case none, singleLine(suggestions: Bool), multiLine }
-public enum ActionValueControl: Equatable, Sendable { case none, line(placeholder: String), bigEditor, multiLine, multiLineReplace(placeholder: String) }
-public enum ActionKeyControl: Equatable, Sendable { case none, autocomplete(placeholder: String) }
-
-public struct BodyEditorLanguage: Equatable, Sendable, Identifiable {
-    public var id: String
-    public var title: String
-    public static let ids = ["plaintext", "json", "css", "xml", "html", "typescript"]
-    public static func all(localizer: Localizer = L10n.localizer) -> [BodyEditorLanguage] {
-        ids.map { BodyEditorLanguage(id: $0, title: localizer.string("rules.action.language.\($0)")) }
-    }
-    public static func entryID(forStored stored: String?) -> String {
-        guard let stored, !stored.isEmpty else { return "plaintext" }
-        return stored == "javascript" ? "typescript" : (ids.contains(stored) ? stored : "plaintext")
-    }
-}
-
-public struct PredefinedResponseItem: Equatable, Sendable, Identifiable {
-    public var preset: PresetResponse.Preset
-    public var title: String
-    public var isLegacy: Bool
-    public var id: String { preset.rawValue }
-}
-
-public enum PredefinedResponseCatalog {
-    public static let presets: [PresetResponse.Preset] = [
-        .emptyHTML200, .gif200, .transparentPixel200, .noContent204,
-        .found302, .seeOther303, .notModified304, .temporaryRedirect307,
-        .unauthorized401, .digestAuth401, .forbidden403, .notFound404, .proxyAuthRequired407, .unreachable502,
-    ]
-    public static func isLegacy(_ preset: PresetResponse.Preset) -> Bool { !presets.contains(preset) }
-    public static func groups(including current: PresetResponse.Preset? = nil, localizer: Localizer = L10n.localizer) -> [[PredefinedResponseItem]] {
-        var groups: [[PredefinedResponseItem]] = []
-        for preset in presets {
-            let item = PredefinedResponseItem(preset: preset, title: localizer.string(preset.titleKey), isLegacy: false)
-            if groups.last?.first?.title.first == item.title.first { groups[groups.count - 1].append(item) } else { groups.append([item]) }
-        }
-        if let current, isLegacy(current) {
-            groups.append([PredefinedResponseItem(preset: current, title: localizer.format("rules.editor3.legacyOption", arguments: [localizer.string(current.titleKey)]), isLegacy: true)])
-        }
-        return groups
-    }
-}
-
-public struct ActionEditorDescriptor: Equatable, Sendable {
-    public var type: ActionType
-    public var keyControl: ActionKeyControl
-    public var showsKeyCase, keyCaseOn, showsValueCase: Bool
-    public var modes: [ActionModeItem]
-    public var selectedMode, selectedLanguage, legacyNoteKey: String?
-    public var find: ActionFindControl
-    public var value: ActionValueControl
-    public var languages: [BodyEditorLanguage]
-    public var maxValueCharacters: Int?
-    public var presetGroups: [[PredefinedResponseItem]]
-    public var showsPresetLocation, showsPresetChallenge, showsPresetBody, showsMarkText: Bool
-    public var backgroundChoices, foregroundChoices: [MarkColorChoice]
-    public var showsBodyScope, showsStreamJSONPath, showsIncludeLocalResponses, showsURLPreserveCredentials: Bool
-    private let magicStringPath: String?
-    public var offersReturnFile: Bool { magicStringPath.map { ActionDraft.isExistingRegularFile(atPath: $0) } ?? false }
-    public var hint: String
-    public var showsKey: Bool { keyControl != .none }
-    public var showsValue: Bool { value != .none }
-    public init(draft: ActionDraft, localizer: Localizer = L10n.localizer) {
-        let (type, modeID) = (draft.type, draft.modeID)
-        let kind = modeID.flatMap { Self.modeKind(for: type, id: $0) }
-        (self.type, hint, showsKeyCase, keyCaseOn, selectedMode) = (type, localizer.string(type.hintKey), Self.hasKey(type), draft.keyCaseOn ?? false, modeID)
-        modes = Self.modes(type: type, currentID: modeID, localizer: localizer)
-        keyControl = showsKeyCase ? .autocomplete(placeholder: localizer.string("rules.action.key.all")) : .none
-        find = Self.find(type: type, kind: kind)
-        showsValueCase = find != .none
-        value = Self.value(type: type, kind: kind, localizer: localizer)
-        let bigEditor = value == .bigEditor
-        languages = bigEditor ? BodyEditorLanguage.all(localizer: localizer) : []
-        selectedLanguage = bigEditor ? BodyEditorLanguage.entryID(forStored: draft.body.editorLanguage) : nil
-        maxValueCharacters = type == .rewriteStatus ? RewriteStatusAction.maxTextCharacters : nil
-        presetGroups = type == .returnPreset ? PredefinedResponseCatalog.groups(including: draft.preset, localizer: localizer) : []
-        showsPresetLocation = type == .returnPreset && PresetResponse(preset: draft.preset).requiresLocation
-        showsPresetChallenge = type == .returnPreset && !draft.presetChallenge.isEmpty
-        showsPresetBody = type == .returnPreset && !draft.presetBody.isEmpty
-        backgroundChoices = type == .mark ? MarkColorCatalog.choices(including: draft.mark.backgroundChoice) : []
-        foregroundChoices = type == .mark ? MarkColorCatalog.choices(including: draft.mark.foregroundChoice) : []
-        showsMarkText = type == .mark && !draft.mark.text.isEmpty
-        legacyNoteKey = (type == .requestBreakpoint || type == .responseBreakpoint) && draft.breakpointMode != .headers ? "rules.action.legacy.fullBody" : nil
-        showsBodyScope = value != .none && (type == .rewriteRequestBody || type == .rewriteResponseBody) && draft.body.scope != .all
-        showsStreamJSONPath = type == .rewriteResponseBody && kind == .streamReplace
-        showsIncludeLocalResponses = type == .rewriteStatus && draft.status.includeLocalResponses
-        showsURLPreserveCredentials = type == .modifyURL && draft.url.preserveCredentials
-        magicStringPath = draft.isLocalFilePathText ? draft.magicStringExpandedPath : nil
-    }
-    private enum ModeKind { case set, findReplace, regex, streamReplace, addIfMissing, appendToValue, remove, legacy }
-    public static func hasKey(_ type: ActionType) -> Bool {
-        switch type {
-        case .editRequestHeaders, .editResponseHeaders, .editRequestCookies, .editResponseCookies, .modifyQuery: true
-        default: false
-        }
-    }
-    private static func modeKind(for type: ActionType, id: String) -> ModeKind? {
-        switch (type, id) {
-        case (_, "set"), (_, "setValue"): .set
-        case (_, "findReplace"): .findReplace
-        case (_, "regex"): .regex
-        case (_, "streamReplace"): .streamReplace
-        case (_, "addIfMissing"): .addIfMissing
-        case (.modifyURL, "append"), (.comment, "append"), (_, "appendToValue"): .appendToValue
-        case (_, "remove"), (_, "clear"): .remove
-        case (.editRequestHeaders, "append"), (.editResponseHeaders, "append"), (.modifyQuery, "add"): .legacy
-        default: nil
-        }
-    }
-    private static func modes(type: ActionType, currentID: String?, localizer: Localizer) -> [ActionModeItem] {
-        func item(_ id: String, _ key: String, legacy: Bool = false) -> ActionModeItem {
-            let title = localizer.string(key)
-            return ActionModeItem(id: id, title: legacy ? localizer.format("rules.editor3.legacyOption", arguments: [title]) : title, isLegacy: legacy)
-        }
-        func keyed(prefix: String, legacy: KeyedMethod?) -> [ActionModeItem] {
-            var items = KeyedMethod.standard.map { item($0.rawValue, "\(prefix).\($0.rawValue)") }
-            if let legacy, currentID == legacy.rawValue { items.append(item(legacy.rawValue, "\(prefix).\(legacy.rawValue)", legacy: true)) }
-            return items
-        }
-        return switch type {
-        case .modifyQuery: keyed(prefix: "rules.queryMethod", legacy: .add)
-        case .editRequestHeaders, .editResponseHeaders: keyed(prefix: "rules.headerMethod", legacy: .append)
-        case .editRequestCookies, .editResponseCookies: keyed(prefix: "rules.cookieMethod", legacy: nil)
-        case .comment: [CommentAction.Mode.set, .findReplace, .regex, .addIfMissing, .append, .clear].map { item($0.rawValue, $0.localizationKey) }
-        case .rewriteRequestBody: [BodyMode.setValue, .findReplace, .regex, .remove].map { item($0.rawValue, $0.titleKey) }
-        case .rewriteResponseBody: BodyMode.allCases.map { item($0.rawValue, $0.titleKey) }
-        case .modifyURL: [URLEditAction.Mode.set, .findReplace, .regex, .append].map { item($0.rawValue, $0.titleKey) }
-        default: []
-        }
-    }
-    private static func find(type: ActionType, kind: ModeKind?) -> ActionFindControl {
-        guard kind == .findReplace || kind == .regex || kind == .streamReplace else { return .none }
-        return (kind == .regex || kind == .streamReplace || type == .rewriteRequestBody || type == .rewriteResponseBody) ? .multiLine : .singleLine(suggestions: true)
-    }
-    private static func value(type: ActionType, kind: ModeKind?, localizer: Localizer) -> ActionValueControl {
-        switch type {
-        case .rewriteStatus: return .line(placeholder: localizer.string("rules.action.placeholder.status"))
-        case .delay: return .line(placeholder: localizer.string("rules.action.placeholder.milliseconds"))
-        case .magicString: return .multiLine
-        case .modifyURL, .modifyQuery, .editRequestHeaders, .editResponseHeaders, .editRequestCookies, .editResponseCookies, .comment, .rewriteRequestBody, .rewriteResponseBody: break
-        default: return .none
-        }
-        guard let kind, kind != .remove else { return .none }
-        if (type == .rewriteRequestBody || type == .rewriteResponseBody), kind == .set || kind == .findReplace { return .bigEditor }
-        return switch kind {
-        case .streamReplace: .multiLineReplace(placeholder: localizer.string("rules.action.placeholder.replaceWith"))
-        case .findReplace, .regex: .line(placeholder: localizer.string("rules.action.placeholder.replaceWith"))
-        case .appendToValue: .line(placeholder: localizer.string("rules.action.placeholder.append"))
-        default: .line(placeholder: localizer.string("rules.action.placeholder.set"))
-        }
-    }
-}
-
 extension ActionDraft {
-    public var modeID: String? {
-        switch type {
-        case .modifyURL: url.mode.rawValue
-        case .modifyQuery, .editRequestHeaders, .editResponseHeaders, .editRequestCookies, .editResponseCookies: (activeRow ?? KeyedRow()).method.rawValue
-        case .rewriteRequestBody, .rewriteResponseBody: body.mode.rawValue
-        case .comment: comment.mode.rawValue
-        default: nil
-        }
+  var modeID: String? {
+    switch type {
+    case .modifyURL: url.mode.rawValue case .modifyQuery, .editRequestHeaders, .editResponseHeaders, .editRequestCookies, .editResponseCookies: keyed.op.rawValue
+    case .rewriteRequestBody, .rewriteResponseBody: body.mode.rawValue case .comment: comment.mode.rawValue default: nil
     }
-    public mutating func setMode(_ id: String) {
-        switch type {
-        case .modifyURL: if let mode = URLEditAction.Mode(rawValue: id) { url.mode = mode }
-        case .modifyQuery: if let m = KeyedMethod(rawValue: id), m != .append { mutateFirstRow { $0.method = m } }
-        case .editRequestHeaders, .editResponseHeaders: if let m = KeyedMethod(rawValue: id), m != .add { mutateFirstRow { $0.method = m } }
-        case .editRequestCookies, .editResponseCookies: if let m = KeyedMethod(rawValue: id), !m.isLegacy { mutateFirstRow { $0.method = m } }
-        case .rewriteRequestBody: if let mode = BodyMode(rawValue: id), mode != .streamReplace { body.mode = mode }
-        case .rewriteResponseBody: if let mode = BodyMode(rawValue: id) { body.mode = mode }
-        case .comment: if let mode = CommentAction.Mode(rawValue: id) { comment.mode = mode }
-        default: break
-        }
+  }
+  mutating func setMode(_ id: String) {
+    switch type {
+    case .modifyURL: if let m = URLEditAction.Mode(rawValue: id) { url.mode = m }
+    case .modifyQuery: if let m = KeyedMethod(rawValue: id), m != .append { keyed.op = m }
+    case .editRequestHeaders, .editResponseHeaders: if let m = KeyedMethod(rawValue: id), m != .add { keyed.op = m }
+    case .editRequestCookies, .editResponseCookies: if let m = KeyedMethod(rawValue: id), !m.isLegacy { keyed.op = m }
+    case .rewriteRequestBody: if let m = BodyMode(rawValue: id), m != .streamReplace { body.mode = m }
+    case .rewriteResponseBody: if let m = BodyMode(rawValue: id) { body.mode = m }
+    case .comment: if let m = CommentAction.Mode(rawValue: id) { comment.mode = m }
+    default: break
     }
-    public var isIntrinsicallyFinal: Bool {
-        guard type == .magicString else { return type.isIntrinsicallyFinal }
-        if MagicStringAction.isExit(magicText) { return true }
-        return if case .success(let kind) = MagicStringAction.resolve(magicText) { kind.isIntrinsicallyFinal } else { false }
-    }
-    public mutating func setEditorLanguage(_ id: String) { body.editorLanguage = id == "plaintext" ? nil : id }
-    var isLocalFilePathText: Bool {
-        if type == .magicString, case .failure(.localFilePath) = MagicStringAction.resolve(magicText.trimmedLines) { true } else { false }
-    }
-    public func magicStringFileURL(fileManager: FileManager = .default) -> URL? {
-        guard isLocalFilePathText, let path = magicStringExpandedPath, Self.isExistingRegularFile(atPath: path, fileManager: fileManager) else { return nil }
-        return URL(fileURLWithPath: path)
-    }
-    var magicStringExpandedPath: String? { type == .magicString ? (magicText.trimmedLines as NSString).expandingTildeInPath : nil }
-    static func isExistingRegularFile(atPath path: String, fileManager: FileManager = .default) -> Bool {
-        var isDirectory: ObjCBool = false
-        return fileManager.fileExists(atPath: path, isDirectory: &isDirectory) && !isDirectory.boolValue
-    }
+  }
+  var isIntrinsicallyFinal: Bool {
+    guard type == .magicString else { return type.isIntrinsicallyFinal }
+    if MagicStringAction.isExit(magicText) { return true }
+    return if case .success(let k) = MagicStringAction.resolve(magicText) { k.isIntrinsicallyFinal } else { false }
+  }
+  mutating func setEditorLanguage(_ id: String) { body.editorLanguage = id == "plaintext" ? nil : id }
+  var isLocalFilePathText: Bool { if type == .magicString, case .failure(.localFilePath) = MagicStringAction.resolve(magicText.trimNL) { true } else { false } }
+  func magicStringFileURL(fileManager fm: FileManager = .default) -> URL? {
+    guard isLocalFilePathText, let p = magicStringExpandedPath, Self.isExistingRegularFile(atPath: p, fileManager: fm) else { return nil }
+    return URL(fileURLWithPath: p)
+  }
+  var magicStringExpandedPath: String? { type == .magicString ? (magicText.trimNL as NSString).expandingTildeInPath : nil }
+  static func isExistingRegularFile(atPath p: String, fileManager fm: FileManager = .default) -> Bool {
+    var isDir: ObjCBool = false
+    return fm.fileExists(atPath: p, isDirectory: &isDir) && !isDir.boolValue
+  }
 }

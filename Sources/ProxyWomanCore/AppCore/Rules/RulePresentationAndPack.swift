@@ -1,541 +1,307 @@
 import Foundation
 import Localization
 import Observation
-
-public struct RuleResultLine: Equatable, Sendable {
-    public enum Tone: Sendable { case applied, attention }
-    public var text: String
-    public var tone: Tone
+struct RuleResultLine: Equatable {
+  enum Tone { case applied, attention }
+  var text: String, tone: Tone
 }
-
-public typealias OutcomeCardIndex = (UUID, Int, RuleOutcomeCode) -> Int?
-
-public enum RulePresentation {
-    private static let summaryTextLimit = 40
-    private static let outcomeCodes: Set<RuleOutcomeCode> = [
-        .patternTimedOut, .patternDisabled, .bodyNoMatch, .bodySkippedTooLarge, .bodySkippedNotText,
-        .bodySkippedUndecodable, .bodySkippedBreakpoint, .bodySkippedLocalRoute, .bodySkippedNoBody,
-        .bodySkippedUnavailable, .bodySkippedBusy, .bodySkippedAborted, .unknownSize, .appUnknown,
-        .bodyTooLarge, .bodySkippedOnDisk, .bodySkippedStreaming, .statusSkippedLocal, .finalStop,
-        .skippedAfterFinal, .occurrenceSkipped, .skippedByTool, .delayCapped, .editNoMatch,
-        .notApplicableOffline, .requestActionVisibleOnly, .requestActionSkippedAtResponse, .responseAlreadyLocal,
-    ]
-    private static let resultOnlyCodes: Set<RuleOutcomeCode> = [.rejected, .unsupportedUpgradeAction]
-    private static let actionOutcomes: Set<RuleOutcomeCode> = [
-        .finalStop, .skippedAfterFinal, .requestActionVisibleOnly, .requestActionSkippedAtResponse, .responseAlreadyLocal,
-    ]
-    static func matcherURL(_ matcher: RuleMatcher) -> String {
-        let path = switch matcher.path {
-        case .any: "/*"
-        case .exact(let v), .wildcard(let v), .regex(let v): v
-        case .prefix(let v): v + "*"
-        }
-        return (matcher.method.map { $0 + " " } ?? "") + (matcher.scheme ?? "*") + "://" + (matcher.hostPattern ?? "*") + (matcher.port.map { ":\($0)" } ?? "") + path
+typealias OutcomeCardIndex = (UUID, Int, RuleOutcomeCode) -> Int?
+enum RulePresentation {
+  static let outcomeCodes: Set<RuleOutcomeCode> = [
+    .patternTimedOut, .patternDisabled, .bodyNoMatch, .bodySkippedTooLarge, .bodySkippedNotText, .bodySkippedUndecodable,
+    .bodySkippedBreakpoint, .bodySkippedLocalRoute, .bodySkippedNoBody, .bodySkippedUnavailable, .bodySkippedBusy,
+    .bodySkippedAborted, .unknownSize, .appUnknown, .bodyTooLarge, .bodySkippedOnDisk, .bodySkippedStreaming,
+    .statusSkippedLocal, .finalStop, .skippedAfterFinal, .occurrenceSkipped, .skippedByTool, .delayCapped, .editNoMatch,
+    .notApplicableOffline, .requestActionVisibleOnly, .requestActionSkippedAtResponse, .responseAlreadyLocal, .rejected, .unsupportedUpgradeAction,
+  ]
+  static let actOuts: Set<RuleOutcomeCode> = [.finalStop, .skippedAfterFinal, .requestActionVisibleOnly, .requestActionSkippedAtResponse, .responseAlreadyLocal]
+  static func matcherURL(_ m: RuleMatcher) -> String {
+    let p = switch m.path { case .any: "/*" case .exact(let v), .wildcard(let v), .regex(let v): v case .prefix(let v): v + "*" }
+    return (m.method.map { $0 + " " } ?? "") + (m.scheme ?? "*") + "://" + (m.hostPattern ?? "*") + (m.port.map { ":\($0)" } ?? "") + p
+  }
+  static func resolvedRuleName(_ id: UUID, ruleName: (UUID) -> String?) -> String { ruleName(id).map(displayName) ?? tr("ruleOutcome.unknownRule") }
+  static func matchSummary(_ m: RuleMatcher) -> String {
+    if m == RuleMatcher() { return rtr("summary.anyRequest") }
+    let base = matcherURL(m), s = m.statusRange.map { rtr("summary.withStatus", base, $0.lowerBound, $0.upperBound) } ?? base
+    let lbl: String? = switch (m.hostSyntax, m.path) { case (.wildcard, _), (.literal, .wildcard): rtr("summary.syntaxWildcard") case (.regex, _), (.literal, .regex): rtr("summary.syntaxRegex") default: nil }
+    return lbl.map { rtr("summary.withSyntax", s, $0) } ?? s
+  }
+  static func matchSummary(of r: Rule) -> String {
+    let f: (RuleMatcher, CMode)
+    switch r.oldEditorForm {
+    case .legacy(let s): f = (s.matcher, s.mode) case .annotation(let a): f = (a.matcher, a.mode)
+    case nil: return r.conditions.rows.contains { if case .current = $0.evaluationPath { true } else { false } } ? ConditionPresentation.summary(r.conditions) : rtr("summary.conditionsCount", r.conditions.rows.count)
     }
-    static func resolvedRuleName(_ id: UUID, ruleName: (UUID) -> String?, localizer: Localizer) -> String {
-        ruleName(id).map { displayName($0, localizer: localizer) } ?? localizer.string("ruleOutcome.unknownRule")
+    let s = matchSummary(f.0)
+    return f.0 == RuleMatcher() || f.1 == .all ? s : rtr(f.1 == .any ? "summary.modeAny" : "summary.modeNone", s)
+  }
+  static func actionSummary(of r: Rule, assetName: (UUID) -> String?) -> String {
+    guard r.actions.count == 1, let only = r.actions.first else { return rtr("summary.multiAction", r.actions.count) }
+    func s(_ k: String) -> String { rtr("actionSummary.\(k)") }
+    func f(_ k: String, _ a: CVarArg...) -> String { L10n.localizer.format("rules.actionSummary.\(k)", arguments: a) }
+    return switch only.kind {
+    case .returnFile(let a): f("mapLocal", assetName(a.assetID) ?? s("assetUnknown"), a.status) case .returnDirectory(let a, _): f("mapLocalDirectory", a.displayName)
+    case .mapRemote(let a): f("mapRemote", "\(a.targetScheme)://\(a.targetHost):\(a.targetPort)" + ({ if case .replace(let p) = a.path { p } else { "" } }()))
+    case .editHeaders(let d, let o): f("editHeaders.\(d.rawValue)", o.count) case .breakpoint(let d, let m): s("\(m == .fullBody ? "breakpointFullBody" : "breakpoint").\(d.rawValue)")
+    case .rewriteStatus(let r): f("rewriteStatus", r.status)
+    case .mark(let m): m.text.map { f("markText", FlowAnnotationPresentation.colourName(forHex: m.background), short($0)) } ?? f("mark", FlowAnnotationPresentation.colourName(forHex: m.background))
+    case .comment(let c):
+      c.mode == .clear ? s("comment.clear")
+        : c.mode == .findReplace || c.mode == .regex ? f("comment.findReplace", short(c.text), short(c.replacement))
+        : f("comment.\(c.mode == .append ? "append" : "set")", short(c.text))
+    case .hide: s("hide")
+    case .modifyURL(let e):
+      e.mode == .findReplace ? f("modifyURL.findReplace", short(e.find), short(e.replacement)) : f("modifyURL.\(e.mode.rawValue)", short(e.mode == .regex ? e.find : e.replacement))
+    case .modifyQuery(let e): f("modifyQuery", e.operations.count) case .editCookies(let d, let o): f("editCookies.\(d.rawValue)", o.count)
+    case .delay(let ms): f("delay", ms)
+    case .returnHandwritten(let r): f("returnHandwritten", r.text.prefix { $0 != "\r" && $0 != "\n" }.split(separator: " ").dropFirst().first.flatMap { Int($0) } ?? 0)
+    case .returnPreset(let r): f("returnPreset", tr(r.preset.titleKey)) case .closeConnection(let m): s("closeConnection.\(m == .graceful ? "graceful" : "reset")")
+    case .returnConnectTunnel: s("returnConnectTunnel") case .magicString(let t): f("magicString", short(t)) case .noDecrypt: s("noDecrypt")
+    case .rewriteBody(let d, let r):
+      switch r.operation {
+      case .findReplace: f("rewriteBody.\(d.rawValue)", short(r.find), short(r.replacement))
+      case .setValue: f("rewriteBody.setValue", short(r.replacement)) case .clear: s("rewriteBody.clear")
+      case .streamReplace: f("rewriteBody.streamReplace", short(r.streamJSONPath ?? ""), short(r.find), short(r.replacement))
+      }
     }
-    public static func matchSummary(_ matcher: RuleMatcher, localizer: Localizer = L10n.localizer) -> String {
-        if matcher == RuleMatcher() { return localizer.string("rules.summary.anyRequest") }
-        let base = matcherURL(matcher)
-        let summary = matcher.statusRange.map { localizer.format("rules.summary.withStatus", arguments: [base, $0.lowerBound, $0.upperBound]) } ?? base
-        guard let label = syntaxLabel(matcher, localizer: localizer) else { return summary }
-        return localizer.format("rules.summary.withSyntax", arguments: [summary, label])
+  }
+  static func searchFields(of r: Rule, assetName: (UUID) -> String?) -> [String] { [displayName(r.name), tr(RuleKind(r)?.localizationKey ?? "rules.kind.multiple"), matchSummary(of: r), actionSummary(of: r, assetName: assetName)] }
+  static func short(_ s: String) -> String { s.count > 40 ? String(s.prefix(40)) + "…" : s }
+  static func displayName(_ n: String) -> String { n.trim.isEmpty ? rtr("list.unnamed") : n }
+  static func resultLines(_ m: RuleMatchSummary?, ruleName: (UUID) -> String?, cardIndex: OutcomeCardIndex? = nil) -> [RuleResultLine] {
+    var seen: Set<RuleOutcome> = []
+    return (m?.outcomes ?? []).compactMap { o in
+      guard seen.insert(o).inserted else { return nil }
+      let n = resolvedRuleName(o.ruleID, ruleName: ruleName)
+      if o.code == .applied { return .init(text: o.actionIndex.map { tr("ruleOutcome.appliedAction", n, (cardIndex?(o.ruleID, $0, o.code) ?? $0) + 1) } ?? tr("ruleOutcome.applied", n), tone: .applied) }
+      guard outcomeCodes.contains(o.code) else { return nil }
+      let k = "ruleOutcome.\(o.code.rawValue)"
+      return .init(text: actOuts.contains(o.code) ? tr(k, n, (cardIndex?(o.ruleID, o.actionIndex ?? 0, o.code) ?? (o.actionIndex ?? 0)) + 1) : tr(k, n), tone: .attention)
     }
-    public static func matchSummary(of rule: Rule, localizer: Localizer = L10n.localizer) -> String {
-        let fields: (matcher: RuleMatcher, mode: ConditionGroup.Mode)
-        switch rule.oldEditorForm {
-        case .legacy(let simple): fields = (simple.matcher, simple.mode)
-        case .annotation(let annotation): fields = (annotation.matcher, annotation.mode)
-        case nil:
-            let usesNew = rule.conditions.rows.contains { if case .current = $0.evaluationPath { true } else { false } }
-            return usesNew ? ConditionPresentation.summary(rule.conditions, localizer: localizer) : localizer.format("rules.summary.conditionsCount", arguments: [rule.conditions.rows.count])
-        }
-        let summary = matchSummary(fields.matcher, localizer: localizer)
-        guard fields.matcher != RuleMatcher() else { return summary }
-        return switch fields.mode {
-        case .all: summary
-        case .any: localizer.format("rules.summary.modeAny", arguments: [summary])
-        case .none: localizer.format("rules.summary.modeNone", arguments: [summary])
-        }
-    }
-    public static func kindTitle(of rule: Rule, localizer: Localizer = L10n.localizer) -> String {
-        localizer.string(RuleKind(rule)?.localizationKey ?? "rules.kind.multiple")
-    }
-    public static func summary(of rule: Rule, localizer: Localizer = L10n.localizer) -> String {
-        let match = matchSummary(of: rule, localizer: localizer)
-        return switch rule.simple?.action {
-        case .mapLocalDirectory(let dir): localizer.format("rules.summary.directory", arguments: [match, dir.displayName])
-        case .rewriteBody(let d, let r): localizer.format("rules.summary.rewriteBody.\(d.rawValue)", arguments: [match, shortened(r.find), shortened(r.replacement)])
-        case .rewriteStatus(let r): localizer.format("rules.summary.rewriteStatus", arguments: [match, r.status])
-        default: match
-        }
-    }
-    public static func actionSummary(of rule: Rule, assetName: (UUID) -> String?, localizer: Localizer = L10n.localizer) -> String {
-        if rule.actions.count == 1, let only = rule.actions.first, let text = r4ActionSummary(only.kind, localizer: localizer) { return text }
-        if let annotation = rule.simpleAnnotation { return annotationSummary(annotation.kind, localizer: localizer) }
-        guard let action = rule.simple?.action else { return localizer.format("rules.summary.multiAction", arguments: [rule.actions.count]) }
-        return switch action {
-        case .mapLocal(let a): localizer.format("rules.actionSummary.mapLocal", arguments: [assetName(a.assetID) ?? localizer.string("rules.actionSummary.assetUnknown"), a.status])
-        case .mapLocalDirectory(let a): localizer.format("rules.actionSummary.mapLocalDirectory", arguments: [a.displayName])
-        case .mapRemote(let a):
-            localizer.format("rules.actionSummary.mapRemote", arguments: ["\(a.targetScheme)://\(a.targetHost):\(a.targetPort)" + ({ if case .replace(let p) = a.path { p } else { "" } }())])
-        case .editHeaders(let d, let ops): localizer.format("rules.actionSummary.editHeaders.\(d.rawValue)", arguments: [ops.count])
-        case .breakpoint(let d, let mode): localizer.string("rules.actionSummary.\(mode == .fullBody ? "breakpointFullBody" : "breakpoint").\(d.rawValue)")
-        case .rewriteBody(let d, let r): localizer.format("rules.actionSummary.rewriteBody.\(d.rawValue)", arguments: [shortened(r.find), shortened(r.replacement)])
-        case .rewriteStatus(let r): localizer.format("rules.actionSummary.rewriteStatus", arguments: [r.status])
-        }
-    }
-    public static func actionSummary(of kind: ActionKind, localizer: Localizer = L10n.localizer) -> String? {
-        r4ActionSummary(kind, localizer: localizer)
-    }
-    private static func r4ActionSummary(_ kind: ActionKind, localizer: Localizer) -> String? {
-        switch kind {
-        case .modifyURL(let edit):
-            switch edit.mode {
-            case .set: localizer.format("rules.actionSummary.modifyURL.set", arguments: [shortened(edit.replacement)])
-            case .findReplace: localizer.format("rules.actionSummary.modifyURL.findReplace", arguments: [shortened(edit.find), shortened(edit.replacement)])
-            case .regex: localizer.format("rules.actionSummary.modifyURL.regex", arguments: [shortened(edit.find)])
-            case .append: localizer.format("rules.actionSummary.modifyURL.append", arguments: [shortened(edit.replacement)])
-            }
-        case .modifyQuery(let edit): localizer.format("rules.actionSummary.modifyQuery", arguments: [edit.operations.count])
-        case .editCookies(let d, let ops): localizer.format("rules.actionSummary.editCookies.\(d.rawValue)", arguments: [ops.count])
-        case .delay(let ms): localizer.format("rules.actionSummary.delay", arguments: [ms])
-        case .returnHandwritten(let r): localizer.format("rules.actionSummary.returnHandwritten", arguments: [handwrittenStatus(r.text)])
-        case .returnPreset(let r): localizer.format("rules.actionSummary.returnPreset", arguments: [localizer.string(r.preset.titleKey)])
-        case .closeConnection(let m): localizer.string(m == .graceful ? "rules.actionSummary.closeConnection.graceful" : "rules.actionSummary.closeConnection.reset")
-        case .returnConnectTunnel: localizer.string("rules.actionSummary.returnConnectTunnel")
-        case .magicString(let text): localizer.format("rules.actionSummary.magicString", arguments: [shortened(text)])
-        case .noDecrypt: localizer.string("rules.actionSummary.noDecrypt")
-        case .editHeaders(let d, let ops):
-            ops.contains {
-                switch $0 {
-                case .set, .append, .remove: false
-                case .addIfMissing, .appendToValue, .findReplace, .regex: true
-                }
-            } ? localizer.format("rules.actionSummary.editHeaders.\(d.rawValue)", arguments: [ops.count]) : nil
-        case .rewriteBody(_, let r):
-            switch r.operation {
-            case .findReplace: nil
-            case .setValue: localizer.format("rules.actionSummary.rewriteBody.setValue", arguments: [shortened(r.replacement)])
-            case .clear: localizer.string("rules.actionSummary.rewriteBody.clear")
-            case .streamReplace: localizer.format("rules.actionSummary.rewriteBody.streamReplace", arguments: [shortened(r.streamJSONPath ?? ""), shortened(r.find), shortened(r.replacement)])
-            }
-        default: nil
-        }
-    }
-    private static func handwrittenStatus(_ text: String) -> Int {
-        let fields = text.prefix { $0 != "\r" && $0 != "\n" }.split(separator: " ", omittingEmptySubsequences: true)
-        return fields.count >= 2 ? Int(fields[1]) ?? 0 : 0
-    }
-    private static func annotationSummary(_ kind: ActionKind, localizer: Localizer) -> String {
-        switch kind {
-        case .mark(let mark):
-            let color = FlowAnnotationPresentation.colourName(forHex: mark.background, localizer: localizer)
-            return mark.text.map { localizer.format("rules.actionSummary.markText", arguments: [color, shortened($0)]) }
-                ?? localizer.format("rules.actionSummary.mark", arguments: [color])
-        case .comment(let comment):
-            return switch comment.mode {
-            case .set, .addIfMissing: localizer.format("rules.actionSummary.comment.set", arguments: [shortened(comment.text)])
-            case .append: localizer.format("rules.actionSummary.comment.append", arguments: [shortened(comment.text)])
-            case .findReplace, .regex: localizer.format("rules.actionSummary.comment.findReplace", arguments: [shortened(comment.text), shortened(comment.replacement)])
-            case .clear: localizer.string("rules.actionSummary.comment.clear")
-            }
-        default: return localizer.string("rules.actionSummary.hide")
-        }
-    }
-    public static func searchFields(of rule: Rule, assetName: (UUID) -> String?, localizer: Localizer = L10n.localizer) -> [String] {
-        [displayName(rule.name, localizer: localizer), kindTitle(of: rule, localizer: localizer), matchSummary(of: rule, localizer: localizer), actionSummary(of: rule, assetName: assetName, localizer: localizer)]
-    }
-    private static func shortened(_ text: String) -> String { text.count > summaryTextLimit ? String(text.prefix(summaryTextLimit)) + "…" : text }
-    private static func syntaxLabel(_ matcher: RuleMatcher, localizer: Localizer) -> String? {
-        switch (matcher.hostSyntax, matcher.path) {
-        case (.wildcard, _), (.literal, .wildcard): localizer.string("rules.summary.syntaxWildcard")
-        case (.regex, _), (.literal, .regex): localizer.string("rules.summary.syntaxRegex")
-        default: nil
-        }
-    }
-    public static func displayName(_ name: String, localizer: Localizer = L10n.localizer) -> String {
-        name.trimmed.isEmpty ? localizer.string("rules.list.unnamed") : name
-    }
-    public static func patternProblemLines(_ matches: RuleMatchSummary?, ruleName: (UUID) -> String?, localizer: Localizer = L10n.localizer) -> [String] {
-        outcomeLines(matches, ruleName: ruleName, localizer: localizer, codes: [.patternTimedOut, .patternDisabled])
-    }
-    public static func outcomeLines(_ matches: RuleMatchSummary?, ruleName: (UUID) -> String?, localizer: Localizer = L10n.localizer, cardIndex: OutcomeCardIndex? = nil) -> [String] {
-        outcomeLines(matches, ruleName: ruleName, localizer: localizer, codes: outcomeCodes, cardIndex: cardIndex)
-    }
-    private static func formatOutcome(_ outcome: RuleOutcome, name: String, localizer: Localizer, cardIndex: OutcomeCardIndex?) -> String {
-        let key = "ruleOutcome.\(outcome.code.rawValue)"
-        if actionOutcomes.contains(outcome.code) {
-            let idx = outcome.actionIndex ?? 0
-            return localizer.format(key, arguments: [name, (cardIndex?(outcome.ruleID, idx, outcome.code) ?? idx) + 1])
-        }
-        return localizer.format(key, arguments: [name])
-    }
-    public static func resultLines(
-        _ matches: RuleMatchSummary?, ruleName: (UUID) -> String?, localizer: Localizer = L10n.localizer, cardIndex: OutcomeCardIndex? = nil
-    ) -> [RuleResultLine] {
-        var seen: Set<RuleOutcome> = []
-        return (matches?.outcomes ?? []).compactMap { outcome in
-            guard seen.insert(outcome).inserted else { return nil }
-            let name = resolvedRuleName(outcome.ruleID, ruleName: ruleName, localizer: localizer)
-            if outcome.code == .applied {
-                let line = outcome.actionIndex.map { localizer.format("ruleOutcome.appliedAction", arguments: [name, (cardIndex?(outcome.ruleID, $0, outcome.code) ?? $0) + 1]) }
-                    ?? localizer.format("ruleOutcome.applied", arguments: [name])
-                return RuleResultLine(text: line, tone: .applied)
-            }
-            guard outcomeCodes.contains(outcome.code) || resultOnlyCodes.contains(outcome.code) else { return nil }
-            return RuleResultLine(text: formatOutcome(outcome, name: name, localizer: localizer, cardIndex: cardIndex), tone: .attention)
-        }
-    }
-    private static func outcomeLines(
-        _ matches: RuleMatchSummary?, ruleName: (UUID) -> String?, localizer: Localizer, codes: Set<RuleOutcomeCode>, cardIndex: OutcomeCardIndex? = nil
-    ) -> [String] {
-        var seen: Set<RuleOutcome> = []
-        return (matches?.outcomes ?? []).compactMap { outcome in
-            guard seen.insert(outcome).inserted, codes.contains(outcome.code) else { return nil }
-            return formatOutcome(outcome, name: resolvedRuleName(outcome.ruleID, ruleName: ruleName, localizer: localizer), localizer: localizer, cardIndex: cardIndex)
-        }
-    }
+  }
 }
-
-public enum RuleEditorWindowPresentation {
-    public struct ClosePrompt: Equatable, Sendable {
-        public var message, detail: String
-        public var canSave: Bool
-        public var saveTitle, discardTitle, cancelTitle: String
+enum RuleEditorWindowPresentation {
+  struct ClosePrompt: Equatable { var message, detail: String, canSave: Bool, saveTitle, discardTitle, cancelTitle: String }
+  static func windowTitle(isNew: Bool) -> String { rtr("editor2.title.\(isNew ? "new" : "edit")") }
+  static func autoName() -> String { rtr("builder.autoName") }
+  static func headerModeTitle(_ m: CMode) -> String { rtr("builder.header.mode.\(m.rawValue)") }
+  static func closePrompt(_ d: RuleEditorSession.CloseDecision) -> ClosePrompt? {
+    let (msg, canSave): (String, Bool)
+    switch d {
+    case .closeNow: return nil
+    case .askSave(let n): (msg, canSave) = (rtr("editor2.close.saveMessage", n.count <= 24 ? n : String(n.prefix(24)) + "…"), true)
+    case .askDiscardOnly: (msg, canSave) = (rtr("editor2.close.invalidMessage"), false)
     }
-    static let closePromptNameLimit = 24
-    public static func windowTitle(isNew: Bool, localizer: Localizer = L10n.localizer) -> String { localizer.string(isNew ? "rules.editor2.title.new" : "rules.editor2.title.edit") }
-    public static func autoName(localizer: Localizer = L10n.localizer) -> String { localizer.string("rules.builder.autoName") }
-    public static func headerModeTitle(_ mode: ConditionGroup.Mode, localizer: Localizer = L10n.localizer) -> String { localizer.string("rules.builder.header.mode.\(mode.rawValue)") }
-    public static func closePrompt(_ decision: RuleEditorSession.CloseDecision, localizer: Localizer = L10n.localizer) -> ClosePrompt? {
-        let (message, canSave): (String, Bool)
-        switch decision {
-        case .closeNow: return nil
-        case .askSave(let name):
-            let shown = name.count <= closePromptNameLimit ? name : String(name.prefix(closePromptNameLimit)) + "…"
-            (message, canSave) = (localizer.format("rules.editor2.close.saveMessage", arguments: [shown]), true)
-        case .askDiscardOnly: (message, canSave) = (localizer.string("rules.editor2.close.invalidMessage"), false)
-        }
-        return ClosePrompt(
-            message: message, detail: localizer.string("rules.editor2.close.detail"), canSave: canSave,
-            saveTitle: localizer.string("rules.editor2.pending.save"), discardTitle: localizer.string("rules.editor2.close.dontSave"),
-            cancelTitle: localizer.string("rules.editor2.pending.cancel"))
+    return .init(message: msg, detail: rtr("editor2.close.detail"), canSave: canSave, saveTitle: rtr("editor2.pending.save"), discardTitle: rtr("editor2.close.dontSave"), cancelTitle: rtr("editor2.pending.cancel"))
+  }
+  static func failureMessage(_ r: RuleEditorSession.SaveResult) -> String? {
+    switch r {
+    case .saved, .needsConfirmation: nil case .busy: rtr("editor2.busy") case .invalid: rtr("editor2.fixIssues")
+    case .failed(.conflict): rtr("editor2.conflictInRulesWindow") case .failed(let e): e.message()
     }
-    public static func canSave(hasDocument: Bool, isBusy: Bool, isImporting: Bool) -> Bool { hasDocument && !isBusy && !isImporting }
-    public static func failureMessage(_ result: RuleEditorSession.SaveResult, localizer: Localizer = L10n.localizer) -> String? {
-        switch result {
-        case .saved, .needsConfirmation: nil
-        case .busy: localizer.string("rules.editor2.busy")
-        case .invalid: localizer.string("rules.editor2.fixIssues")
-        case .failed(.conflict): localizer.string("rules.editor2.conflictInRulesWindow")
-        case .failed(let error): error.message(localizer: localizer)
-        }
-    }
+  }
 }
-
-public struct ConditionChoice: Equatable, Sendable {
-    public var value: String
-    public var title: String
-    public var isLegacy = false
-}
-
-public enum ConditionRowPresentation {
-    public static func hint(field: ConditionField, name: String?, op: ConditionOperator, localizer: Localizer = L10n.localizer) -> String? {
-        switch (op == .inRange, field.valueKind(name: name) == .date) {
-        case (true, true): localizer.string("rules.editor2.hint.dateRange")
-        case (true, false): localizer.string("rules.editor2.hint.range")
-        case (false, true): localizer.string("rules.editor2.hint.date")
-        case (false, false): nil
-        }
+struct ConditionChoice: Equatable { var value, title: String, isLegacy = false }
+enum ConditionRowPresentation {
+  static func hint(field f: CField, name n: String?, op: COp) -> String? {
+    switch (op == .inRange, f.valueKind(name: n) == .date) {
+    case (true, true): rtr("editor2.hint.dateRange") case (true, false): rtr("editor2.hint.range") case (false, true): rtr("editor2.hint.date") case (false, false): nil
     }
-    public static func nameTitle(field: ConditionField, name: String, localizer: Localizer = L10n.localizer) -> String {
-        if field == .certificate { return CertificateFieldPresentation.title(key: name, localizer: localizer) }
-        return field == .clientApp && ["name", "path", "pid"].contains(name) ? localizer.string("rules.condition.clientApp.\(name)") : name
-    }
-    public static func isReadOnly(_ row: ConditionRowDraft) -> Bool { row.isLegacyShape }
+  }
+  static func nameTitle(field f: CField, name n: String) -> String { f == .certificate ? CertificateFieldPresentation.title(key: n) : (f == .clientApp && ["name", "path", "pid"].contains(n) ? rtr("condition.clientApp.\(n)") : n) }
+  static func isReadOnly(_ r: ConditionRowDraft) -> Bool { r.isLegacyShape }
 }
-
-public struct UpgradeNoticeItem: Equatable, Sendable, Identifiable {
-    public var id: String
-    public var changeClass: MigrationChangeClass
-    public var higherID, lowerID: UUID
-    public var higherName, lowerName: String
-}
-
-public struct UpgradeNoticeSection: Equatable, Sendable {
-    public var changeClass: MigrationChangeClass
-    public var titleKey, bodyKey: String
-    public var items: [UpgradeNoticeItem]
-}
-
-public struct UpgradeNoticePresentation: Equatable, Sendable {
-    public var sections: [UpgradeNoticeSection]
-    public var omittedPairCount = 0
-    public var showsAdvice: Bool { !sections.isEmpty }
-    public static func make(notice: MigrationNotice?, ruleName: (UUID) -> String?, localizer: Localizer = L10n.localizer) -> UpgradeNoticePresentation? {
-        guard let notice, notice.listsAffectedRules else { return nil }
-        var names: [UUID: String] = [:]
-        func name(_ id: UUID) -> String {
-            if let known = names[id] { return known }
-            let resolved = RulePresentation.resolvedRuleName(id, ruleName: ruleName, localizer: localizer)
-            names[id] = resolved
-            return resolved
-        }
-        var byClass: [MigrationChangeClass: [UpgradeNoticeItem]] = [:]
-        var seen = Set<MigrationPair>()
-        for pair in notice.report.pairs where seen.insert(pair).inserted {
-            byClass[pair.changeClass, default: []].append(UpgradeNoticeItem(
-                id: "\(pair.changeClass.rawValue):\(pair.higherRuleID.uuidString):\(pair.lowerRuleID.uuidString)",
-                changeClass: pair.changeClass, higherID: pair.higherRuleID, lowerID: pair.lowerRuleID,
-                higherName: name(pair.higherRuleID), lowerName: name(pair.lowerRuleID)))
-        }
-        let sections = byClass.keys.sorted { $0.rawValue < $1.rawValue }.map { c in
-            let n = c == .finalAction ? "class1" : (c == .laterSeesEarlier ? "class2" : "class3")
-            return UpgradeNoticeSection(changeClass: c, titleKey: "rules.upgrade.\(n).title", bodyKey: "rules.upgrade.\(n).body", items: byClass[c] ?? [])
-        }
-        return UpgradeNoticePresentation(sections: sections, omittedPairCount: max(0, notice.omittedPairCount))
+struct UpgradeNoticeItem: Equatable, Identifiable { var id: String, changeClass: MigrationChangeClass, higherID, lowerID: UUID, higherName, lowerName: String }
+struct UpgradeNoticeSection: Equatable { var changeClass: MigrationChangeClass, titleKey, bodyKey: String, items: [UpgradeNoticeItem] }
+struct UpgradeNoticePresentation: Equatable {
+  var sections: [UpgradeNoticeSection], omittedPairCount = 0
+  var showsAdvice: Bool { !sections.isEmpty }
+  static func make(notice n: MigrationNotice?, ruleName: (UUID) -> String?) -> Self? {
+    guard let n, n.listsAffectedRules else { return nil }
+    var names: [UUID: String] = [:], byC: [MigrationChangeClass: [UpgradeNoticeItem]] = [:], seen = Set<MigrationPair>()
+    func nm(_ id: UUID) -> String {
+      if let k = names[id] { return k }
+      let r = RulePresentation.resolvedRuleName(id, ruleName: ruleName)
+      names[id] = r
+      return r
     }
-    public func pairText(_ item: UpgradeNoticeItem, localizer: Localizer = L10n.localizer) -> String { localizer.format("rules.upgrade.pair", arguments: [item.higherName, item.lowerName]) }
-    public func introText(localizer: Localizer = L10n.localizer) -> String {
-        sections.isEmpty ? localizer.format("rules.upgrade.introUnlisted", arguments: [omittedPairCount]) : localizer.string("rules.upgrade.intro")
+    for p in n.report.pairs where seen.insert(p).inserted {
+      byC[p.changeClass, default: []].append(.init(id: "\(p.changeClass.rawValue):\(p.higherRuleID.uuidString):\(p.lowerRuleID.uuidString)",
+        changeClass: p.changeClass, higherID: p.higherRuleID, lowerID: p.lowerRuleID, higherName: nm(p.higherRuleID), lowerName: nm(p.lowerRuleID)))
     }
-    public func omittedText(localizer: Localizer = L10n.localizer) -> String? {
-        omittedPairCount > 0 && !sections.isEmpty ? localizer.format("rules.upgrade.omitted", arguments: [omittedPairCount]) : nil
+    let secs = byC.keys.sorted { $0.rawValue < $1.rawValue }.map { c in
+      let k = c == .finalAction ? "class1" : c == .laterSeesEarlier ? "class2" : "class3"
+      return UpgradeNoticeSection(changeClass: c, titleKey: "rules.upgrade.\(k).title", bodyKey: "rules.upgrade.\(k).body", items: byC[c] ?? [])
     }
+    return .init(sections: secs, omittedPairCount: max(0, n.omittedPairCount))
+  }
+  func pairText(_ i: UpgradeNoticeItem) -> String { rtr("upgrade.pair", i.higherName, i.lowerName) }
+  func introText() -> String { sections.isEmpty ? rtr("upgrade.introUnlisted", omittedPairCount) : rtr("upgrade.intro") }
+  func omittedText() -> String? { omittedPairCount > 0 && !sections.isEmpty ? rtr("upgrade.omitted", omittedPairCount) : nil }
 }
-
 extension MigrationNotice { var listsAffectedRules: Bool { !report.isEmpty || omittedPairCount > 0 } }
-
-public struct DefaultTemplatePresentation: Sendable {
-    private let groupNames: [DefaultTemplateGroupKey: String]
-    private let ruleNames: [DefaultTemplateRuleKey: String]
-    public let legacy: LegacyTemplateTexts
-    public init(localizer: Localizer = L10n.localizer) {
-        groupNames = Dictionary(uniqueKeysWithValues: DefaultTemplateGroupKey.allCases.map { ($0, localizer.string("rules.defaultTemplate.group.\($0)")) })
-        ruleNames = Dictionary(uniqueKeysWithValues: DefaultTemplateRuleKey.allCases.map { ($0, localizer.string("rules.defaultTemplate.rule.\($0)")) })
-        legacy = LegacyTemplateTexts(groupName: localizer.string("rules.template.group"), name: { localizer.string("rules.template.\($0.rawValue).name") }, note: { localizer.string("rules.template.\($0.rawValue).note") })
-    }
-    public func groupName(_ key: DefaultTemplateGroupKey) -> String { groupNames[key] ?? "" }
-    public func ruleName(_ key: DefaultTemplateRuleKey) -> String { ruleNames[key] ?? "" }
-    public func templateSet() -> DefaultTemplateSet { DefaultTemplateCatalog.build(groupName: groupName, ruleName: ruleName) }
+struct DefaultTemplatePresentation: Sendable {
+  let gNames: [DefaultTemplateGroupKey: String], rNames: [DefaultTemplateRuleKey: String], legacy: LegacyTemplateTexts
+  init(localizer l: Localizer = L10n.localizer) {
+    gNames = Dictionary(uniqueKeysWithValues: DefaultTemplateGroupKey.allCases.map { ($0, l.string("rules.defaultTemplate.group.\($0)")) })
+    rNames = Dictionary(uniqueKeysWithValues: DefaultTemplateRuleKey.allCases.map { ($0, l.string("rules.defaultTemplate.rule.\($0)")) })
+    legacy = .init(groupName: l.string("rules.template.group"), name: { l.string("rules.template.\($0.rawValue).name") }, note: { l.string("rules.template.\($0.rawValue).note") })
+  }
+  func groupName(_ k: DefaultTemplateGroupKey) -> String { gNames[k] ?? "" }
+  func ruleName(_ k: DefaultTemplateRuleKey) -> String { rNames[k] ?? "" }
+  func templateSet() -> DefaultTemplateSet { DefaultTemplateCatalog.build(groupName: groupName, ruleName: ruleName) }
 }
-
-public struct RulePackClient: Sendable {
-    public var read: @Sendable (URL) async throws -> RulePackPreview
-    public var export: @Sendable (Set<UUID>?, [RuleGroup], [Rule]) async throws -> RulePackExport
-    public var write: @Sendable (Data, URL) async throws -> Void
-    public static func live(assets: ManagedAssetStore, limits: RulesLimits, appVersion: String) -> Self {
-        Self(
-            read: { url in
-                try await runDetached {
-                    do { return try RulePackReader.inspect(fileAt: url, limits: limits) }
-                    catch let error as RulePackError { throw error }
-                    catch { throw RulePackError.readFailed }
-                }
-            },
-            export: { try await RulePackExporter.export(groups: $1, rules: $2, selection: $0, assets: assets, limits: limits, appVersion: appVersion, now: Date()) },
-            write: { data, url in try await runDetached { try data.write(to: url, options: .atomic) } })
-    }
+struct RulePackClient: Sendable {
+  var read: @Sendable (URL) async throws -> RulePackPreview, export: @Sendable (Set<UUID>?, [RuleGroup], [Rule]) async throws -> RulePackExport, write: @Sendable (Data, URL) async throws -> Void
+  static func live(assets: ManagedAssetStore, limits l: RLim, appVersion v: String) -> Self {
+    .init(read: { u in try await runDetached { do { return try RulePackReader.inspect(fileAt: u, limits: l) } catch let e as RulePackError { throw e } catch { throw RulePackError.readFailed } } },
+      export: { try await RulePackExporter.export(groups: $1, rules: $2, selection: $0, assets: assets, limits: l, appVersion: v, now: Date()) },
+      write: { d, u in try await runDetached { try d.write(to: u, options: .atomic) } })
+  }
 }
-
-public enum RulePackPresentation {
-    public struct Preview: Equatable, Sendable {
-        public var fileName, groupName: String
-        public var lines, warnings: [String]
-        public var note: String
+enum RulePackPresentation {
+  struct Preview: Equatable { var fileName, groupName, note: String, lines, warnings: [String] }
+  static func preview(plan p: RulePackImportPlan, fileName: String) -> Preview {
+    let fb = p.assets.map(\.size)
+    let ls = [rtr("import.summary.rules", p.importedRuleCount), rtr("import.summary.groups", p.importedGroupCount)]
+      + (fb.isEmpty ? [] : [rtr("import.summary.files", fb.count, byteCount(fb.reduce(0, +)))])
+    let ws = [(p.liftedGroupCount, "lifted"), (p.breakpointRuleCount, "breakpointsDisabled"), (p.ignoredAssetCount, "ignoredFiles")]
+      .compactMap { $0.0 > 0 ? rtr("import.warning.\($0.1)", $0.0) : nil }
+    return .init(fileName: fileName, groupName: p.wrapper.name, note: rtr("import.note.newGroup", p.wrapper.name), lines: ls, warnings: ws)
+  }
+  static func message(_ e: RulePackError) -> String {
+    switch e {
+    case .newerVersion(let s): rtr("pack.error.newerVersion", s) case .tooLarge(let l): rtr("pack.error.tooLarge", byteCount(Int64(l)))
+    case .assetTooLarge(let l): rtr("pack.error.assetTooLarge", byteCount(Int64(l))) case .invalidRule(let i): rtr("pack.error.invalidRule", i + 1)
+    case .tooManyRules(let h, let l): rtr("pack.error.tooManyRules", h, l) case .farxUnsupported: rtr("import.error.farxUnsupported") default: rtr("pack.error.\(e)")
     }
-    public static func preview(plan: RulePackImportPlan, fileName: String, localizer: Localizer = L10n.localizer) -> Preview {
-        build(wrapperName: plan.wrapper.name, rules: plan.importedRuleCount, groups: plan.importedGroupCount, fileBytes: plan.assets.map(\.size), lifted: plan.liftedGroupCount, breakpoints: plan.breakpointRuleCount, ignored: plan.ignoredAssetCount, fileName: fileName, localizer: localizer)
-    }
-    static func build(wrapperName: String, rules: Int, groups: Int, fileBytes: [Int64], lifted: Int, breakpoints: Int, ignored: Int, fileName: String, localizer: Localizer) -> Preview {
-        var lines = [localizer.format("rules.import.summary.rules", arguments: [rules]), localizer.format("rules.import.summary.groups", arguments: [groups])]
-        if !fileBytes.isEmpty { lines.append(localizer.format("rules.import.summary.files", arguments: [fileBytes.count, byteCount(fileBytes.reduce(0, +))])) }
-        let warnings = [(lifted, "rules.import.warning.lifted"), (breakpoints, "rules.import.warning.breakpointsDisabled"), (ignored, "rules.import.warning.ignoredFiles")]
-            .compactMap { $0.0 > 0 ? localizer.format($0.1, arguments: [$0.0]) : nil }
-        return Preview(fileName: fileName, groupName: wrapperName, lines: lines, warnings: warnings, note: localizer.format("rules.import.note.newGroup", arguments: [wrapperName]))
-    }
-    public static func message(_ error: RulePackError, localizer: Localizer = L10n.localizer) -> String {
-        switch error {
-        case .newerVersion(let schema): localizer.format("rules.pack.error.newerVersion", arguments: [schema])
-        case .tooLarge(let limit): localizer.format("rules.pack.error.tooLarge", arguments: [byteCount(Int64(limit))])
-        case .assetTooLarge(let limit): localizer.format("rules.pack.error.assetTooLarge", arguments: [byteCount(Int64(limit))])
-        case .invalidRule(let index): localizer.format("rules.pack.error.invalidRule", arguments: [index + 1])
-        case .tooManyRules(let have, let limit): localizer.format("rules.pack.error.tooManyRules", arguments: [have, limit])
-        case .farxUnsupported: localizer.string("rules.import.error.farxUnsupported")
-        default: localizer.string("rules.pack.error.\(error)")
-        }
-    }
-    public static func finished(rules: Int, groups: Int, localizer: Localizer = L10n.localizer) -> String { localizer.format("rules.import.done", arguments: [rules, groups]) }
-    public static func exported(rules: Int, groups: Int, localizer: Localizer = L10n.localizer) -> String { localizer.format("rules.export.done", arguments: [rules, groups]) }
-    public static func skippedTitle(count: Int, localizer: Localizer = L10n.localizer) -> String { localizer.format("rules.export.skipped.title", arguments: [count]) }
-    public static func skippedLines(_ skipped: [SkippedRule], localizer: Localizer = L10n.localizer) -> [String] {
-        skipped.map { rule in
-            let key = switch rule.reason {
-            case .directoryMapping: "rules.export.skipped.directory"
-            case .assetUnavailable: "rules.export.skipped.assetUnavailable"
-            case .assetTooLarge: "rules.export.skipped.assetTooLarge"
-            case .noteTooLong: "rules.export.skipped.noteTooLong"
-            }
-            return localizer.format(key, arguments: [truncated(rule.name, bytes: 80)])
-        }
-    }
-    private static func truncated(_ text: String, bytes limit: Int) -> String {
-        var (kept, bytes) = ("", 0)
-        for ch in text {
-            let size = String(ch).utf8.count
-            if bytes + size > limit { break }
-            kept.append(ch)
-            bytes += size
-        }
-        return kept
-    }
-    public static func groupName(forFile fileName: String, localizer: Localizer = L10n.localizer) -> String {
-        let base = (fileName as NSString).deletingPathExtension
-        return localizer.format("rules.import.groupName", arguments: [truncated(base.isEmpty ? fileName : base, bytes: 80)])
-    }
-    public static func byteCount(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+  }
+  static func finished(rules r: Int, groups g: Int) -> String { rtr("import.done", r, g) }
+  static func exported(rules r: Int, groups g: Int) -> String { rtr("export.done", r, g) }
+  static func skippedTitle(count c: Int) -> String { rtr("export.skipped.title", c) }
+  static func skippedLines(_ skipped: [SkippedRule]) -> [String] {
+    skipped.map { rtr("export.skipped.\($0.reason == .directoryMapping ? "directory" : $0.reason == .assetUnavailable ? "assetUnavailable" : $0.reason == .assetTooLarge ? "assetTooLarge" : "noteTooLong")", trunc($0.name)) }
+  }
+  static func trunc(_ s: String) -> String {
+    var n = 0
+    return String(s.prefix {
+      n += $0.utf8.count
+      return n <= 80
+    })
+  }
+  static func groupName(forFile f: String) -> String { rtr("import.groupName", trunc(((f as NSString).deletingPathExtension).nilIfEmpty ?? f)) }
+  static func byteCount(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
 }
-
-@MainActor @Observable public final class RulePackImporter {
-    public enum Phase: Equatable, Sendable {
-        case idle, reading(fileName: String), preview(RulePackPresentation.Preview)
-        case importing(done: Int, total: Int), finished(rules: Int, groups: Int, wrapperID: UUID), failed(RulePackError)
+@MainActor @Observable final class RulePackImporter {
+  enum Phase: Equatable {
+    case idle, reading(fileName: String), preview(RulePackPresentation.Preview), importing(done: Int, total: Int)
+    case finished(rules: Int, groups: Int, wrapperID: UUID), failed(RulePackError)
+  }
+  struct IO {
+    let model: RulesEditorModel, client: RulePackClient
+    var gen = 0, fileName = "", committing = false, loaded: RulePackPreview? = nil
+    var readTask: Task<RulePackPreview, any Error>? = nil, copyTask: Task<ManagedAsset, any Error>? = nil
+  }
+  private(set) var phase: Phase = .idle
+  @ObservationIgnored var io: IO
+  init(model: RulesEditorModel, client: RulePackClient) { io = .init(model: model, client: client) }
+  func begin(file u: URL) async {
+    guard phase == .idle, io.model.canMutate else { return }
+    io.fileName = u.lastPathComponent
+    if u.pathExtension.lc == "farx" {
+      phase = .failed(.farxUnsupported)
+      return
     }
-    public private(set) var phase: Phase = .idle
-    @ObservationIgnored private let model: RulesEditorModel
-    @ObservationIgnored private let client: RulePackClient
-    @ObservationIgnored private let localizer: Localizer
-    @ObservationIgnored private var generation = 0
-    @ObservationIgnored private var fileName = ""
-    @ObservationIgnored private var loaded: RulePackPreview?
-    @ObservationIgnored private var readTask: Task<RulePackPreview, any Error>?
-    @ObservationIgnored private var copyTask: Task<ManagedAsset, any Error>?
-    @ObservationIgnored private var isCommitting = false
-    public init(model: RulesEditorModel, client: RulePackClient, localizer: Localizer = L10n.localizer) {
-        (self.model, self.client, self.localizer) = (model, client, localizer)
+    io.gen += 1
+    let (mine, acc, pc) = (io.gen, io.model.fileAccess, io.client)
+    phase = .reading(fileName: io.fileName)
+    let t = Task.detached(priority: .userInitiated) { try await acc.withAccess(to: u) { try await pc.read(u) } }
+    io.readTask = t
+    do {
+      let p = try await withTaskCancellationHandler { try await t.value } onCancel: { t.cancel() }
+      guard mine == io.gen else { return }
+      let plan = try await makePlan(p)
+      guard mine == io.gen else { return }
+      (io.loaded, phase) = (p, .preview(RulePackPresentation.preview(plan: plan, fileName: io.fileName)))
+    } catch { if mine == io.gen { phase = .failed(packError(error)) } }
+    io.readTask = nil
+  }
+  func confirm() async {
+    guard case .preview = phase, let prev = io.loaded, io.model.canMutate else { return }
+    io.gen += 1
+    let mine = io.gen
+    io.model.isBusy = true
+    defer { io.model.endBusy() }
+    var imp: [UUID: UUID] = [:]
+    func disc() async { await io.model.discardManagedAssets(Set(imp.values)) }
+    let plan: RulePackImportPlan
+    do {
+      plan = try await makePlan(prev)
+      guard mine == io.gen else { return }
+      phase = .importing(done: 0, total: plan.assets.count)
+      for (i, a) in plan.assets.enumerated() {
+        guard mine == io.gen else { throw CancellationError() }
+        imp[a.newID] = try await copy(a, from: prev).id
+        guard mine == io.gen else { throw CancellationError() }
+        phase = .importing(done: i + 1, total: plan.assets.count)
+      }
+    } catch {
+      await disc()
+      if mine == io.gen { phase = .failed(packError(error)) }
+      return
     }
-    public func begin(file: URL) async {
-        guard phase == .idle, model.canMutate else { return }
-        fileName = file.lastPathComponent
-        if file.pathExtension.lowercased() == "farx" {
-            phase = .failed(.farxUnsupported)
-            return
+    var final = plan
+    for i in final.rules.indices {
+      for j in final.rules[i].actions.indices {
+        if case .returnFile(var l) = final.rules[i].actions[j].kind, let id = imp[l.assetID] {
+          l.assetID = id
+          final.rules[i].actions[j].kind = .returnFile(l)
         }
-        generation += 1
-        let (mine, access, packClient) = (generation, model.fileAccess, client)
-        phase = .reading(fileName: fileName)
-        let task = Task.detached(priority: .userInitiated) { try await access.withAccess(to: file) { try await packClient.read(file) } }
-        readTask = task
-        do {
-            let preview = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-            guard mine == generation else { return }
-            let plan = try await makePlan(preview)
-            guard mine == generation else { return }
-            (loaded, phase) = (preview, .preview(RulePackPresentation.preview(plan: plan, fileName: fileName, localizer: localizer)))
-        } catch {
-            if mine == generation { phase = .failed(packError(error)) }
-        }
-        readTask = nil
+      }
     }
-    public func confirm() async {
-        guard case .preview = phase, let preview = loaded, model.canMutate else { return }
-        generation += 1
-        let mine = generation
-        model.isBusy = true
-        defer { model.endBusy() }
-        var imported: [UUID: UUID] = [:]
-        func discardAll() async {
-            let ids = Set(imported.values)
-            if !ids.isEmpty { await model.discardManagedAssets(ids) }
-        }
-        let plan: RulePackImportPlan
-        do { plan = try await makePlan(preview) } catch {
-            if mine == generation { phase = .failed(packError(error)) }
-            return
-        }
-        guard mine == generation else { return }
-        phase = .importing(done: 0, total: plan.assets.count)
-        do {
-            for (index, planned) in plan.assets.enumerated() {
-                guard mine == generation else { throw CancellationError() }
-                imported[planned.newID] = try await copy(planned, from: preview).id
-                guard mine == generation else { throw CancellationError() }
-                phase = .importing(done: index + 1, total: plan.assets.count)
-            }
-        } catch {
-            await discardAll()
-            if mine == generation { phase = .failed(packError(error)) }
-            return
-        }
-        var final = plan
-        final.rules = plan.rules.map { rule in
-            var rule = rule
-            rule.actions = rule.actions.map { action in
-                var action = action
-                if case .returnFile(var local) = action.kind, let id = imported[local.assetID] {
-                    local.assetID = id
-                    action.kind = .returnFile(local)
-                }
-                return action
-            }
-            return rule
-        }
-        guard mine == generation else {
-            await discardAll()
-            return
-        }
-        isCommitting = true
-        let saved = await model.commitImport(final)
-        isCommitting = false
-        if saved {
-            (loaded, phase) = (nil, .finished(rules: plan.importedRuleCount, groups: plan.importedGroupCount, wrapperID: plan.wrapper.id))
-        } else {
-            await discardAll()
-            phase = .failed(.saveFailed)
-        }
+    guard mine == io.gen else { return await disc() }
+    io.committing = true
+    let saved = await io.model.commitImport(final)
+    io.committing = false
+    if saved { (io.loaded, phase) = (nil, .finished(rules: plan.importedRuleCount, groups: plan.importedGroupCount, wrapperID: plan.wrapper.id)) }
+    else {
+      await disc()
+      phase = .failed(.saveFailed)
     }
-    public func cancel() {
-        guard !isCommitting else { return }
-        generation += 1
-        readTask?.cancel()
-        copyTask?.cancel()
-        (loaded, phase) = (nil, .idle)
+  }
+  func cancel() {
+    guard !io.committing else { return }
+    io.gen += 1
+    io.readTask?.cancel()
+    io.copyTask?.cancel()
+    (io.loaded, phase) = (nil, .idle)
+  }
+  func dismiss() { if case .finished = phase { (io.loaded, phase) = (nil, .idle) } else if case .failed = phase { (io.loaded, phase) = (nil, .idle) } }
+  func makePlan(_ p: RulePackPreview) async throws -> RulePackImportPlan {
+    let m = io.model, snap = RuleSnapshot(revision: m.revision, groups: m.groups, rules: m.rules)
+    let (w, lim, live) = (RulePackPresentation.groupName(forFile: io.fileName), m.limits, m.liveBreakpoints)
+    return try await runDetached { try RulePackTransform.plan(p, into: snap, wrapperName: w, limits: lim, breakpointsLive: live) }
+  }
+  func copy(_ a: RulePackImportPlan.PlannedAsset, from p: RulePackPreview) async throws -> ManagedAsset {
+    guard let e = p.assets.first(where: { $0.id == a.oldID }) else { throw RulePackError.missingAsset }
+    let (name, sz, repo) = (a.displayName.isEmpty ? rtr("import.defaultAssetName") : a.displayName, a.size, io.model.client)
+    let t = Task.detached(priority: .userInitiated) { () -> ManagedAsset in
+      let d = try p.assetData(e)
+      guard Int64(d.count) == sz else { throw RulePackError.assetMismatch }
+      return try await repo.importStream(sz, name) { off, maxB in
+        try Task.checkCancellation()
+        let s = d.startIndex + Int(off)
+        return d.subdata(in: s..<min(d.endIndex, s + maxB))
+      }
     }
-    public func dismiss() {
-        if case .finished = phase { (loaded, phase) = (nil, .idle) }
-        else if case .failed = phase { (loaded, phase) = (nil, .idle) }
+    io.copyTask = t
+    defer { io.copyTask = nil }
+    return try await withTaskCancellationHandler { try await t.value } onCancel: { t.cancel() }
+  }
+  func packError(_ e: any Error) -> RulePackError {
+    switch e {
+    case let e as RulePackError: e case is CancellationError: .cancelled
+    case let e as ZipError: RulePackError(e, limits: io.model.limits) case is OwnedFileError: .saveFailed default: .readFailed
     }
-    private func makePlan(_ preview: RulePackPreview) async throws -> RulePackImportPlan {
-        let existing = RuleSnapshot(revision: model.revision, groups: model.groups, rules: model.rules)
-        let (wrapperName, limits, live) = (RulePackPresentation.groupName(forFile: fileName, localizer: localizer), model.limits, model.liveBreakpoints)
-        return try await runDetached { try RulePackTransform.plan(preview, into: existing, wrapperName: wrapperName, limits: limits, breakpointsLive: live) }
-    }
-    private func copy(_ planned: RulePackImportPlan.PlannedAsset, from preview: RulePackPreview) async throws -> ManagedAsset {
-        guard let entry = preview.assets.first(where: { $0.id == planned.oldID }) else { throw RulePackError.missingAsset }
-        let name = planned.displayName.isEmpty ? localizer.string("rules.import.defaultAssetName") : planned.displayName
-        let (size, repository) = (planned.size, model.client)
-        let task = Task.detached(priority: .userInitiated) { () -> ManagedAsset in
-            let data = try preview.assetData(entry)
-            guard Int64(data.count) == size else { throw RulePackError.assetMismatch }
-            return try await repository.importStream(size, name) { offset, maxBytes in
-                try Task.checkCancellation()
-                let start = data.startIndex + Int(offset)
-                return data.subdata(in: start..<min(data.endIndex, start + maxBytes))
-            }
-        }
-        copyTask = task
-        defer { copyTask = nil }
-        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
-    }
-    private func packError(_ error: any Error) -> RulePackError {
-        switch error {
-        case let error as RulePackError: error
-        case is CancellationError: .cancelled
-        case let error as ZipError: RulePackError(error, limits: model.limits)
-        case is OwnedFileError: .saveFailed
-        default: .readFailed
-        }
-    }
+  }
 }
