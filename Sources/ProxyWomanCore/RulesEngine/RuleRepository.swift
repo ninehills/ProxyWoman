@@ -2,447 +2,325 @@ import Darwin
 import Foundation
 import os
 
-enum RuleStorage {
-    static let currentSchema = 4, legacySchemas: ClosedRange<Int> = 1...3
-    private static let log = Logger(subsystem: "ProxyWoman", category: "RulesEngine")
-
-    struct Configuration: Codable, Equatable, Sendable {
-        var schemaVersion: Int
-        var revision: UInt64
-        var groups: [RuleGroup]
-        var rules: [Rule]
-        var assets: [ManagedAsset]
-        var templatesInstalled: Bool
-        var migrationNotice: MigrationNotice?
-        var templatesVersion: Int?
-        var templatesGroupID: UUID?
-
-        init(snapshot: RuleSnapshot, assets: [ManagedAsset]) {
-            (schemaVersion, revision, groups, rules, self.assets, templatesInstalled, migrationNotice, templatesVersion, templatesGroupID) = (
-                RuleStorage.currentSchema, snapshot.revision, snapshot.groups, snapshot.rules, assets,
-                snapshot.templatesInstalled, snapshot.migrationNotice, snapshot.templatesVersion, snapshot.templatesGroupID)
-        }
-
-        var snapshot: RuleSnapshot {
-            RuleSnapshot(
-                revision: revision, groups: groups, rules: rules, templatesInstalled: templatesInstalled,
-                migrationNotice: migrationNotice, templatesVersion: templatesVersion, templatesGroupID: templatesGroupID)
-        }
+private typealias CfgProb = RuleConfigurationProblem
+private typealias RepoErr = RuleRepositoryError
+private typealias OF = OwnedFiles
+private let repoLog = Logger(subsystem: "ProxyWoman", category: "RulesEngine"), tmpPre = ".rules-", bakPre = "rules.corrupt-"
+private func cOk(_ c: Bool, _ e: CfgProb) throws { if !c { throw e } }
+private func rOk(_ c: Bool, _ e: RepoErr) throws { if !c { throw e } }
+private func stamp() -> String { Date().formatted(Date.ISO8601FormatStyle(dateSeparator: .omitted, timeSeparator: .omitted)) }
+enum RStore {
+  static let schemaVer = 4, legacySchemas = 1...3
+  struct Configuration: Codable, Equatable {
+    var schemaVersion = RStore.schemaVer, revision: UInt64, groups: [RGrp] = [], rules: [Rule], assets: [MAsset]
+    var templatesInstalled = false, migrationNotice: MigrationNotice? = nil, templatesVersion: Int? = nil, templatesGroupID: UUID? = nil
+    init(snapshot s: RSnap, assets: [MAsset]) {
+      (revision, groups, rules, self.assets, templatesInstalled, migrationNotice, templatesVersion, templatesGroupID) = (
+        s.revision, s.groups, s.rules, assets, s.templatesInstalled, s.migrationNotice, s.templatesVersion, s.templatesGroupID)
     }
-
-    enum Contents: Sendable { case current(Configuration), migrated(Configuration, encoded: Data, fromSchema: Int) }
-    private struct SchemaProbe: Decodable { var schemaVersion: Int }
-    private struct LegacyConfiguration: Decodable {
-        var schemaVersion: Int
-        var revision: UInt64
-        var rules: [LegacyRule]
-        var assets: [ManagedAsset]
+    var snapshot: RSnap {
+      .init(revision: revision, groups: groups, rules: rules, templatesInstalled: templatesInstalled, migrationNotice: migrationNotice, templatesVersion: templatesVersion, templatesGroupID: templatesGroupID)
     }
-
-    static func read(_ data: Data, limits: RulesLimits) throws -> Contents {
-        let decoder = JSONDecoder()
-        guard let probe = try? decoder.decode(SchemaProbe.self, from: data) else { throw RuleConfigurationProblem.corrupt }
-        if probe.schemaVersion == currentSchema {
-            guard let cfg = try? decoder.decode(Configuration.self, from: data) else { throw RuleConfigurationProblem.unsupportedSchema }
-            try check(cfg, limits: limits)
-            return .current(cfg)
-        }
-        guard legacySchemas.contains(probe.schemaVersion) else { throw RuleConfigurationProblem.unsupportedSchema }
-        guard let legacy = try? decoder.decode(LegacyConfiguration.self, from: data) else { throw RuleConfigurationProblem.corrupt }
-        return try migrate(legacy, limits: limits)
+  }
+  enum Contents { case current(Configuration), migrated(Configuration, encoded: Data, fromSchema: Int) }
+  private struct Probe: Decodable { var schemaVersion: Int }
+  private struct LegacyCfg: Decodable { var schemaVersion: Int, revision: UInt64, rules: [LegRule], assets: [MAsset] }
+  static func read(_ data: Data, _ lim: Lim) throws -> Contents {
+    let dec = JSONDecoder()
+    guard let pr = try? dec.decode(Probe.self, from: data) else { throw CfgProb.corrupt }
+    if pr.schemaVersion == schemaVer {
+      guard let cfg = try? dec.decode(Configuration.self, from: data) else { throw CfgProb.unsupportedSchema }
+      try checkCfg(cfg, lim)
+      return .current(cfg)
     }
-
-    static func encode(_ configuration: Configuration) throws -> Data {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.sortedKeys]
-        return try enc.encode(configuration)
+    try cOk(legacySchemas.contains(pr.schemaVersion), .unsupportedSchema)
+    guard let leg = try? dec.decode(LegacyCfg.self, from: data) else { throw CfgProb.corrupt }
+    let rs = leg.rules, as_ = leg.assets, mapped = Set(rs.compactMap { if case .mapLocal(let l) = $0.action { l.assetID } else { nil } })
+    try cOk(leg.revision < UInt64.max - 1 && rs.allSatisfy { (try? $0.validate(limits: lim)) != nil }
+      && soundAssets(as_, lim) && mapped.isSubset(of: Set(as_.map(\.id))), .corrupt)
+    let ord = rs.enumerated().sorted { ($0.element.order, $0.offset) < ($1.element.order, $1.offset) }.map(\.element)
+    var sel = PairCap(lim.migrationNoticePairs)
+    MigAnalyze.eachPair(in: ord) { sel.add($0) }
+    var cfg = Configuration(snapshot: .init(revision: leg.revision + 1, rules: ord.map(Rule.init(migrating:)).mapMut { i, r in r.order = i }), assets: as_)
+    try checkCfg(cfg, lim)
+    let enc = try fitCfg(&cfg, sel, leg.schemaVersion, lim)
+    guard let back = try? dec.decode(Configuration.self, from: enc), (try? checkCfg(back, lim)) != nil else {
+      repoLog.error("migrated rules read-back failed")
+      throw CfgProb.migrationFailed
     }
-
-    static func referencedAssets(_ rules: [Rule]) -> Set<UUID> {
-        Set(rules.flatMap(\.actions).compactMap { if case .returnFile(let f) = $0.kind { f.assetID } else { nil } })
-    }
-
-    private static func check(_ cfg: Configuration, limits: RulesLimits) throws {
-        guard cfg.revision < UInt64.max, cfg.rules.allSatisfy({ (try? $0.validate(limits: limits)) != nil }),
-            (try? cfg.snapshot.validateStructure(limits: limits, enforcingRuleCount: false)) != nil,
-            referencedAssets(cfg.rules).isSubset(of: Set(cfg.assets.map(\.id))),
-            assetsAreSound(cfg.assets, limits: limits), (cfg.migrationNotice?.omittedPairCount ?? 0) >= 0
-        else { throw RuleConfigurationProblem.corrupt }
-    }
-
-    private static func assetsAreSound(_ assets: [ManagedAsset], limits: RulesLimits) -> Bool {
-        assets.allSatisfy { $0.size >= 0 && $0.displayName.utf8.count <= limits.fieldBytes } && Set(assets.map(\.id)).count == assets.count
-    }
-
-    private static func migrate(_ legacy: LegacyConfiguration, limits: RulesLimits) throws -> Contents {
-        let mapped = Set(legacy.rules.compactMap { if case .mapLocal(let l) = $0.action { l.assetID } else { nil } })
-        guard legacy.revision < UInt64.max - 1, legacy.rules.allSatisfy({ (try? $0.validate(limits: limits)) != nil }),
-            assetsAreSound(legacy.assets, limits: limits), mapped.isSubset(of: Set(legacy.assets.map(\.id)))
-        else { throw RuleConfigurationProblem.corrupt }
-        let ordered = legacy.rules.enumerated().sorted { ($0.element.order, $0.offset) < ($1.element.order, $1.offset) }.map(\.element)
-        var sel = NoticePairSelection(limit: limits.migrationNoticePairs)
-        MigrationAnalyzer.forEachPair(in: ordered) { sel.add($0) }
-        let rules = ordered.enumerated().map { pos, rule -> Rule in
-            var m = Rule(migrating: rule)
-            m.order = pos
-            return m
-        }
-        var cfg = Configuration(snapshot: RuleSnapshot(revision: legacy.revision + 1, rules: rules), assets: legacy.assets)
-        try check(cfg, limits: limits)
-        let encoded = try fit(&cfg, selection: sel, fromSchema: legacy.schemaVersion, limits: limits)
-        try verifyReadBack(encoded, limits: limits)
-        return .migrated(cfg, encoded: encoded, fromSchema: legacy.schemaVersion)
-    }
-
-    static func verifyReadBack(_ encoded: Data, limits: RulesLimits) throws {
-        guard let decoded = try? JSONDecoder().decode(Configuration.self, from: encoded), (try? check(decoded, limits: limits)) != nil else {
-            log.error("the migrated rules did not read back; nothing was written")
-            throw RuleConfigurationProblem.migrationFailed
-        }
-    }
-
-    private static func fit(_ cfg: inout Configuration, selection: NoticePairSelection, fromSchema: Int, limits: RulesLimits) throws -> Data {
-        var sel = selection
-        while true {
-            cfg.migrationNotice = sel.total == 0 ? nil : MigrationNotice(report: MigrationReport(pairs: sel.listed), migratedFromSchema: fromSchema, acknowledged: false, omittedPairCount: sel.omitted)
-            guard let data = try? encode(cfg) else { throw RuleConfigurationProblem.corrupt }
-            if data.count <= limits.configBytes { return data }
-            let listed = sel.listed
-            guard let sample = listed.first else { throw RuleConfigurationProblem.tooLarge }
-            let perPair = (try? JSONEncoder().encode(sample).count + 1) ?? 1
-            sel = sel.keeping(atMost: max(0, listed.count - max(1, (data.count - limits.configBytes + perPair - 1) / perPair)))
-        }
-    }
+    return .migrated(cfg, encoded: enc, fromSchema: leg.schemaVersion)
+  }
+  static func encode(_ cfg: Configuration) throws -> Data { try toJSON(cfg) }
+  static func refAssets(_ rules: [Rule]) -> Set<UUID> {
+    Set(rules.flatMap(\.actions).compactMap { if case .returnFile(let f) = $0.kind { f.assetID } else { nil } })
+  }
 }
-
-struct NoticePairSelection {
-    private struct Named: Hashable {
-        var lowerRuleID: UUID
-        var changeClass: MigrationChangeClass
-    }
-    let limit: Int
-    private(set) var total = 0
-    private var firsts: [(Int, MigrationPair)] = [], others: [(Int, MigrationPair)] = [], named = Set<Named>()
-
-    init(limit: Int) { self.limit = max(0, limit) }
-
-    mutating func add(_ pair: MigrationPair) {
-        let seq = total
-        total += 1
-        if named.insert(Named(lowerRuleID: pair.lowerRuleID, changeClass: pair.changeClass)).inserted {
-            guard firsts.count < limit else { return }
-            firsts.append((seq, pair))
-            if firsts.count + others.count > limit { others.removeLast() }
-        } else if firsts.count + others.count < limit { others.append((seq, pair)) }
-    }
-
-    var listed: [MigrationPair] { (firsts + others).sorted { $0.0 < $1.0 }.map(\.1) }
-    var omitted: Int { total - firsts.count - others.count }
-
-    func keeping(atMost smaller: Int) -> NoticePairSelection {
-        var narrower = NoticePairSelection(limit: min(limit, smaller))
-        for p in listed { narrower.add(p) }
-        narrower.total = total
-        return narrower
-    }
+private func checkCfg(_ cfg: RStore.Configuration, _ lim: Lim) throws {
+  try cOk(cfg.revision < UInt64.max && cfg.rules.allSatisfy { (try? $0.validate(limits: lim)) != nil }
+    && (try? cfg.snapshot.chkStruct(lim)) != nil
+    && RStore.refAssets(cfg.rules).isSubset(of: Set(cfg.assets.map(\.id)))
+    && soundAssets(cfg.assets, lim) && (cfg.migrationNotice?.omittedPairCount ?? 0) >= 0, .corrupt)
 }
-
-public enum RuleConfigurationProblem: String, Error, Sendable, Equatable {
-    case corrupt, unsupportedSchema, tooLarge, unreadable, migrationFailed
-    public var allowsReset: Bool { self == .corrupt || self == .tooLarge || self == .unreadable }
+private func soundAssets(_ a: [MAsset], _ lim: Lim) -> Bool { a.allSatisfy { $0.size >= 0 && $0.displayName.u8n <= lim.fieldBytes } && Set(a.map(\.id)).count == a.count }
+private func fitCfg(_ cfg: inout RStore.Configuration, _ sel0: PairCap, _ from: Int, _ lim: Lim) throws -> Data {
+  var sel = sel0
+  while true {
+    cfg.migrationNotice = sel.tot == 0 ? nil : .init(report: .init(pairs: sel.list), migratedFromSchema: from, omittedPairCount: sel.omitted)
+    guard let d = try? RStore.encode(cfg) else { throw CfgProb.corrupt }
+    if d.count <= lim.configBytes { return d }
+    let listed = sel.list
+    guard let s0 = listed.first else { throw CfgProb.tooLarge }
+    let per = (try? JSONEncoder().encode(s0).count + 1) ?? 1
+    sel = sel.cap(max(0, listed.count - max(1, (d.count - lim.configBytes + per - 1) / per)))
+  }
 }
-
-public enum RuleRepositoryError: Error, Sendable, Equatable {
-    case conflict(current: RuleSnapshot), unavailable(RuleConfigurationProblem), notLoaded
-    case invalidRule(index: Int, RuleValidationError), unknownAsset(UUID), configurationTooLarge
-    case revisionExhausted, storage(OwnedFileError), configurationReadable, backupFailed(OwnedFileError)
+private struct PairCap {
+  private struct K: Hashable { var id: UUID, cls: MigrationChangeClass }
+  let lim: Int
+  var tot = 0
+  private var firsts: [(Int, MigrationPair)] = [], rest: [(Int, MigrationPair)] = [], seen = Set<K>()
+  init(_ lim: Int) { self.lim = max(0, lim) }
+  mutating func add(_ p: MigrationPair) {
+    let seq = tot
+    tot += 1
+    if seen.insert(.init(id: p.lowerRuleID, cls: p.changeClass)).inserted {
+      guard firsts.count < lim else { return }
+      firsts.append((seq, p))
+      if firsts.count + rest.count > lim { rest.removeLast() }
+    } else if firsts.count + rest.count < lim { rest.append((seq, p)) }
+  }
+  var list: [MigrationPair] { (firsts + rest).sorted { $0.0 < $1.0 }.map(\.1) }
+  var omitted: Int { tot - firsts.count - rest.count }
+  func cap(_ n: Int) -> Self {
+    var nxt = Self(min(lim, n))
+    for p in list { nxt.add(p) }
+    nxt.tot = tot
+    return nxt
+  }
 }
-
-public struct RuleConfigurationReset: Sendable, Equatable {
-    public var snapshot: RuleSnapshot
-    public var backupName: String?
-    public init(snapshot: RuleSnapshot, backupName: String?) { (self.snapshot, self.backupName) = (snapshot, backupName) }
+public enum RuleConfigurationProblem: String, Sendable, Error, Equatable {
+  case corrupt, unsupportedSchema, tooLarge, unreadable, migrationFailed
+  var allowsReset: Bool { self == .corrupt || self == .tooLarge || self == .unreadable }
 }
-
+public enum RuleRepositoryError: Sendable, Error, Equatable {
+  case conflict(current: RuleSnapshot), unavailable(RuleConfigurationProblem), notLoaded
+  case invalidRule(index: Int, RuleValidationError), unknownAsset(UUID), configurationTooLarge
+  case revisionExhausted, storage(OwnedFileError), configurationReadable, backupFailed(OwnedFileError)
+}
+public struct RuleConfigurationReset: Sendable, Equatable { var snapshot: RSnap, backupName: String? = nil }
 public actor RuleRepository {
-    package enum Stage: Sendable, Equatable { case write, sync, rename, backup }
-    static let fileName = "rules.json"
-    private static let tempPrefix = ".rules-", backupPrefix = "rules.corrupt-"
-    private static let log = Logger(subsystem: "ProxyWoman", category: "RulesEngine")
-
-    public nonisolated let provider: RuleSnapshotProvider
-    private let directory: URL, assets: ManagedAssetStore, limits: RulesLimits, runner: OwnedFileRunner, fault: @Sendable (Stage) throws -> Void
-    private var current: RuleSnapshot, storedAssets: [ManagedAsset] = [], problem: RuleConfigurationProblem?
-    private var loaded = false, busy = false, waiters: [CheckedContinuation<Void, Never>] = []
-
-    public init(directory: URL, assets: ManagedAssetStore, limits: RulesLimits) {
-        self.init(directory: directory, assets: assets, limits: limits, fault: { _ in })
-    }
-
-    package init(directory: URL, assets: ManagedAssetStore, limits: RulesLimits, fault: @escaping @Sendable (Stage) throws -> Void) {
-        let initial = RuleSnapshot(revision: 0, rules: [])
-        (self.directory, self.assets, self.limits, self.fault, self.current) = (directory, assets, limits, fault, initial)
-        self.runner = OwnedFileRunners.serialQueue(label: "proxywoman.rule-repository")
-        self.provider = RuleSnapshotProvider(initial)
-    }
-
-    public func load() async throws -> RuleSnapshot {
-        await enter()
-        defer { leave() }
-        let directory = self.directory, limits = self.limits
-        let found: (contents: RuleStorage.Contents, identity: RegularFileIdentity)?
+  enum Stage: Equatable { case write, sync, rename, backup }
+  static let fileName = "rules.json"
+  nonisolated let provider: RuleSnapshotProvider
+  private let dir: URL, assets: ManagedAssetStore, lim: Lim, runner: OFRun, fault: @Sendable (Stage) throws -> Void
+  private var cur: RSnap, stored: [MAsset] = [], prob: CfgProb?, loaded = false, busy = false, waiters: [CheckedContinuation<Void, Never>] = []
+  init(directory: URL, assets: ManagedAssetStore, limits: Lim, fault: @escaping @Sendable (Stage) throws -> Void = { _ in }) {
+    let s0 = RSnap(revision: 0, rules: [])
+    (dir, self.assets, lim, self.fault, cur) = (directory, assets, limits, fault, s0)
+    (runner, provider) = (OwnedFileRunners.serialQueue(label: "proxywoman.rule-repository"), RuleSnapshotProvider(s0))
+  }
+  private func serialized<T>(_ body: () async throws -> T) async rethrows -> T {
+    if busy { await withCheckedContinuation { waiters.append($0) } } else { busy = true }
+    defer { if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() } }
+    return try await body()
+  }
+  func load() async throws -> RSnap {
+    try await serialized {
+      let found: (RStore.Contents, FileID)?
+      do { found = try await OF.run(on: runner) { [dir, lim] in try readCfg(dir, lim.configBytes).map { (try RStore.read($0.0, lim), $0.1) } } }
+      catch let p as CfgProb {
+        prob = p
+        throw RepoErr.unavailable(p)
+      }
+      guard let (ct, idn) = found else { return await adopt(.init(snapshot: .init(revision: 0, rules: []), assets: [])) }
+      switch ct {
+      case .current(let cfg): return await adopt(cfg)
+      case .migrated(let cfg, let enc, let from):
         do {
-            found = try await OwnedFiles.run(on: runner) {
-                guard let file = try Self.readConfiguration(in: directory, limit: limits.configBytes) else { return nil }
-                return (try RuleStorage.read(file.data, limits: limits), file.identity)
-            }
-        } catch let p as RuleConfigurationProblem {
-            self.problem = p
-            throw RuleRepositoryError.unavailable(p)
-        }
-        guard let found else { return await adopt(RuleStorage.Configuration(snapshot: RuleSnapshot(revision: 0, rules: []), assets: [])) }
-        switch found.contents {
-        case .current(let cfg): return await adopt(cfg)
-        case .migrated(let cfg, let encoded, let fromSchema):
-            do {
-                let name = "rules.v\(fromSchema)-backup-\(Self.backupStamp(Date()))-\(UUID().uuidString).json"
-                let dir = self.directory, fault = self.fault, budgets = assets.bodyBudgets, chunk = limits.ioChunkBytes
-                guard try await OwnedFiles.run(on: runner, {
-                    try Self.backUpConfiguration(in: dir, as: name, chunkBytes: chunk, budgets: budgets, expected: found.identity, fault: fault)
-                }) else { throw OwnedFileError(.sourceChanged) }
-                try await write(encoded)
-            } catch {
-                Self.log.error("rule migration from schema \(fromSchema) failed: \(Self.migrationFailureKind(error), privacy: .public)")
-                problem = .migrationFailed
-                throw RuleRepositoryError.unavailable(.migrationFailed)
-            }
-            return await adopt(cfg)
-        }
-    }
-
-    package static func migrationFailureKind(_ error: any Error) -> String {
-        func desc(_ e: OwnedFileError) -> String { e.errno.map { "\(e.code.rawValue) errno=\($0)" } ?? e.code.rawValue }
-        switch error {
-        case let e as OwnedFileError: return desc(e)
-        case RuleRepositoryError.storage(let e): return "storage " + desc(e)
-        default: return String(describing: type(of: error))
-        }
-    }
-
-    public func save(groups: [RuleGroup], rules: [Rule], expectedRevision: UInt64) async throws -> RuleSnapshot {
-        await enter()
-        defer { leave() }
-        try checkSaveable(expectedRevision: expectedRevision)
-        return try await commit(groups: groups, rules: rules)
-    }
-
-    public func installDefaultTemplates(_ set: DefaultTemplateSet, legacy: LegacyTemplateTexts? = nil, expectedRevision: UInt64) async throws -> RuleSnapshot {
-        await enter()
-        defer { leave() }
-        try checkSaveable(expectedRevision: expectedRevision)
-        if let stored = current.templatesVersion, stored >= set.version { return current }
-        let replaced = legacy.map { Set(RuleTemplateCatalog.untouchedLegacyGroupIDs(groups: current.groups, rules: current.rules, texts: $0)) } ?? []
-        let keptGroups = current.groups.filter { !replaced.contains($0.id) }
-        let keptRules = current.rules.filter { $0.groupID.map { !replaced.contains($0) } ?? true }
-        let rootOrders = keptGroups.filter { $0.parentID == nil }.map(\.order) + keptRules.filter { $0.groupID == nil }.map(\.order)
-        let rootOrder = current.groups.filter { replaced.contains($0.id) }.map(\.order).min() ?? ((rootOrders.max() ?? -1) + 1)
-
-        var importedIDs: [UUID: UUID] = [:]
-        for asset in set.assets {
-            let data = asset.data
-            if let imported = try? await assets.importStream(expectedSize: Int64(data.count), displayName: asset.displayName, read: { off, maxBytes in
-                data.subdata(in: Int(off)..<min(data.count, Int(off) + maxBytes))
-            }) { importedIDs[asset.placeholderID] = imported.id }
-        }
-        let placeholders = Set(set.assets.map(\.placeholderID))
-        let addedRules: [Rule] = set.rules.compactMap { original in
-            var rule = original
-            for i in rule.actions.indices {
-                if case .returnFile(var file) = rule.actions[i].kind, placeholders.contains(file.assetID) {
-                    guard let id = importedIDs[file.assetID] else { return nil }
-                    file.assetID = id
-                    rule.actions[i].kind = .returnFile(file)
-                }
-            }
-            return rule
-        }
-        var addedGroups = set.groups
-        for i in addedGroups.indices where addedGroups[i].id == set.rootGroupID { (addedGroups[i].parentID, addedGroups[i].order) = (nil, rootOrder) }
-        let candidate = RuleSnapshot(revision: current.revision, groups: keptGroups + addedGroups, rules: keptRules + addedRules)
-        let fits = keptRules.count + addedRules.count <= max(limits.ruleCount, current.rules.count)
-            && addedRules.allSatisfy { (try? $0.validate(limits: limits)) != nil }
-            && (try? candidate.validateStructure(limits: limits, enforcingRuleCount: false)) != nil
-        let imports = Set(importedIDs.values)
-        if fits {
-            do { return try await commit(groups: candidate.groups, rules: candidate.rules, templates: (set.version, set.rootGroupID)) }
-            catch RuleRepositoryError.configurationTooLarge {}
-            catch {
-                await assets.discardImports(imports)
-                throw error
-            }
-        }
-        await assets.discardImports(imports)
-        return try await commit(groups: current.groups, rules: current.rules, templates: (set.version, nil))
-    }
-
-    public func acknowledgeMigrationNotice() async throws -> RuleSnapshot {
-        await enter()
-        defer { leave() }
-        if let problem { throw RuleRepositoryError.unavailable(problem) }
-        guard loaded else { throw RuleRepositoryError.notLoaded }
-        guard var notice = current.migrationNotice, !notice.acknowledged else { return current }
-        notice.acknowledged = true
-        var next = current
-        next.migrationNotice = notice
-        let data = try RuleStorage.encode(RuleStorage.Configuration(snapshot: next, assets: storedAssets))
-        guard data.count <= limits.configBytes else { throw RuleRepositoryError.configurationTooLarge }
-        try await write(data)
-        current = next
-        provider.publish(next)
-        return next
-    }
-
-    public func resetUnreadableConfiguration() async throws -> RuleConfigurationReset {
-        await enter()
-        defer { leave() }
-        guard let problem else { throw loaded ? RuleRepositoryError.configurationReadable : .notLoaded }
-        guard problem.allowsReset else { throw RuleRepositoryError.unavailable(problem) }
-        guard current.revision < UInt64.max - 1 else { throw RuleRepositoryError.revisionExhausted }
-        let backupName = Self.backupPrefix + Self.backupStamp(Date()) + "-" + UUID().uuidString + ".json"
-        let directory = self.directory, fault = self.fault, budgets = assets.bodyBudgets, chunk = limits.ioChunkBytes
-        let backedUp: Bool
-        do {
-            backedUp = try await OwnedFiles.run(on: runner) {
-                try Self.backUpConfiguration(in: directory, as: backupName, chunkBytes: chunk, budgets: budgets, expected: nil, fault: fault)
-            }
-        } catch let error as OwnedFileError { throw RuleRepositoryError.backupFailed(error) }
-        let next = RuleSnapshot(revision: current.revision + 1, rules: [])
-        try await write(try RuleStorage.encode(RuleStorage.Configuration(snapshot: next, assets: [])))
-        await assets.restorePersisted([])
-        (self.problem, loaded, current, storedAssets) = (nil, true, next, [])
-        provider.publish(next)
-        return RuleConfigurationReset(snapshot: next, backupName: backedUp ? backupName : nil)
-    }
-
-    private func adopt(_ cfg: RuleStorage.Configuration) async -> RuleSnapshot {
-        await assets.restorePersisted(cfg.assets)
-        await assets.sweepOrphans()
-        let dir = self.directory
-        _ = try? await OwnedFiles.run(on: runner) { OwnedFiles.sweep(dir) { OwnedFiles.isUUIDName($0, prefix: Self.tempPrefix) } }
-        (problem, loaded, current, storedAssets) = (nil, true, cfg.snapshot, cfg.assets)
-        provider.publish(current)
-        return current
-    }
-
-    private func checkSaveable(expectedRevision: UInt64) throws {
-        if let problem { throw RuleRepositoryError.unavailable(problem) }
-        guard loaded else { throw RuleRepositoryError.notLoaded }
-        guard expectedRevision == current.revision else { throw RuleRepositoryError.conflict(current: current) }
-        guard current.revision < UInt64.max - 1 else { throw RuleRepositoryError.revisionExhausted }
-    }
-
-    private func commit(groups: [RuleGroup], rules: [Rule], templates: (version: Int, groupID: UUID?)? = nil) async throws -> RuleSnapshot {
-        for (i, rule) in rules.enumerated() {
-            do { try rule.validate(limits: limits) } catch let err as RuleValidationError { throw RuleRepositoryError.invalidRule(index: i, err) }
-        }
-        let next = RuleSnapshot(
-            revision: current.revision + 1, groups: groups, rules: rules,
-            templatesInstalled: current.templatesInstalled || templates != nil, migrationNotice: current.migrationNotice,
-            templatesVersion: templates?.version ?? current.templatesVersion, templatesGroupID: templates.map(\.groupID) ?? current.templatesGroupID)
-        let cap = max(limits.ruleCount, current.rules.count)
-        do { try next.validateStructure(limits: limits, enforcingRuleCount: rules.count > cap) }
-        catch let err as RuleValidationError { throw RuleRepositoryError.invalidRule(index: err.code == .tooManyRules ? cap : 0, err) }
-        let referenced = RuleStorage.referencedAssets(rules), sortedIDs = referenced.sorted { $0.uuidString < $1.uuidString }
-        let token: UUID
-        do { token = try await assets.prepareReferences(referenced) } catch {
-            for id in sortedIDs where await assets.asset(id) == nil { throw RuleRepositoryError.unknownAsset(id) }
-            throw error
-        }
-        do {
-            var records: [ManagedAsset] = []
-            for id in sortedIDs {
-                guard let asset = await assets.asset(id) else { throw RuleRepositoryError.unknownAsset(id) }
-                records.append(asset)
-            }
-            let data = try RuleStorage.encode(RuleStorage.Configuration(snapshot: next, assets: records))
-            guard data.count <= limits.configBytes else { throw RuleRepositoryError.configurationTooLarge }
-            try await write(data)
-            (current, storedAssets) = (next, records)
-            provider.publish(next)
-            await assets.commitReferences(token)
-            return next
+          let name = "rules.v\(from)-backup-\(stamp())-\(UUID().uuidString).json"
+          try req(try await OF.run(on: runner) { [dir, lim, assets, fault] in try backUp(dir, name, lim.ioChunkBytes, assets.bodyBudgets, idn, fault) }, OFErr(.sourceChanged))
+          try await write(enc)
         } catch {
-            await assets.rollbackReferences(token)
-            throw error
+          repoLog.error("rule migration from schema \(from) failed: \(String(describing: error), privacy: .public)")
+          prob = .migrationFailed
+          throw RepoErr.unavailable(.migrationFailed)
         }
+        return await adopt(cfg)
+      }
     }
-
-    private func write(_ data: Data) async throws {
-        let dir = self.directory, fault = self.fault, temp = Self.tempPrefix + UUID().uuidString
-        do {
-            try await OwnedFiles.run(on: runner) {
-                try OwnedFiles.atomicWrite(
-                    tempName: temp, finalName: Self.fileName, in: dir,
-                    body: { fd in
-                        try fault(.write)
-                        try data.withUnsafeBytes { try OwnedFiles.writeAll(fd, $0) }
-                    },
-                    beforeSync: { try fault(.sync) }, beforeRename: { try fault(.rename) })
-            }
-        } catch let error as OwnedFileError { throw RuleRepositoryError.storage(error) }
+  }
+  func save(groups: [RGrp], rules: [Rule], expectedRevision: UInt64) async throws -> RSnap {
+    try await serialized {
+      try canSave(expectedRevision)
+      return try await commit(groups, rules)
     }
-
-    private static func readConfiguration(in directory: URL, limit: Int) throws -> (data: Data, identity: RegularFileIdentity)? {
-        let opened: (descriptor: Int32, identity: RegularFileIdentity)
-        do { opened = try OwnedFiles.openOwned(fileName, in: directory) }
-        catch let err as OwnedFileError where err.errno == ENOENT { return nil }
-        catch { throw RuleConfigurationProblem.unreadable }
-        defer { close(opened.descriptor) }
-        guard opened.identity.size <= Int64(limit) else { throw RuleConfigurationProblem.tooLarge }
-        var data = Data(count: Int(opened.identity.size))
-        do { try data.withUnsafeMutableBytes { try OwnedFiles.preadExact(opened.descriptor, into: $0, offset: 0) } }
-        catch { throw RuleConfigurationProblem.unreadable }
-        return (data, opened.identity)
-    }
-
-    private static func backUpConfiguration(
-        in directory: URL, as name: String, chunkBytes: Int, budgets: OwnedFileBudgets,
-        expected: RegularFileIdentity?, fault: @Sendable (Stage) throws -> Void
-    ) throws -> Bool {
-        let source: (descriptor: Int32, identity: RegularFileIdentity)
-        do { source = try OwnedFiles.openOwned(fileName, in: directory) }
-        catch let err as OwnedFileError where err.errno == ENOENT { return false }
-        defer { close(source.descriptor) }
-        if let expected, source.identity != expected { throw OwnedFileError(.sourceChanged) }
-        var info = stat()
-        guard fstat(source.descriptor, &info) == 0 else { throw OwnedFileError(.ioFailure, errno: errno) }
-        guard info.st_uid == getuid() else { throw OwnedFileError(.notRegularFile) }
-        let out = try OwnedFiles.createExclusive(name, in: directory)
-        var kept = false
-        defer {
-            close(out)
-            if !kept { OwnedFiles.unlinkOwned(name, in: directory) }
+  }
+  func installDefaultTemplates(_ set: DefaultTemplateSet, legacy: LegacyTemplateTexts? = nil, expectedRevision: UInt64) async throws -> RSnap {
+    try await serialized {
+      try canSave(expectedRevision)
+      if let v = cur.templatesVersion, v >= set.version { return cur }
+      let gs = cur.groups, rs = cur.rules
+      let rep = legacy.map { Set(TplCatalog.untouchedLegacyGroupIDs(groups: gs, rules: rs, texts: $0)) } ?? []
+      let kG = gs.filter { !rep.contains($0.id) }, kR = rs.filter { $0.groupID.map { !rep.contains($0) } ?? true }
+      let topMax = (kG.filter { $0.parentID == nil }.map(\.order) + kR.filter { $0.groupID == nil }.map(\.order)).max() ?? -1
+      let rOrd = gs.filter { rep.contains($0.id) }.map(\.order).min() ?? (topMax + 1)
+      var impIDs: [UUID: UUID] = [:]
+      for a in set.assets {
+        let d = a.data
+        if let imp = try? await assets.importStream(expectedSize: Int64(d.count), displayName: a.displayName, read: { d.subdata(in: Int($0)..<min(d.count, Int($0) + $1)) }) {
+          impIDs[a.placeholderID] = imp.id
         }
-        try OwnedFiles.copyContents(from: source.descriptor, expected: source.identity, to: out, in: directory, chunkBytes: chunkBytes, budgets: budgets)
-        try fault(.backup)
-        try OwnedFiles.sync(out, full: true)
-        kept = true
-        try? OwnedFiles.syncDirectory(directory, full: true)
-        return true
-    }
-
-    private static func backupStamp(_ date: Date) -> String {
-        let f = DateFormatter()
-        (f.locale, f.timeZone, f.dateFormat) = (Locale(identifier: "en_US_POSIX"), TimeZone(identifier: "UTC"), "yyyyMMdd'T'HHmmss'Z'")
-        return f.string(from: date)
-    }
-
-    private func enter() async {
-        guard busy else {
-            busy = true
-            return
+      }
+      let ph = Set(set.assets.map(\.placeholderID))
+      let addR: [Rule] = set.rules.compactMap { orig in
+        var r = orig
+        for i in r.actions.indices {
+          if case .returnFile(var f) = r.actions[i].kind, ph.contains(f.assetID) {
+            guard let id = impIDs[f.assetID] else { return nil }
+            f.assetID = id
+            r.actions[i].kind = .returnFile(f)
+          }
         }
-        await withCheckedContinuation { waiters.append($0) }
+        return r
+      }
+      let addG = set.groups.mapMut { _, g in if g.id == set.rootGroupID { (g.parentID, g.order) = (nil, rOrd) } }
+      let cand = RSnap(revision: cur.revision, groups: kG + addG, rules: kR + addR), imps = Set(impIDs.values)
+      if kR.count + addR.count <= max(lim.ruleCount, rs.count),
+        addR.allSatisfy({ (try? $0.validate(limits: lim)) != nil }),
+        (try? cand.chkStruct(lim)) != nil
+      {
+        do { return try await commit(cand.groups, cand.rules, (set.version, set.rootGroupID)) }
+        catch RepoErr.configurationTooLarge {}
+        catch {
+          await assets.discardImports(imps)
+          throw error
+        }
+      }
+      await assets.discardImports(imps)
+      return try await commit(gs, rs, (set.version, nil))
     }
-    private func leave() { if waiters.isEmpty { busy = false } else { waiters.removeFirst().resume() } }
+  }
+  func acknowledgeMigrationNotice() async throws -> RSnap {
+    try await serialized {
+      if let prob { throw RepoErr.unavailable(prob) }
+      try rOk(loaded, .notLoaded)
+      guard var n = cur.migrationNotice, !n.acknowledged else { return cur }
+      n.acknowledged = true
+      var nxt = cur
+      nxt.migrationNotice = n
+      return try await persist(nxt, stored)
+    }
+  }
+  func resetUnreadableConfiguration() async throws -> RuleConfigurationReset {
+    try await serialized {
+      guard let prob else { throw loaded ? RepoErr.configurationReadable : .notLoaded }
+      try rOk(prob.allowsReset, .unavailable(prob))
+      try rOk(cur.revision < UInt64.max - 1, .revisionExhausted)
+      let bak = bakPre + stamp() + "-" + UUID().uuidString + ".json", ok: Bool
+      do { ok = try await OF.run(on: runner) { [dir, lim, assets, fault] in try backUp(dir, bak, lim.ioChunkBytes, assets.bodyBudgets, nil, fault) } }
+      catch let e as OFErr { throw RepoErr.backupFailed(e) }
+      let nxt = RSnap(revision: cur.revision + 1, rules: [])
+      try await write(try RStore.encode(.init(snapshot: nxt, assets: [])))
+      await assets.restorePersisted([])
+      (self.prob, loaded, cur, stored) = (nil, true, nxt, [])
+      provider.publish(nxt)
+      return .init(snapshot: nxt, backupName: ok ? bak : nil)
+    }
+  }
+  private func adopt(_ cfg: RStore.Configuration) async -> RSnap {
+    await assets.restorePersisted(cfg.assets)
+    await assets.sweepOrphans()
+    _ = try? await OF.run(on: runner) { [dir] in OF.sweep(dir) { OF.isUUIDName($0, prefix: tmpPre) } }
+    (prob, loaded, cur, stored) = (nil, true, cfg.snapshot, cfg.assets)
+    provider.publish(cur)
+    return cur
+  }
+  private func canSave(_ exp: UInt64) throws {
+    if let prob { throw RepoErr.unavailable(prob) }
+    try rOk(loaded, .notLoaded)
+    try rOk(exp == cur.revision, .conflict(current: cur))
+    try rOk(cur.revision < UInt64.max - 1, .revisionExhausted)
+  }
+  private func persist(_ nxt: RSnap, _ recs: [MAsset]) async throws -> RSnap {
+    let d = try RStore.encode(.init(snapshot: nxt, assets: recs))
+    try rOk(d.count <= lim.configBytes, .configurationTooLarge)
+    try await write(d)
+    (cur, stored) = (nxt, recs)
+    provider.publish(nxt)
+    return nxt
+  }
+  private func commit(_ groups: [RGrp], _ rules: [Rule], _ t: (v: Int, gid: UUID?)? = nil) async throws -> RSnap {
+    for (i, r) in rules.enumerated() {
+      do { try r.validate(limits: lim) } catch let e as ValErr { throw RepoErr.invalidRule(index: i, e) }
+    }
+    let nxt = RSnap(
+      revision: cur.revision + 1, groups: groups, rules: rules,
+      templatesInstalled: cur.templatesInstalled || t != nil, migrationNotice: cur.migrationNotice,
+      templatesVersion: t?.v ?? cur.templatesVersion, templatesGroupID: t.map(\.gid) ?? cur.templatesGroupID)
+    let cap = max(lim.ruleCount, cur.rules.count)
+    do { try nxt.chkStruct(lim, rules.count > cap) }
+    catch let e as ValErr { throw RepoErr.invalidRule(index: e.code == .tooManyRules ? cap : 0, e) }
+    let ref = RStore.refAssets(rules), ids = ref.sorted { $0.uuidString < $1.uuidString }, tok: UUID
+    do { tok = try await assets.prepareReferences(ref) } catch {
+      for id in ids where await assets.asset(id) == nil { throw RepoErr.unknownAsset(id) }
+      throw error
+    }
+    do {
+      var recs: [MAsset] = []
+      for id in ids {
+        guard let a = await assets.asset(id) else { throw RepoErr.unknownAsset(id) }
+        recs.append(a)
+      }
+      let saved = try await persist(nxt, recs)
+      await assets.commitReferences(tok)
+      return saved
+    } catch {
+      await assets.rollbackReferences(tok)
+      throw error
+    }
+  }
+  private func write(_ d: Data) async throws {
+    let tmp = tmpPre + UUID().uuidString
+    do {
+      try await OF.run(on: runner) { [dir, fault] in
+        try OF.atomicWrite(tmp, Self.fileName, dir, { fd in
+          try fault(.write)
+          try d.withUnsafeBytes { try OF.writeAll(fd, $0) }
+        }, { try fault(.sync) }, { try fault(.rename) })
+      }
+    } catch let e as OFErr { throw RepoErr.storage(e) }
+  }
+}
+private func readCfg(_ dir: URL, _ lim: Int) throws -> (Data, FileID)? {
+  let o: (descriptor: Int32, identity: FileID)
+  do { o = try OF.openOwned(RuleRepository.fileName, in: dir) }
+  catch let e as OFErr where e.errno == ENOENT { return nil }
+  catch { throw CfgProb.unreadable }
+  defer { close(o.descriptor) }
+  try cOk(o.identity.size <= Int64(lim), .tooLarge)
+  var d = Data(count: Int(o.identity.size))
+  do { try d.withUnsafeMutableBytes { try OF.preadExact(o.descriptor, $0, 0) } }
+  catch { throw CfgProb.unreadable }
+  return (d, o.identity)
+}
+private func backUp(_ dir: URL, _ name: String, _ chunk: Int, _ budgets: OFBud, _ exp: FileID?, _ fault: @Sendable (RuleRepository.Stage) throws -> Void) throws -> Bool {
+  let src: (descriptor: Int32, identity: FileID)
+  do { src = try OF.openOwned(RuleRepository.fileName, in: dir) }
+  catch let e as OFErr where e.errno == ENOENT { return false }
+  defer { close(src.descriptor) }
+  if let exp { try req(src.identity == exp, OFErr(.sourceChanged)) }
+  guard let st = fStat(src.descriptor) else { throw OFErr(.ioFailure, errno: errno) }
+  try req(isOwned(st, S_IFREG), OFErr(.notRegularFile))
+  let out = try OF.createExclusive(name, in: dir)
+  var kept = false
+  defer {
+    close(out)
+    if !kept { OF.unlinkOwned(name, in: dir) }
+  }
+  try OF.copyContents(src.descriptor, src.identity, out, dir, chunk, budgets)
+  try fault(.backup)
+  try OF.sync(out, full: true)
+  kept = true
+  try? OF.syncDir(dir, full: true)
+  return true
 }

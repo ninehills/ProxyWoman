@@ -2,604 +2,375 @@ import CBodyCodec
 import Compression
 import Foundation
 
-public enum BodyContentCodec {
-    public enum Failure: Error, Sendable, Equatable { case unsupported(String), corrupt, tooLarge }
-    static let defaultMaxLayers = 3
-
-    public static func decode(_ data: Data, contentEncoding: String?, maxOutputBytes: Int) throws -> Data {
-        let codings = realCodings(contentEncoding)
-        for coding in codings where !["gzip", "deflate", "br"].contains(coding) { throw Failure.unsupported(coding) }
-        guard codings.count <= defaultMaxLayers else { throw Failure.corrupt }
-        guard !codings.isEmpty, !data.isEmpty else { return data }
-        let dec = try StreamingBodyDecompressor(contentEncoding: contentEncoding, maxOutputBytes: maxOutputBytes, maxLayers: defaultMaxLayers)
-        var out = Data()
-        out.reserveCapacity(min(data.count * 2, max(0, maxOutputBytes)))
-        let append: (UnsafeBufferPointer<UInt8>) -> Bool = { chunk in
-            if let base = chunk.baseAddress, !chunk.isEmpty { out.append(base, count: chunk.count) }
-            return false
-        }
-        try data.withUnsafeBytes { _ = try dec.feed($0.bindMemory(to: UInt8.self), sink: append) }
-        try dec.finish(sink: append)
-        return out
-    }
-
-    public static func hasRealEncoding(_ contentEncoding: String?) -> Bool { !realCodings(contentEncoding).isEmpty }
-
-    static func realCodings(_ contentEncoding: String?) -> [String] {
-        (contentEncoding ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            .filter { !$0.isEmpty && $0 != "identity" }.map { $0 == "x-gzip" ? "gzip" : $0 }
-    }
+typealias U8Buf = UnsafeBufferPointer<UInt8>
+typealias U8Sink = (U8Buf) throws -> Bool
+private typealias CFail = BCodec.Failure
+private typealias TFail = TCodec.Failure
+private let codecBlk = 65_536
+private func zc(_ ok: Bool, _ e: CFail = .corrupt) throws { if !ok { throw e } }
+private func tc(_ ok: Bool, _ e: TFail = .badBytes) throws { if !ok { throw e } }
+enum BodyContentCodec {
+  public enum Failure: Error, Sendable, Equatable { case unsupported(String), corrupt, tooLarge }
+  static func decode(_ d: Data, contentEncoding ce: String?, maxOutputBytes cap: Int) throws -> Data {
+    let dec = try BodyDecomp(ce, cap)
+    guard !d.isEmpty else { return d }
+    return try drainData(min(d.count * 2, max(0, cap))) { try dec.drain(d, $0) }
+  }
+  static func hasRealEncoding(_ ce: String?) -> Bool { !codings(ce).isEmpty }
+  static func codings(_ ce: String?) -> [String] {
+    (ce ?? "").split(separator: ",").map { $0.trimWS.lo }.filter { !$0.isEmpty && $0 != "identity" }.map { $0 == "x-gzip" ? "gzip" : $0 }
+  }
 }
-
-public final class StreamingBodyDecompressor {
-    public let maxOutputBytes: Int
-    public private(set) var totalOutputBytes = 0
-    public private(set) var earlyStopped = false
-    private let stages: [DecompressionStage]
-
-    public init(contentEncoding: String?, maxOutputBytes: Int, maxLayers: Int = 3) throws {
-        let cap = max(0, maxOutputBytes)
-        self.maxOutputBytes = cap
-        let codings = BodyContentCodec.realCodings(contentEncoding)
-        for coding in codings where !["gzip", "deflate", "br"].contains(coding) { throw BodyContentCodec.Failure.unsupported(coding) }
-        guard codings.count <= max(0, maxLayers) else { throw BodyContentCodec.Failure.corrupt }
-        self.stages = try codings.reversed().map { coding in
-            switch coding {
-            case "gzip": try ZlibStage(isDeflate: false, maxOutputBytes: cap)
-            case "deflate": try ZlibStage(isDeflate: true, maxOutputBytes: cap)
-            case "br": try BrotliStage(maxOutputBytes: cap)
-            default: throw BodyContentCodec.Failure.unsupported(coding)
-            }
-        }
-    }
-
-    @discardableResult
-    public func feed(_ bytes: UnsafeBufferPointer<UInt8>, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        if earlyStopped { return true }
-        guard !bytes.isEmpty else { return false }
-        if stages.isEmpty {
-            guard totalOutputBytes + bytes.count <= maxOutputBytes else { throw BodyContentCodec.Failure.tooLarge }
-            totalOutputBytes += bytes.count
-            if try sink(bytes) { earlyStopped = true }
-            return earlyStopped
-        }
-        if try feedStage(0, bytes: bytes, finalSink: {
-            self.totalOutputBytes += $0.count
-            return try sink($0)
-        }) { earlyStopped = true }
-        return earlyStopped
-    }
-
-    public func finish(sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws {
-        guard !earlyStopped, !stages.isEmpty else { return }
-        for idx in stages.indices {
-            let stopped = try stages[idx].finish { out in
-                if idx + 1 < self.stages.count {
-                    return try self.feedStage(idx + 1, bytes: out) {
-                        self.totalOutputBytes += $0.count
-                        return try sink($0)
-                    }
-                }
-                self.totalOutputBytes += out.count
-                return try sink(out)
-            }
-            if stopped {
-                earlyStopped = true
-                return
-            }
-        }
-    }
-
-    private func feedStage(_ index: Int, bytes: UnsafeBufferPointer<UInt8>, finalSink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        index + 1 == stages.count
-            ? try stages[index].feed(bytes, sink: finalSink)
-            : try stages[index].feed(bytes) { try self.feedStage(index + 1, bytes: $0, finalSink: finalSink) }
-    }
+private func drainData(_ cap: Int = 0, _ body: (U8Sink) throws -> Void) throws -> Data {
+  var out = Data(capacity: cap)
+  try body { c in
+    if let b = c.baseAddress, !c.isEmpty { out.append(b, count: c.count) }
+    return false
+  }
+  return out
 }
-
-private class DecompressionStage {
-    static let chunkBytes = 64 * 1024
-    let maxOutputBytes: Int
-    let outBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: DecompressionStage.chunkBytes)
-    var totalIn = 0, totalOut = 0, finished = false
-
-    init(maxOutputBytes: Int) throws { self.maxOutputBytes = maxOutputBytes }
-    deinit { outBuf.deallocate() }
-
-    func emit(_ produced: Int, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard produced > 0 else { return false }
-        guard totalOut + produced <= maxOutputBytes else { throw BodyContentCodec.Failure.tooLarge }
-        totalOut += produced
-        return try sink(UnsafeBufferPointer(start: outBuf, count: produced))
+final class BodyDecomp {
+  private let cap: Int, stages: [CodecStage]
+  private var outN = 0, stopped = false
+  init(_ ce: String?, _ cap: Int, layers: Int = 3) throws {
+    let m = max(0, cap), cs = BCodec.codings(ce)
+    self.cap = m
+    for c in cs where !["gzip", "deflate", "br"].contains(c) { throw CFail.unsupported(c) }
+    try zc(cs.count <= max(0, layers))
+    stages = try cs.reversed().map { try CodecStage($0, m) }
+  }
+  func drain(_ d: Data, _ sink: U8Sink) throws {
+    try d.withU8 { _ = try feed($0, sink) }
+    try finish(sink)
+  }
+  @discardableResult
+  func feed(_ b: U8Buf, _ sink: U8Sink) throws -> Bool {
+    if stopped || b.isEmpty { return stopped }
+    if stages.isEmpty {
+      try zc(outN + b.count <= cap, .tooLarge)
+      stopped = try emit(b, sink)
+    } else { stopped = try push(0, b, sink) }
+    return stopped
+  }
+  func finish(_ sink: U8Sink) throws {
+    for i in stages.indices where !stopped {
+      if try stages[i].finish({ try self.step(i + 1, $0, sink) }) { stopped = true }
     }
-
-    func feed(_ bytes: UnsafeBufferPointer<UInt8>, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool { false }
-    func finish(sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool { false }
+  }
+  private func step(_ i: Int, _ b: U8Buf, _ sink: U8Sink) throws -> Bool { i == stages.count ? try emit(b, sink) : try push(i, b, sink) }
+  private func emit(_ b: U8Buf, _ sink: U8Sink) throws -> Bool {
+    outN += b.count
+    return try sink(b)
+  }
+  private func push(_ i: Int, _ b: U8Buf, _ sink: U8Sink) throws -> Bool { try stages[i].feed(b) { try self.step(i + 1, $0, sink) } }
 }
-
-private final class ZlibStage: DecompressionStage {
-    private let isDeflate: Bool
-    private var stream: OpaquePointer?, header: [UInt8] = [], headerDecided: Bool, zlibWrapped = false, adler: UInt32 = 1, trailer: [UInt8] = []
-
-    init(isDeflate: Bool, maxOutputBytes: Int) throws {
-        (self.isDeflate, self.headerDecided) = (isDeflate, !isDeflate)
-        try super.init(maxOutputBytes: maxOutputBytes)
-        if !isDeflate {
-            var status: Int32 = 0
-            guard let s = pw_zlib_create(0, &status), status == Z_OK else { throw BodyContentCodec.Failure.corrupt }
-            stream = s
-        }
+private final class CodecStage {
+  private let cap: Int, isBr: Bool, isDef: Bool, buf = UnsafeMutablePointer<UInt8>.allocate(capacity: codecBlk)
+  private var fed = false, outN = 0, done = false, zStr: OpaquePointer?, zHdr: [UInt8] = [], zWrap = false, adler: UInt32 = 1, trl: [UInt8] = []
+  private var brStr: UnsafeMutablePointer<compression_stream>?
+  init(_ coding: String, _ cap: Int) throws {
+    (self.cap, isBr, isDef) = (cap, coding == "br", coding == "deflate")
+    if isBr {
+      let p = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+      p.initialize(to: .init(dst_ptr: buf, dst_size: 0, src_ptr: UnsafePointer(buf), src_size: 0, state: nil))
+      guard compression_stream_init(p, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI) == COMPRESSION_STATUS_OK else {
+        p.deallocate()
+        buf.deallocate()
+        throw CFail.corrupt
+      }
+      brStr = p
+    } else if !isDef {
+      var st: Int32 = 0
+      guard let s = pw_zlib_create(0, &st), st == Z_OK else {
+        buf.deallocate()
+        throw CFail.corrupt
+      }
+      zStr = s
     }
-
-    deinit { if let stream { pw_zlib_destroy(stream) } }
-
-    override func feed(_ bytes: UnsafeBufferPointer<UInt8>, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard !bytes.isEmpty, let base = bytes.baseAddress else { return false }
-        totalIn += bytes.count
-        var offset = 0
-        if !headerDecided {
-            while header.count < 2 && offset < bytes.count {
-                header.append(base[offset])
-                offset += 1
-            }
-            if header.count < 2 { return false }
-            headerDecided = true
-            let b0 = Int(header[0]), b1 = Int(header[1])
-            zlibWrapped = (b0 & 0x0f == 8) && (((b0 << 8) | b1) % 31 == 0)
-            var status: Int32 = 0
-            guard let s = pw_zlib_create(2, &status), status == Z_OK else { throw BodyContentCodec.Failure.corrupt }
-            stream = s
-            if !zlibWrapped, try header.withUnsafeBufferPointer({ try inflate($0.baseAddress, count: 2, finishing: false, sink: sink) }) { return true }
-        }
-        return offset < bytes.count ? try inflate(base + offset, count: bytes.count - offset, finishing: false, sink: sink) : false
+  }
+  deinit {
+    if let zStr { pw_zlib_destroy(zStr) }
+    if let brStr {
+      compression_stream_destroy(brStr)
+      brStr.deallocate()
     }
-
-    override func finish(sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard totalIn > 0 else { return false }
-        guard headerDecided, stream != nil else { throw BodyContentCodec.Failure.corrupt }
-        if !finished, try inflate(nil, count: 0, finishing: true, sink: sink) { return true }
-        if isDeflate && zlibWrapped {
-            if trailer.isEmpty { return false }
-            guard trailer.count == 4, trailer.reduce(UInt32(0), { ($0 << 8) | UInt32($1) }) == adler else { throw BodyContentCodec.Failure.corrupt }
-        } else if !trailer.isEmpty { throw BodyContentCodec.Failure.corrupt }
+    buf.deallocate()
+  }
+  private func emit(_ n: Int, _ sink: U8Sink) throws -> Bool {
+    guard n > 0 else { return false }
+    try zc(outN + n <= cap, .tooLarge)
+    outN += n
+    return try sink(U8Buf(start: buf, count: n))
+  }
+  func feed(_ b: U8Buf, _ sink: U8Sink) throws -> Bool {
+    guard !b.isEmpty, let base = b.baseAddress else { return false }
+    fed = true
+    if isBr {
+      try zc(!done)
+      return try runBr(base, b.count, false, sink)
+    }
+    var off = 0
+    if zStr == nil {
+      off = min(2 - zHdr.count, b.count)
+      zHdr += U8Buf(start: base, count: off)
+      if zHdr.count < 2 { return false }
+      zWrap = (Int(zHdr[0]) & 0x0f == 8) && (((Int(zHdr[0]) << 8) | Int(zHdr[1])) % 31 == 0)
+      var st: Int32 = 0
+      guard let s = pw_zlib_create(2, &st), st == Z_OK else { throw CFail.corrupt }
+      zStr = s
+      if !zWrap, try zHdr.withUnsafeBufferPointer({ try inflate($0.baseAddress, 2, false, sink) }) { return true }
+    }
+    return off < b.count ? try inflate(base + off, b.count - off, false, sink) : false
+  }
+  func finish(_ sink: U8Sink) throws -> Bool {
+    guard fed else { return false }
+    if isBr { return done ? false : try runBr(UnsafePointer(buf), 0, true, sink) }
+    try zc(zStr != nil)
+    if !done, try inflate(nil, 0, true, sink) { return true }
+    try zc(isDef && zWrap ? (trl.isEmpty || (trl.count == 4 && trl.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } == adler)) : trl.isEmpty)
+    return false
+  }
+  private func addTrl(_ p: UnsafePointer<UInt8>, _ n: Int) throws {
+    try zc(isDef && zWrap && trl.count + n <= 4)
+    trl += U8Buf(start: p, count: n)
+  }
+  private func inflate(_ base: UnsafePointer<UInt8>?, _ n: Int, _ fin: Bool, _ sink: U8Sink) throws -> Bool {
+    if done {
+      if let base, n > 0 { try addTrl(base, n) }
+      return false
+    }
+    var off = 0
+    while true {
+      var cons = 0, prod = 0
+      let rc = pw_zlib_inflate(zStr!, (base != nil && off < n) ? base! + off : nil, n - off, &cons, buf, codecBlk, &prod)
+      off += cons
+      if prod > 0 {
+        if zWrap { adler = pw_zlib_adler32(adler, buf, prod) }
+        if try emit(prod, sink) { return true }
+      }
+      if rc == Z_STREAM_END {
+        done = true
+        if let base, off < n { try addTrl(base + off, n - off) }
         return false
+      }
+      if rc == Z_OK, off < n || prod == codecBlk { continue }
+      try zc(!fin && (rc == Z_OK || (rc == Z_BUF_ERROR && !(off < n && cons == 0 && prod == 0))))
+      return false
     }
-
-    private func appendTrailer(_ ptr: UnsafePointer<UInt8>, count: Int) throws {
-        guard isDeflate, zlibWrapped, trailer.count + count <= 4 else { throw BodyContentCodec.Failure.corrupt }
-        trailer.append(contentsOf: UnsafeBufferPointer(start: ptr, count: count))
-    }
-
-    private func inflate(_ base: UnsafePointer<UInt8>?, count: Int, finishing: Bool, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        if finished {
-            if let base, count > 0 { try appendTrailer(base, count: count) }
-            return false
-        }
-        guard let stream else { throw BodyContentCodec.Failure.corrupt }
-        var offset = 0
-        while true {
-            var consumed = 0, produced = 0
-            let rc = pw_zlib_inflate(stream, (base != nil && offset < count) ? base! + offset : nil, count - offset, &consumed, outBuf, Self.chunkBytes, &produced)
-            offset += consumed
-            if produced > 0 {
-                if zlibWrapped { adler = pw_zlib_adler32(adler, outBuf, produced) }
-                if try emit(produced, sink: sink) { return true }
-            }
-            if rc == Z_STREAM_END {
-                finished = true
-                if let base, offset < count { try appendTrailer(base + offset, count: count - offset) }
-                return false
-            }
-            if rc == Z_OK {
-                if offset < count || produced == Self.chunkBytes { continue }
-                if finishing { throw BodyContentCodec.Failure.corrupt }
-                return false
-            }
-            if !finishing && rc == Z_BUF_ERROR && !(offset < count && consumed == 0 && produced == 0) { return false }
-            throw BodyContentCodec.Failure.corrupt
-        }
-    }
-}
-
-private final class BrotliStage: DecompressionStage {
-    private let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
-
-    override init(maxOutputBytes: Int) throws {
-        try super.init(maxOutputBytes: maxOutputBytes)
-        streamPtr.initialize(to: compression_stream(dst_ptr: outBuf, dst_size: 0, src_ptr: UnsafePointer(outBuf), src_size: 0, state: nil))
-        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_BROTLI) == COMPRESSION_STATUS_OK else {
-            streamPtr.deallocate()
-            throw BodyContentCodec.Failure.corrupt
-        }
-    }
-
-    deinit {
-        compression_stream_destroy(streamPtr)
-        streamPtr.deallocate()
-    }
-
-    override func feed(_ bytes: UnsafeBufferPointer<UInt8>, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard !bytes.isEmpty, let base = bytes.baseAddress else { return false }
-        totalIn += bytes.count
-        if finished { throw BodyContentCodec.Failure.corrupt }
-        return try process(src: base, count: bytes.count, finalize: false, sink: sink)
-    }
-
-    override func finish(sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard totalIn > 0, !finished else { return false }
-        return try process(src: UnsafePointer(outBuf), count: 0, finalize: true, sink: sink)
-    }
-
-    private func process(src: UnsafePointer<UInt8>, count: Int, finalize: Bool, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        (streamPtr.pointee.src_ptr, streamPtr.pointee.src_size) = (src, count)
-        let flags: Int32 = finalize ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-        while true {
-            (streamPtr.pointee.dst_ptr, streamPtr.pointee.dst_size) = (outBuf, Self.chunkBytes)
-            let before = streamPtr.pointee.src_size, status = compression_stream_process(streamPtr, flags)
-            let produced = Self.chunkBytes - streamPtr.pointee.dst_size
-            if try emit(produced, sink: sink) { return true }
-            if status == COMPRESSION_STATUS_END {
-                finished = true
-                guard finalize || streamPtr.pointee.src_size == 0 else { throw BodyContentCodec.Failure.corrupt }
-                return false
-            }
-            guard status == COMPRESSION_STATUS_OK else { throw BodyContentCodec.Failure.corrupt }
-            if produced == 0 && (finalize || streamPtr.pointee.src_size == before) {
-                if !finalize && before == 0 { return false }
-                throw BodyContentCodec.Failure.corrupt
-            }
-        }
-    }
-}
-
-public enum BodyTextCodec {
-    public enum Failure: Error, Sendable, Equatable { case unsupportedCharset, invalidBytes, unencodable }
-
-    private static let textTypes: Set<String> = [
-        "application/json", "application/xml", "application/javascript", "application/x-javascript",
-        "application/ecmascript", "application/x-www-form-urlencoded", "application/graphql", "image/svg+xml",
-    ]
-    static let textStreamingTypes: Set<String> = [
-        "text/event-stream", "application/x-ndjson", "application/stream+json", "application/ndjson", "application/jsonl",
-    ]
-
-    public static func isTextLike(contentType: String?, allowStreaming: Bool = false) -> Bool {
-        guard let type = mediaType(contentType), !type.isEmpty else { return false }
-        if type == "multipart/x-mixed-replace" || type.hasPrefix("application/grpc") { return false }
-        if textStreamingTypes.contains(type) { return allowStreaming }
-        return type.hasPrefix("text/") || textTypes.contains(type) || (type.hasPrefix("application/") && (type.hasSuffix("+json") || type.hasSuffix("+xml")))
-    }
-
-    public static func encoding(contentType: String?) -> String.Encoding? {
-        switch StreamingTextDecoder.parseCharset(contentType: contentType) {
-        case .utf8: .utf8
-        case .ascii: .ascii
-        case .isoLatin1: .isoLatin1
-        case .utf16Auto: .utf16
-        case .utf16LE: .utf16LittleEndian
-        case .utf16BE: .utf16BigEndian
-        case .gb18030, nil: nil
-        }
-    }
-
-    public static func resolvedEncoding(_ encoding: String.Encoding, for data: Data) -> String.Encoding {
-        encoding == .utf16 ? (data.starts(with: [0xff, 0xfe]) ? .utf16LittleEndian : .utf16BigEndian) : encoding
-    }
-
-    public static func decode(_ data: Data, as encoding: String.Encoding) throws -> String {
-        switch encoding {
-        case .utf8:
-            let text = String(decoding: data, as: UTF8.self)
-            guard text.utf8.elementsEqual(data) else { throw Failure.invalidBytes }
-            return text
-        case .ascii:
-            guard !data.contains(where: { $0 >= 0x80 }) else { throw Failure.invalidBytes }
-            return String(decoding: data, as: UTF8.self)
-        case .isoLatin1: return String(decoding: data.map(UInt16.init), as: UTF16.self)
-        case .utf16, .utf16LittleEndian, .utf16BigEndian:
-            guard data.count.isMultiple(of: 2) else { throw Failure.invalidBytes }
-            let le = resolvedEncoding(encoding, for: data) == .utf16LittleEndian
-            let units = stride(from: data.startIndex, to: data.endIndex, by: 2).map { i -> UInt16 in
-                le ? (UInt16(data[i]) | (UInt16(data[i + 1]) << 8)) : ((UInt16(data[i]) << 8) | UInt16(data[i + 1]))
-            }
-            let text = String(decoding: units, as: UTF16.self)
-            guard text.utf16.elementsEqual(units) else { throw Failure.invalidBytes }
-            return text
-        default: throw Failure.unsupportedCharset
-        }
-    }
-
-    public static func encode(_ text: String, as encoding: String.Encoding) throws -> Data {
-        switch encoding {
-        case .utf8: return Data(text.utf8)
-        case .ascii:
-            guard !text.utf8.contains(where: { $0 >= 0x80 }) else { throw Failure.unencodable }
-            return Data(text.utf8)
-        case .isoLatin1:
-            return Data(try text.unicodeScalars.map { s in
-                guard s.value <= 0xff else { throw Failure.unencodable }
-                return UInt8(s.value)
-            })
-        case .utf16, .utf16LittleEndian, .utf16BigEndian:
-            let le = encoding == .utf16LittleEndian || (encoding == .utf16 && text.unicodeScalars.first == "\u{feff}")
-            return Data(text.utf16.flatMap { u -> [UInt8] in le ? [UInt8(u & 0xff), UInt8(u >> 8)] : [UInt8(u >> 8), UInt8(u & 0xff)] })
-        default: throw Failure.unsupportedCharset
-        }
-    }
-
-    static func mediaType(_ contentType: String?) -> String? {
-        contentType?.split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces).lowercased()
-    }
-}
-
-final class StreamingTextDecoder {
-    enum Charset: Sendable, Equatable {
-        case utf8, ascii, isoLatin1, utf16Auto, utf16LE, utf16BE, gb18030
-        var isReadOnly: Bool { self == .gb18030 }
-        var isZeroCopyUTF8OrASCII: Bool { self == .utf8 || self == .ascii }
-    }
-
-    static let gb18030Encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-    private static let bufCap = 64 * 1024
-
-    let charset: Charset
-    var isReadOnlyCharset: Bool { charset.isReadOnly }
-    private var carry: [UInt8] = [], utf16LE: Bool?, utf16High: UInt16?, outBuf: [UInt8] = []
-
-    static func parseCharset(contentType: String?) -> Charset? {
-        guard let contentType else { return .utf8 }
-        for param in contentType.split(separator: ";", omittingEmptySubsequences: false).dropFirst() {
-            let pair = param.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard pair.count == 2, pair[0].trimmingCharacters(in: .whitespaces).lowercased() == "charset" else { continue }
-            switch pair[1].trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'")).lowercased() {
-            case "utf-8", "utf8": return .utf8
-            case "us-ascii", "ascii": return .ascii
-            case "iso-8859-1", "iso8859-1", "iso_8859-1", "latin1": return .isoLatin1
-            case "utf-16": return .utf16Auto
-            case "utf-16le": return .utf16LE
-            case "utf-16be": return .utf16BE
-            case "gbk", "gb2312", "gb18030", "x-gbk": return .gb18030
-            default: return nil
-            }
-        }
-        return .utf8
-    }
-
-    init(contentType: String?) throws {
-        guard let parsed = Self.parseCharset(contentType: contentType) else { throw BodyTextCodec.Failure.unsupportedCharset }
-        (charset, utf16LE) = (parsed, parsed == .utf16LE ? true : (parsed == .utf16BE ? false : nil))
-        if !parsed.isZeroCopyUTF8OrASCII { outBuf.reserveCapacity(Self.bufCap) }
-    }
-
-    @discardableResult
-    func feed(_ bytes: UnsafeBufferPointer<UInt8>, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard !bytes.isEmpty, let base = bytes.baseAddress else { return false }
-        switch charset {
-        case .utf8: return try feedUTF8(base, count: bytes.count, sink: sink)
-        case .ascii:
-            if bytes.contains(where: { $0 >= 0x80 }) { throw BodyTextCodec.Failure.invalidBytes }
-            return try sink(bytes)
-        case .isoLatin1:
-            for b in bytes {
-                if b < 0x80 { outBuf.append(b) } else { outBuf.append(contentsOf: [0xC0 | (b >> 6), 0x80 | (b & 0x3F)]) }
-                if outBuf.count >= Self.bufCap - 4, try flushOut(sink) { return true }
-            }
-            return try flushOut(sink)
-        case .utf16Auto, .utf16LE, .utf16BE: return try feedUTF16(base, count: bytes.count, sink: sink)
-        case .gb18030: return try feedGB18030(base, count: bytes.count, sink: sink)
-        }
-    }
-
-    func finish(sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws {
-        switch charset {
-        case .utf8: guard carry.isEmpty else { throw BodyTextCodec.Failure.invalidBytes }
-        case .ascii: break
-        case .isoLatin1: _ = try flushOut(sink)
-        case .utf16Auto, .utf16LE, .utf16BE:
-            guard carry.isEmpty, utf16High == nil else { throw BodyTextCodec.Failure.invalidBytes }
-            _ = try flushOut(sink)
-        case .gb18030:
-            if !carry.isEmpty {
-                let left = carry
-                carry.removeAll(keepingCapacity: true)
-                _ = try emitGB(Data(left), sink: sink)
-            }
-        }
-    }
-
-    private func utf8SeqLen(_ b: UInt8) -> Int {
-        b < 0x80 ? 1 : (0xC2...0xDF).contains(b) ? 2 : (0xE0...0xEF).contains(b) ? 3 : (0xF0...0xF4).contains(b) ? 4 : 0
-    }
-
-    private func validateUTF8(_ slice: UnsafeBufferPointer<UInt8>) throws {
-        guard String(decoding: slice, as: UTF8.self).utf8.elementsEqual(slice) else { throw BodyTextCodec.Failure.invalidBytes }
-    }
-
-    private func feedUTF8(_ base: UnsafePointer<UInt8>, count: Int, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        var offset = 0
-        if !carry.isEmpty {
-            let need = utf8SeqLen(carry[0])
-            while carry.count < need && offset < count {
-                carry.append(base[offset])
-                offset += 1
-            }
-            if carry.count < need { return false }
-            let piece = carry
-            carry.removeAll(keepingCapacity: true)
-            let stopped = try piece.withUnsafeBufferPointer { buf -> Bool in
-                try validateUTF8(buf)
-                return try sink(buf)
-            }
-            if stopped { return true }
-        }
-        guard offset < count else { return false }
-        var splitEnd = count, back = count - 1
-        while back >= offset && (base[back] & 0xC0) == 0x80 && count - back < 4 { back -= 1 }
-        if back >= offset {
-            let need = utf8SeqLen(base[back])
-            if need > 1 && count - back < need {
-                splitEnd = back
-                carry.append(contentsOf: UnsafeBufferPointer(start: base + back, count: count - back))
-            }
-        }
-        guard splitEnd > offset else { return false }
-        let body = UnsafeBufferPointer(start: base + offset, count: splitEnd - offset)
-        try validateUTF8(body)
-        return try sink(body)
-    }
-
-    private func feedUTF16(_ base: UnsafePointer<UInt8>, count: Int, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        var i = 0
-        if let pending = carry.first {
-            carry.removeAll(keepingCapacity: true)
-            try consumeUTF16Pair(pending, base[0])
-            i = 1
-            if outBuf.count >= Self.bufCap - 8, try flushOut(sink) { return true }
-        }
-        while i + 1 < count {
-            try consumeUTF16Pair(base[i], base[i + 1])
-            i += 2
-            if outBuf.count >= Self.bufCap - 8, try flushOut(sink) { return true }
-        }
-        if i < count { carry.append(base[i]) }
-        return try flushOut(sink)
-    }
-
-    private func consumeUTF16Pair(_ b0: UInt8, _ b1: UInt8) throws {
-        let le = utf16LE ?? (b0 == 0xFF && b1 == 0xFE)
-        utf16LE = le
-        let unit: UInt16 = le ? (UInt16(b0) | (UInt16(b1) << 8)) : ((UInt16(b0) << 8) | UInt16(b1))
-        if let high = utf16High {
-            guard (0xDC00...0xDFFF).contains(unit) else { throw BodyTextCodec.Failure.invalidBytes }
-            utf16High = nil
-            outBuf.append(contentsOf: Unicode.Scalar(0x10000 + ((UInt32(high - 0xD800) << 10) | UInt32(unit - 0xDC00)))!.utf8)
-        } else if (0xD800...0xDBFF).contains(unit) { utf16High = unit }
-        else if (0xDC00...0xDFFF).contains(unit) { throw BodyTextCodec.Failure.invalidBytes }
-        else { outBuf.append(contentsOf: Unicode.Scalar(UInt32(unit))!.utf8) }
-    }
-
-    private func feedGB18030(_ base: UnsafePointer<UInt8>, count: Int, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        var offset = 0
-        if !carry.isEmpty {
-            while offset < count {
-                carry.append(base[offset])
-                offset += 1
-                if gbCompleteLen(carry) == carry.count || carry.count >= 4 {
-                    let piece = carry
-                    carry.removeAll(keepingCapacity: true)
-                    if try emitGB(Data(piece), sink: sink) { return true }
-                    break
-                }
-            }
-            if !carry.isEmpty { return false }
-        }
-        while offset < count {
-            let sliceEnd = min(count, offset + Self.bufCap)
-            let slice = UnsafeBufferPointer(start: base + offset, count: sliceEnd - offset), complete = gbCompleteLen(slice)
-            if complete > 0, try emitGB(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + offset), count: complete, deallocator: .none), sink: sink) { return true }
-            offset += complete
-            let rem = slice.count - complete
-            if rem > 0 {
-                if sliceEnd == count {
-                    carry.append(contentsOf: UnsafeBufferPointer(start: base + offset, count: rem))
-                    break
-                } else if complete == 0 {
-                    let step = min(4, count - offset)
-                    _ = try emitGB(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + offset), count: step, deallocator: .none), sink: sink)
-                    offset += step
-                }
-            }
-        }
+  }
+  private func runBr(_ src: UnsafePointer<UInt8>, _ n: Int, _ fin: Bool, _ sink: U8Sink) throws -> Bool {
+    let p = brStr!
+    (p.pointee.src_ptr, p.pointee.src_size) = (src, n)
+    let fl = fin ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+    while true {
+      (p.pointee.dst_ptr, p.pointee.dst_size) = (buf, codecBlk)
+      let bef = p.pointee.src_size, st = compression_stream_process(p, fl), prod = codecBlk - p.pointee.dst_size
+      if try emit(prod, sink) { return true }
+      if st == COMPRESSION_STATUS_END {
+        done = true
+        try zc(fin || p.pointee.src_size == 0)
         return false
+      }
+      try zc(st == COMPRESSION_STATUS_OK)
+      if prod == 0 && (fin || p.pointee.src_size == bef) {
+        try zc(!fin && bef == 0)
+        return false
+      }
     }
-
-    private func gbCompleteLen<C: RandomAccessCollection>(_ bytes: C) -> Int where C.Element == UInt8, C.Index == Int {
-        var state = 0, last = 0
-        for i in 0..<bytes.count {
-            let b = bytes[i]
-            if (state == 0 || state == 2) && (0x81...0xFE).contains(b) { state += 1 }
-            else if state == 1 && (0x30...0x39).contains(b) { state = 2 }
-            else { (state, last) = (0, i + 1) }
-        }
-        return last
-    }
-
-    private func emitGB(_ data: Data, sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard let text = String(data: data, encoding: Self.gb18030Encoding) else { throw BodyTextCodec.Failure.invalidBytes }
-        return try TextComparison.withUTF8Bytes(text) { $0.isEmpty ? false : try sink($0) }
-    }
-
-    private func flushOut(_ sink: (UnsafeBufferPointer<UInt8>) throws -> Bool) throws -> Bool {
-        guard !outBuf.isEmpty else { return false }
-        let stopped = try outBuf.withUnsafeBufferPointer(sink)
-        outBuf.removeAll(keepingCapacity: true)
-        return stopped
-    }
+  }
 }
-
-public enum BodyPeek: Sendable, Equatable {
-    case notCollected, empty, text(String), readOnlyText(String), evaluated(BodyPredicateReport), skipped(RuleOutcomeCode)
-
-    public static func decode(_ data: Data, headers: [HeaderField], limits: RulesLimits = RulesLimits()) -> BodyPeek {
-        guard !data.isEmpty else { return .empty }
-        let ct = headers.values(for: "content-type").first
-        guard BodyTextCodec.isTextLike(contentType: ct) else { return .skipped(.bodySkippedNotText) }
-        do {
-            let decomp = try StreamingBodyDecompressor(contentEncoding: headers.values(for: "content-encoding").first, maxOutputBytes: limits.conditionBodyBytes)
-            let dec = try StreamingTextDecoder(contentType: ct)
-            var out = Data()
-            let append: (UnsafeBufferPointer<UInt8>) -> Bool = { chunk in
-                if let b = chunk.baseAddress, !chunk.isEmpty { out.append(b, count: chunk.count) }
-                return false
-            }
-            try data.withUnsafeBytes { _ = try decomp.feed($0.bindMemory(to: UInt8.self)) { try dec.feed($0, sink: append) } }
-            try decomp.finish { try dec.feed($0, sink: append) }
-            try dec.finish(sink: append)
-            guard !out.isEmpty else { return .empty }
-            let text = String(decoding: out, as: UTF8.self)
-            return dec.isReadOnlyCharset ? .readOnlyText(text) : .text(text)
-        } catch BodyContentCodec.Failure.tooLarge { return .skipped(.bodyTooLarge) }
-        catch { return .skipped(.bodySkippedNotText) }
-    }
-
-    func applying(_ steps: [BodyRewriteStep], contentType: String? = nil, limits: RulesLimits, cache: PatternCache) -> BodyPeek {
-        guard case .text(var text) = self, !steps.isEmpty else { return self }
-        for step in steps {
-            switch BodyRewriter.applyStep(step.action, to: text, contentType: contentType, maxBytes: limits.conditionBodyBytes, cache: cache, countsStrikes: false) {
-            case .replaced(let r): text = r
-            case .noMatch: break
-            case .inputTooLong: return .skipped(.bodyTooLarge)
-            case .timedOut, .disabled: return .skipped(.bodySkippedNotText)
-            }
-        }
-        return .text(text)
-    }
+private let textTypes: Set<String> = [
+  "application/json", "application/xml", "application/javascript", "application/x-javascript",
+  "application/ecmascript", "application/x-www-form-urlencoded", "application/graphql", "image/svg+xml",
+]
+enum BodyTextCodec {
+  public enum Failure: Error, Sendable, Equatable { case badCharset, badBytes, cantEnc }
+  static let streamCTs: Set<String> = ["text/event-stream", "application/x-ndjson", "application/stream+json", "application/ndjson", "application/jsonl"]
+  static func isText(_ ct: String?, _ stream: Bool = false) -> Bool {
+    guard let t = media(ct), !t.isEmpty, t != "multipart/x-mixed-replace", !t.hasPrefix("application/grpc") else { return false }
+    if streamCTs.contains(t) { return stream }
+    return t.hasPrefix("text/") || textTypes.contains(t) || (t.hasPrefix("application/") && (t.hasSuffix("+json") || t.hasSuffix("+xml")))
+  }
+  static func enc(_ ct: String?) -> String.Encoding? { TxtDec.cs(ct)?.enc }
+  static func resolved(_ e: String.Encoding, _ d: Data) -> String.Encoding { e == .utf16 ? (d.starts(with: [0xff, 0xfe]) ? .utf16LittleEndian : .utf16BigEndian) : e }
+  static func dec(_ d: Data, _ e: String.Encoding) throws -> String {
+    let f = try effEnc(e, d.starts(with: [0xff, 0xfe]))
+    if f == .utf16LittleEndian || f == .utf16BigEndian { try tc(d.count.isMultiple(of: 2)) }
+    guard let s = String(data: d, encoding: f) else { throw TFail.badBytes }
+    return s
+  }
+  static func enc(_ t: String, _ e: String.Encoding) throws -> Data {
+    guard let d = t.data(using: try effEnc(e, t.unicodeScalars.first == "\u{feff}"), allowLossyConversion: false) else { throw TFail.cantEnc }
+    return d
+  }
+  static func media(_ ct: String?) -> String? { ct?.split(separator: ";", maxSplits: 1).first?.trimWS.lo }
 }
-
-public enum BodyPeekPlan: Sendable, Equatable { case collect, empty, skip(RuleOutcomeCode) }
-
-package enum BodyPeekRules {
-    package static func classify(headers: [HeaderField], knownLength: Int?, isHeadOrNoBody: Bool, limits: RulesLimits) -> BodyPeekPlan {
-        let len = knownLength ?? declaredLength(headers)
-        if isHeadOrNoBody || len == 0 { return .empty }
-        let ct = headers.values(for: "content-type").first
-        if let type = BodyTextCodec.mediaType(ct), BodyTextCodec.textStreamingTypes.contains(type) || type == "multipart/x-mixed-replace" || type.hasPrefix("application/grpc") {
-            return .skip(.bodySkippedStreaming)
-        }
-        if let len, len > limits.conditionBodyBytes { return .skip(.bodyTooLarge) }
-        return BodyTextCodec.isTextLike(contentType: ct) ? .collect : .skip(.bodySkippedNotText)
-    }
-
-    private static func declaredLength(_ headers: [HeaderField]) -> Int? {
-        guard headers.values(for: "transfer-encoding").isEmpty,
-            let v = headers.values(for: "content-length").first?.trimmingCharacters(in: .whitespaces),
-            !v.isEmpty, v.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-        return Int(v) ?? .max
-    }
+private func effEnc(_ e: String.Encoding, _ le: Bool) throws -> String.Encoding {
+  switch e {
+  case .utf8, .ascii, .isoLatin1, .utf16LittleEndian, .utf16BigEndian: e
+  case .utf16: le ? .utf16LittleEndian : .utf16BigEndian
+  default: throw TFail.badCharset
+  }
 }
-
-extension RuleOutcomeCode {
-    public static let bodyTooLarge = RuleOutcomeCode(rawValue: "bodyTooLarge")!
-    public static let bodySkippedOnDisk = RuleOutcomeCode(rawValue: "bodySkippedOnDisk")!
-    public static let bodySkippedStreaming = RuleOutcomeCode(rawValue: "bodySkippedStreaming")!
+private let gbEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+private let csMap: [String: TxtDec.Charset] = [
+  "utf-8": .utf8, "utf8": .utf8, "us-ascii": .ascii, "ascii": .ascii, "iso-8859-1": .isoLatin1, "iso8859-1": .isoLatin1,
+  "iso_8859-1": .isoLatin1, "latin1": .isoLatin1, "utf-16": .utf16Auto, "utf-16le": .utf16LE, "utf-16be": .utf16BE,
+  "gbk": .gb18030, "gb2312": .gb18030, "gb18030": .gb18030, "x-gbk": .gb18030,
+]
+final class TxtDec {
+  enum Charset: Equatable {
+    case utf8, ascii, isoLatin1, utf16Auto, utf16LE, utf16BE, gb18030
+    var zeroCopy: Bool { self == .utf8 || self == .ascii }
+    var enc: String.Encoding? {
+      switch self {
+      case .utf8: .utf8
+      case .ascii: .ascii
+      case .isoLatin1: .isoLatin1
+      case .utf16Auto: .utf16
+      case .utf16LE: .utf16LittleEndian
+      case .utf16BE: .utf16BigEndian
+      case .gb18030: nil
+      }
+    }
+  }
+  let charset: Charset
+  var isReadOnly: Bool { charset == .gb18030 }
+  private var carry: [UInt8] = [], utf16LE: Bool?
+  static func cs(_ ct: String?) -> Charset? {
+    guard let ct else { return .utf8 }
+    for param in ct.splits(";").dropFirst() {
+      let p = param.splits("=", 1)
+      if p.count == 2, p[0].trimWS.lo == "charset" { return csMap[p[1].trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'")).lo] }
+    }
+    return .utf8
+  }
+  init(_ ct: String?) throws {
+    guard let p = Self.cs(ct) else { throw TFail.badCharset }
+    (charset, utf16LE) = (p, p == .utf16LE ? true : (p == .utf16BE ? false : nil))
+  }
+  @discardableResult
+  func feed(_ b: U8Buf, _ sink: U8Sink) throws -> Bool {
+    guard !b.isEmpty, let base = b.baseAddress else { return false }
+    return switch charset {
+    case .ascii: try {
+      try tc(!b.contains { $0 >= 0x80 })
+      return try sink(b)
+    }()
+    case .isoLatin1: try emit(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base), count: b.count, deallocator: .none), .isoLatin1, sink)
+    case .utf8: try feedUTF8(base, b.count, sink)
+    case .utf16Auto, .utf16LE, .utf16BE: try feedUTF16(base, b.count, sink)
+    case .gb18030: try feedGB(base, b.count, sink)
+    }
+  }
+  func finish(_ sink: U8Sink) throws {
+    guard !carry.isEmpty else { return }
+    try tc(charset == .gb18030)
+    let left = carry
+    carry.removeAll(keepingCapacity: true)
+    _ = try emit(Data(left), gbEnc, sink)
+  }
+  private func emit(_ d: Data, _ enc: String.Encoding, _ sink: U8Sink) throws -> Bool {
+    guard !d.isEmpty else { return false }
+    guard let t = String(data: d, encoding: enc) else { throw TFail.badBytes }
+    return try withU8(t) { $0.isEmpty ? false : try sink($0) }
+  }
+  private func takeCarry(_ base: UnsafePointer<UInt8>, _ n: Int) -> [UInt8] {
+    var src = carry
+    carry.removeAll(keepingCapacity: true)
+    src += U8Buf(start: base, count: n)
+    return src
+  }
+  private func feedUTF8(_ base: UnsafePointer<UInt8>, _ n: Int, _ sink: U8Sink) throws -> Bool {
+    func scan(_ ptr: UnsafePointer<UInt8>, _ len: Int) throws -> Bool {
+      var end = len, back = len - 1
+      while back >= 0 && (ptr[back] & 0xC0) == 0x80 && len - back < 4 { back -= 1 }
+      if back >= 0 {
+        let b0 = ptr[back], need = b0 < 0x80 ? 1 : (0xC2...0xDF).contains(b0) ? 2 : (0xE0...0xEF).contains(b0) ? 3 : (0xF0...0xF4).contains(b0) ? 4 : 0
+        if need > 1 && len - back < need {
+          end = back
+          carry += U8Buf(start: ptr + back, count: len - back)
+        }
+      }
+      guard end > 0 else { return false }
+      let s = U8Buf(start: ptr, count: end)
+      try tc(u8Str(s).utf8.elementsEqual(s))
+      return try sink(s)
+    }
+    return carry.isEmpty ? try scan(base, n) : try takeCarry(base, n).withUnsafeBufferPointer { try scan($0.baseAddress!, $0.count) }
+  }
+  private func feedUTF16(_ base: UnsafePointer<UInt8>, _ n: Int, _ sink: U8Sink) throws -> Bool {
+    let src = takeCarry(base, n)
+    guard src.count >= 2 else {
+      carry = src
+      return false
+    }
+    let le = utf16LE ?? (src[0] == 0xFF && src[1] == 0xFE)
+    utf16LE = le
+    var cut = src.count & ~1
+    if cut >= 2 {
+      let lo = UInt16(src[cut - 2]), hi = UInt16(src[cut - 1])
+      if (0xD800...0xDBFF).contains(le ? (lo | (hi << 8)) : ((lo << 8) | hi)) { cut -= 2 }
+    }
+    if cut < src.count { carry = Array(src[cut...]) }
+    return cut > 0 ? try emit(Data(src[0..<cut]), le ? .utf16LittleEndian : .utf16BigEndian, sink) : false
+  }
+  private func feedGB(_ base: UnsafePointer<UInt8>, _ n: Int, _ sink: U8Sink) throws -> Bool {
+    let src = takeCarry(base, n)
+    var st = 0, last = 0
+    for i in src.indices {
+      let c = src[i]
+      if (st == 0 || st == 2) && (0x81...0xFE).contains(c) { st += 1 }
+      else if st == 1 && (0x30...0x39).contains(c) { st = 2 }
+      else { (st, last) = (0, i + 1) }
+    }
+    if last < src.count { carry = Array(src[last...]) }
+    return last > 0 ? try emit(Data(src[0..<last]), gbEnc, sink) : false
+  }
+}
+enum BodyPeek: Equatable {
+  case notCollected, empty, text(String), readOnlyText(String), evaluated(PredRep), skipped(RCode)
+  static func decode(_ d: Data, _ hs: [HF], _ lim: Lim = Lim()) -> Self {
+    guard !d.isEmpty else { return .empty }
+    let ct = hs.hdr("content-type")
+    guard TCodec.isText(ct) else { return .skipped(.bodySkippedNotText) }
+    do {
+      let dc = try BodyDecomp(hs.hdr("content-encoding"), lim.conditionBodyBytes), td = try TxtDec(ct)
+      let out = try drainData { sink in
+        try dc.drain(d) { try td.feed($0, sink) }
+        try td.finish(sink)
+      }
+      guard !out.isEmpty else { return .empty }
+      let t = u8Str(out)
+      return td.isReadOnly ? .readOnlyText(t) : .text(t)
+    } catch CFail.tooLarge { return .skipped(.bodyTooLarge) }
+    catch { return .skipped(.bodySkippedNotText) }
+  }
+  func applying(_ steps: [BStep], _ ct: String? = nil, _ lim: Lim, _ c: PCache) -> Self {
+    guard case .text(var t) = self, !steps.isEmpty else { return self }
+    for s in steps {
+      switch BodyRewriter.applyStep(s.action, t, ct, lim.conditionBodyBytes, c, strikes: false) {
+      case .replaced(let r): t = r
+      case .noMatch: break
+      case .tooLong: return .skipped(.bodyTooLarge)
+      case .timedOut, .disabled: return .skipped(.bodySkippedNotText)
+      }
+    }
+    return .text(t)
+  }
+}
+enum PeekPlan: Equatable { case collect, empty, skip(RCode) }
+enum BodyPeekRules {
+  static func classify(headers hs: [HF], knownLength: Int?, isHeadOrNoBody: Bool, limits lim: Lim) -> PeekPlan {
+    let raw = hs.values(for: "transfer-encoding").isEmpty ? hs.hdr("content-length")?.trimWS : nil
+    let len = knownLength ?? raw.flatMap { !$0.isEmpty && $0.utf8.allSatisfy(isDigit) ? (Int($0) ?? .max) : nil }
+    if isHeadOrNoBody || len == 0 { return .empty }
+    let ct = hs.hdr("content-type")
+    if let t = TCodec.media(ct), TCodec.streamCTs.contains(t) || t == "multipart/x-mixed-replace" || t.hasPrefix("application/grpc") { return .skip(.bodySkippedStreaming) }
+    if let len, len > lim.conditionBodyBytes { return .skip(.bodyTooLarge) }
+    return TCodec.isText(ct) ? .collect : .skip(.bodySkippedNotText)
+  }
+}
+extension RCode {
+  static let bodyTooLarge = Self("bodyTooLarge"), bodySkippedOnDisk = Self("bodySkippedOnDisk"), bodySkippedStreaming = Self("bodySkippedStreaming")
 }
