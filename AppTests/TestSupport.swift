@@ -53,22 +53,29 @@ final class TrustRec: Sendable { let c = UILock(initialState: 0)
 func http(_ p: Int, _ op: Int, _ path: String, _ m: String = "GET", hdr: String = "", body: String = "") async throws -> [UInt8] {
   let cl = !body.isEmpty || m == "POST" ? "Content-Length: \(body.utf8.count)\r\n" : ""
   let raw = Array("\(m) http://127.0.0.1:\(op)\(path) HTTP/1.1\r\nHost: 127.0.0.1:\(op)\r\n\(hdr)\(cl)Connection: close\r\n\r\n\(body)".utf8)
-  return try await Task.detached { let fd = socket(AF_INET, SOCK_STREAM, 0)
-    defer { if fd >= 0 { close(fd) } }
-    tmo(fd, 15)
-    var a = sa(UInt16(p)), out: [UInt8] = [], buf = [UInt8](repeating: 0, count: 65_536)
-    guard fd >= 0, withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, saL) } }) == 0, wrAll(fd, raw) else { throw Tmo() }
-    while true { let n = read(fd, &buf, buf.count)
-      if n > 0 { out += buf[0..<n] } else if n == 0 { return out } else if errno != EINTR { throw Tmo() } } }.value }
+  return try await withCheckedThrowingContinuation { cont in
+    DispatchQueue.global(qos: .userInitiated).async {
+      let fd = socket(AF_INET, SOCK_STREAM, 0)
+      defer { if fd >= 0 { close(fd) } }
+      tmo(fd, 15)
+      var a = sa(UInt16(p)), out: [UInt8] = [], buf = [UInt8](repeating: 0, count: 65_536)
+      guard fd >= 0, withUnsafePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, saL) } }) == 0, wrAll(fd, raw) else { return cont.resume(throwing: Tmo()) }
+      while true { let n = read(fd, &buf, buf.count)
+        if n > 0 { out += buf[0..<n] } else if n == 0 { return cont.resume(returning: out) } else if errno != EINTR { return cont.resume(throwing: Tmo()) } } } } }
 final class Origin: Sendable {
   typealias Resp = @Sendable (String) -> ([(String, String)], [UInt8])
-  let lfd: Int32, port: Int, task: Task<Void, Never>, st = UILock<[(u: String, h: String, b: [UInt8])]>(initialState: [])
+  let lfd: Int32, port: Int, st = UILock<[(u: String, h: String, b: [UInt8])]>(initialState: []), stopSt = UILock<(stopped: Bool, done: Bool, waiters: [CheckedContinuation<Void, Never>])>(initialState: (false, false, []))
   var reqs: [(u: String, h: String, b: [UInt8])] { st.withLock { $0 } }
   init(_ resp: @escaping Resp = { _ in ([], Array("ok".utf8)) }) throws { (lfd, port) = try bindSock()
     tmo(lfd, 0, 50_000)
-    let fd = lfd, st = self.st
-    task = Task.detached { let sep: [UInt8] = [13, 10, 13, 10]
-      while !Task.isCancelled { let c = accept(fd, nil, nil)
+    let fd = lfd, st = self.st, stopSt = self.stopSt
+    DispatchQueue.global(qos: .userInitiated).async { let sep: [UInt8] = [13, 10, 13, 10]
+      defer { let ws = stopSt.withLock { s -> [CheckedContinuation<Void, Never>] in s.done = true
+          let w = s.waiters
+          s.waiters = []
+          return w }
+        ws.forEach { $0.resume() } }
+      while !stopSt.withLock({ $0.stopped }) { let c = accept(fd, nil, nil)
         if c < 0 { if errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR { continue } else { break } }
         var one: Int32 = 1, d: [UInt8] = [], b = [UInt8](repeating: 0, count: 65_536), e: Int?
         setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
@@ -84,10 +91,18 @@ final class Origin: Sendable {
           let (ex, rb) = resp(u), hd = "HTTP/1.1 200 OK\r\n" + (ex + [("Content-Length", "\(rb.count)"), ("Connection", "close")]).map { "\($0.0): \($0.1)\r\n" }.join() + "\r\n"
           _ = wrAll(c, Array(hd.utf8) + rb) }
         close(c) } } }
-  func stop() async { task.cancel()
+  func stop() async {
+    let alreadyDone = stopSt.withLock { s -> Bool in s.stopped = true
+      return s.done }
     shutdown(lfd, SHUT_RDWR)
     close(lfd)
-    await task.value }
+    guard !alreadyDone else { return }
+    await withCheckedContinuation { cont in
+      let resumeNow = stopSt.withLock { s -> Bool in
+        if s.done { return true }
+        s.waiters.append(cont)
+        return false }
+      if resumeNow { cont.resume() } } }
 }
 struct Rig { let root: URL, store: FlowStore, coord: BreakpointCoordinator, srv: ProxyServer, port: Int }
 @MainActor func mkEd(_ r: URL) async throws -> (RuleRepository, ManagedAssetStore, RulesEditorModel) {
@@ -129,10 +144,11 @@ final class MCPProbe: Sendable { let fd: Int32
   deinit { close(fd) }
   func ask(_ d: Data) async -> String? { _ = UnixSocket.writeAll(fd, d + Data([10]))
     return await rd() }
-  func rd() async -> String? { await Task.detached { [fd] () -> String? in var out: [UInt8] = [], b: UInt8 = 0
-    while true { let n = read(fd, &b, 1)
-      if n == 1 { if b == 10 { return U(out) } else { out.append(b) } }
-      else if n < 0 && errno == EINTR { continue } else { return out.isEmpty ? nil : U(out) } } }.value } }
+  func rd() async -> String? { await withCheckedContinuation { cont in
+    DispatchQueue.global(qos: .userInitiated).async { [fd] in var out: [UInt8] = [], b: UInt8 = 0
+      while true { let n = read(fd, &b, 1)
+        if n == 1 { if b == 10 { return cont.resume(returning: U(out)) } else { out.append(b) } }
+        else if n < 0 && errno == EINTR { continue } else { return cont.resume(returning: out.isEmpty ? nil : U(out)) } } } } } }
 struct FixStat: MCPStatusSource { func status() async -> MCPAppStatus { .init(recording: true, listeningPort: 9090, rulesCount: 0, enabledRulesCount: 0, globalRulesSwitchOn: true) } }
 struct NoSw: MCPRecordingControl { func setRecording(_ on: Bool) async -> Bool { on } }
 @MainActor func mcpRig(dir: URL? = nil, mk: Bool = true, store: FlowStore? = nil, exec: URL? = nil,
