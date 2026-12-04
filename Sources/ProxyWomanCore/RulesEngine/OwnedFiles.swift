@@ -12,7 +12,7 @@ public struct OwnedFileError: Error, Equatable, Sendable {
   public static func == (l: Self, r: Self) -> Bool { l.code == r.code }
 }
 private typealias OF = OwnedFiles
-typealias Cat = BudgetCat
+private typealias Cat = BudgetCat
 private let fRO = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, fDir = O_RDONLY | O_DIRECTORY | O_CLOEXEC
 private func ofErr(_ c: OFErr.Code, _ e: Int32? = nil) -> OFErr { .init(c, errno: e) }
 private func ioErr() -> OFErr { .init(.ioFailure, errno: errno) }

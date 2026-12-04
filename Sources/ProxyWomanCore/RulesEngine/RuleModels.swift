@@ -195,7 +195,6 @@ public struct RuleAction: Codable, Sendable, Hashable {
   var isFinalEffective: Bool { isFinal || kind.isIntrinsicallyFinal }
 }
 extension RCode {
-  init(_ r: String) { self = Self(rawValue: r)! }
   static let finalStop = Self("finalStop"), skippedAfterFinal = Self("skippedAfterFinal")
   static let occurrenceSkipped = Self("occurrenceSkipped"), responseAlreadyLocal = Self("responseAlreadyLocal")
   static let patternTimedOut = Self("patternTimedOut"), patternDisabled = Self("patternDisabled")

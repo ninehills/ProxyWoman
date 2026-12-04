@@ -3,7 +3,6 @@ import MCPWire
 import os
 
 private typealias US = UnixSocket
-private typealias Lock<T> = OSAllocatedUnfairLock<T>
 private typealias FID = (dev_t, ino_t)
 private typealias SF = MCPSocketServer.StartFailure
 private let umaskLock = NSLock(), stgPfx = ".mcpb.", stgName = "s", hsPfx = "." + MCPPaths.handshakeFileName + ".", hsSfx = ".tmp"

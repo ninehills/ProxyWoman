@@ -4,7 +4,6 @@ import MCPWire
 
 private typealias S = MCPShared
 private typealias R = MCPRedactor
-private typealias HF = HeaderField
 private func isD(_ b: UInt8) -> Bool { b >= 48 && b <= 57 }
 private func low(_ b: UInt8) -> UInt8 { b >= 65 && b <= 90 ? b + 32 : b }
 private func chk() throws { try Task.checkCancellation() }

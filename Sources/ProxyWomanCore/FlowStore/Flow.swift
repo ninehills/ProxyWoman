@@ -92,7 +92,7 @@ public struct RuleOutcomeCode: Sendable, Hashable, Codable, RawRepresentable {
     guard let f = v.first, v.utf8.count <= 64, f.isASCII && f.isLetter, v.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
     rawValue = v
   }
-  private init(_ v: String) { rawValue = v }
+  init(_ v: String) { rawValue = v }
   static let breakpointLengthCorrected = Self("breakpointLengthCorrected"), breakpointTrailersDropped = Self("breakpointTrailersDropped"), breakpointBodyIgnored = Self("breakpointBodyIgnored"), applied = Self("applied")
   static let rejected = Self("rejected"), unsupportedUpgradeAction = Self("unsupportedUpgradeAction"), skippedByTool = Self("skippedByTool"), delayCapped = Self("delayCapped"), editNoMatch = Self("editNoMatch")
 }

@@ -143,11 +143,11 @@ public struct ExecuteEnvironment: Sendable {
 private typealias LocalResp = (status: Int, reason: String?, headers: [HF], body: Data)
 private func lHead(_ l: LocalResp) -> Head { .response(status: l.status, reason: l.reason, headers: l.headers) }
 private enum LocalRes { case resp(LocalResp), network, rejected(UUID, Int?) }
-private enum BodySrc {
+private enum ExBodySrc {
   case captured(FlowOriginals.Body), bytes(Data)
   var isOrig: Bool { if case .captured = self { true } else { false } }
 }
-private typealias Planned = (head: Head, body: BodySrc)
+private typealias Planned = (head: Head, body: ExBodySrc)
 enum ExecuteEngine {
   static func prepare(_ snap: RSnap, cache: PCache) {
     for r in snap.evaluationOrder { r.prepPats(in: cache) }
@@ -252,7 +252,7 @@ enum ExecuteEngine {
     add(comp.annotations, comp.matches)
     try chkCancel()
     var settled: [RO] = [], pReq: Planned?, pResp: Planned?
-    func applyRW(_ steps: [BStep], _ head: Head, _ src: BodySrc) async throws -> Planned {
+    func applyRW(_ steps: [BStep], _ head: Head, _ src: ExBodySrc) async throws -> Planned {
       let rw = try await rewriteBody(steps, head, src, env)
       settled += rw.1
       return rw.0 ?? (head, src)
@@ -275,7 +275,7 @@ enum ExecuteEngine {
     }
     try chkCancel()
     if let resp {
-      let src: BodySrc = locResp.map { .bytes($0.body) } ?? orig.response.map { .captured($0.body) } ?? .bytes(Data())
+      let src: ExBodySrc = locResp.map { .bytes($0.body) } ?? orig.response.map { .captured($0.body) } ?? .bytes(Data())
       var head = resp.effectiveHead
       if case .response(let s, nil, let h) = head, resp.statusRewrite != nil || locResp != nil { head = .response(status: s, reason: GenResp.reasonText(for: s), headers: h) }
       var plan = try await applyRW(resp.bodyRewrites, head, src)
@@ -370,7 +370,7 @@ private func rejectOut(_ sum: MSum, _ rid: UUID, _ idx: Int?) -> MSum {
   if let i = s.outcomes.firstIndex(where: { $0.ruleID == rid && $0.actionIndex == idx && $0.code == .applied }) { s.outcomes[i].code = .rejected }
   return s
 }
-private func rewriteBody(_ steps: [BStep], _ head: Head, _ src: BodySrc, _ env: ExecuteEnvironment) async throws -> (Planned?, [RO]) {
+private func rewriteBody(_ steps: [BStep], _ head: Head, _ src: ExBodySrc, _ env: ExecuteEnvironment) async throws -> (Planned?, [RO]) {
   guard !steps.isEmpty else { return (nil, []) }
   func skip(_ c: RCode) -> (Planned?, [RO]) { (nil, steps.map { RO($0.ruleID, c, $0.actionIndex) }) }
   let lim = env.limits, data: Data

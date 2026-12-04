@@ -4,7 +4,6 @@ import os
 
 typealias JV = JSONValue
 typealias JObj = [String: JV]
-private typealias Lock<T> = OSAllocatedUnfairLock<T>
 private typealias Out = JSONRPCOutbound
 private typealias E = JSONRPCError
 private typealias S = MCPShared

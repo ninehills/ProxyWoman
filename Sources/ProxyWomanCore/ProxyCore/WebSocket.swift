@@ -506,7 +506,7 @@ actor WSObservation {
   private var budget: WSB { store.webSocketBudget }
   private var wsLim: WSL { store.webSocketLimits }
   private func side(_ d: WSD) -> Dir { d == .clientToServer ? cli : srv }
-  private func rec(_ e: WebSocketMetadataOnlyUpdate) { store.recordWebSocketState(e, token: tok) }
+  private func rec(_ e: WSStateUpdate) { store.recordWebSocketState(e, token: tok) }
   private func obs(_ d: WSD, app: Int = 0, lb: Bool = false) { rec(.observedBytes(direction: d, wire: 0, application: UInt64(app), lowerBound: lb)) }
   init(_ tok: WSTok, _ store: FlowStore, _ assess: WSHandshakeCheck, _ handle: WSHandle, _ lim: WSWorkLimiter) {
     var l = store.webSocketLimits

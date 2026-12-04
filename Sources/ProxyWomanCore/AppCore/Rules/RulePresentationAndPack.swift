@@ -70,7 +70,7 @@ enum RulePresentation {
   static func displayName(_ n: String) -> String { n.trim.isEmpty ? rtr("list.unnamed") : n }
   static func resultLines(_ m: RuleMatchSummary?, ruleName: (UUID) -> String?, cardIndex: OutcomeCardIndex? = nil) -> [RuleResultLine] {
     var seen: Set<RuleOutcome> = []
-    return (m?.outcomes ?? []).compactMap { o in
+    return (m?.outcomes ?? []).compactMap { o -> RuleResultLine? in
       guard seen.insert(o).inserted else { return nil }
       let n = resolvedRuleName(o.ruleID, ruleName: ruleName)
       if o.code == .applied { return .init(text: o.actionIndex.map { tr("ruleOutcome.appliedAction", n, (cardIndex?(o.ruleID, $0, o.code) ?? $0) + 1) } ?? tr("ruleOutcome.applied", n), tone: .applied) }

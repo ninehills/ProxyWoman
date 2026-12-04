@@ -119,7 +119,7 @@ final class BodyFileIO: Sendable {
     (self.rt, self.dir, self.loop, self.budgets, self.limits, self.pool) = (rt, dir, loop, budgets, limits, pool)
     (impRunner, runner) = (OwnedFileRunners.serialQueue(label: "proxywoman.body-import"), { work in pool.submit { work($0 == .active) } })
   }
-  func reserve(_ cat: OwnedFileBudgetCategory = .breakpoint, _ n: Int64) throws -> (OFRes, BodyRT.Pin?) {
+  func reserve(_ cat: BudgetCat = .breakpoint, _ n: Int64) throws -> (OFRes, BodyRT.Pin?) {
     let pin = try rt?.pin()
     do { return (try budgets.reserve(category: cat, bytes: n), pin) } catch {
       pin?.release()
