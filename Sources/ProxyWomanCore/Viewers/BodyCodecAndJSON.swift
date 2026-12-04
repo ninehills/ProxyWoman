@@ -1,495 +1,268 @@
-import AppKit
 import Compression
 import Foundation
 import Localization
 import SwiftUI
-
-public struct DecodedBody: Sendable, Equatable {
-    public var data: Data
-    public var encoding, error: String?
+struct DecodedBody: Sendable, Equatable { var data: Data, encoding: String? = nil, error: String? = nil }
+enum BodyDecoder {
+  static let outputLimit = 100 * 1024 * 1024
+  enum E: Error { case bad(String), cor(String), big }
+  static func decode(_ data: Data, contentEncoding: String?, maxOutputBytes: Int = outputLimit) -> DecodedBody {
+    let cs = (contentEncoding ?? "").split(separator: ",").map { String($0).trm.lowercased() }.filter { !$0.isEmpty && $0 != "identity" }
+    guard !cs.isEmpty else { return .init(data: data) }
+    var cur = data, used: [String] = []
+    do { for raw in cs.reversed() { let n = raw == "x-gzip" ? "gzip" : raw, src: Data.SubSequence, alg: compression_algorithm
+        switch n {
+        case "gzip": guard let i = gzStart([UInt8](cur)) else { throw E.cor(n) }
+          (src, alg) = (cur.dropFirst(i), COMPRESSION_ZLIB)
+        case "deflate": let s = cur.startIndex, z = cur.count >= 2 && cur[s] & 15 == 8 && ((Int(cur[s]) << 8) | Int(cur[s + 1])) % 31 == 0
+          (src, alg) = (z ? cur.dropFirst(2) : cur[...], COMPRESSION_ZLIB)
+        case "br": (src, alg) = (cur[...], COMPRESSION_BROTLI)
+        default: throw E.bad(n) }
+        cur = try inflate(src, alg, n, maxOutputBytes)
+        used.insert(n, at: 0) }
+      return .init(data: cur, encoding: used.join(", "))
+    } catch let e as E { let m = switch e { case .bad(let n): Lf("bodyDecoder.unsupportedEncoding", n) case .cor(let n): Lf("bodyDecoder.corruptEncoding", n) case .big: L("bodyDecoder.outputLimit") }
+      return .init(data: data, error: m)
+    } catch { return .init(data: data, error: L("bodyDecoder.decodeFailed")) } }
+  static func gzStart(_ b: [UInt8]) -> Int? { guard b.count >= 18, b[0] == 31, b[1] == 139, b[2] == 8 else { return nil }
+    let f = b[3]
+    var i = 10
+    if f & 4 != 0 { guard i + 2 <= b.count else { return nil }
+      i += 2 + Int(b[i]) + (Int(b[i + 1]) << 8) }
+    for bit: UInt8 in [8, 16] where f & bit != 0 { guard let z = b[min(i, b.count)...].firstIndex(of: 0) else { return nil }
+      i = z + 1 }
+    if f & 2 != 0 { i += 2 }
+    return i < b.count ? i : nil }
+  static func inflate(_ src: Data.SubSequence, _ alg: compression_algorithm, _ name: String, _ lim: Int) throws -> Data { guard !src.isEmpty else { throw E.cor(name) }
+    return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 65_536) { buf in let dst = buf.baseAddress!
+      var s = compression_stream(dst_ptr: dst, dst_size: 0, src_ptr: dst, src_size: 0, state: nil), out = Data()
+      guard compression_stream_init(&s, COMPRESSION_STREAM_DECODE, alg) == COMPRESSION_STATUS_OK else { throw E.cor(name) }
+      defer { compression_stream_destroy(&s) }
+      try src.withUnsafeBytes { raw in (s.src_ptr, s.src_size) = (raw.bindMemory(to: UInt8.self).baseAddress!, raw.count)
+        while true { (s.dst_ptr, s.dst_size) = (dst, 65_536)
+          let prev = s.src_size, st = compression_stream_process(&s, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)), n = 65_536 - s.dst_size
+          if n > 0 { guard out.count + n <= lim else { throw E.big }
+            out.append(dst, count: n) }
+          if st == COMPRESSION_STATUS_END { return }
+          guard st == COMPRESSION_STATUS_OK, n > 0 || s.src_size != prev else { throw E.cor(name) } } }
+      return out } }
 }
-
-public enum BodyDecoder {
-    public static let outputLimit = 100 * 1024 * 1024
-    private enum Failure: Error { case unsupported(String), corrupt(String), tooLarge }
-
-    public static func decode(_ data: Data, contentEncoding: String?, maxOutputBytes: Int = outputLimit) -> DecodedBody {
-        let codings = (contentEncoding ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty && $0 != "identity" }
-        guard !codings.isEmpty else { return DecodedBody(data: data) }
-        var cur = data, applied: [String] = []
-        do {
-            for raw in codings.reversed() {
-                let name = raw == "x-gzip" ? "gzip" : raw
-                cur = try decodeOne(cur, coding: name, limit: maxOutputBytes)
-                applied.insert(name, at: 0)
-            }
-            return DecodedBody(data: cur, encoding: applied.joined(separator: ", "))
-        } catch let f as Failure {
-            let msg = switch f {
-            case .unsupported(let n): L10n.format("bodyDecoder.unsupportedEncoding", n)
-            case .corrupt(let n): L10n.format("bodyDecoder.corruptEncoding", n)
-            case .tooLarge: L10n.string("bodyDecoder.outputLimit")
-            }
-            return DecodedBody(data: data, error: msg)
-        } catch { return DecodedBody(data: data, error: L10n.string("bodyDecoder.decodeFailed")) }
-    }
-
-    private static func decodeOne(_ data: Data, coding: String, limit: Int) throws -> Data {
-        switch coding {
-        case "gzip":
-            guard let start = gzipStart(data) else { throw Failure.corrupt(coding) }
-            return try inflate(data.dropFirst(start), algorithm: COMPRESSION_ZLIB, name: coding, limit: limit)
-        case "deflate":
-            let zlib = data.count >= 2 && Int(data[data.startIndex]) & 0x0f == 8 && ((Int(data[data.startIndex]) << 8) | Int(data[data.startIndex + 1])) % 31 == 0
-            return try inflate(zlib ? data.dropFirst(2) : data[...], algorithm: COMPRESSION_ZLIB, name: coding, limit: limit)
-        case "br": return try inflate(data[...], algorithm: COMPRESSION_BROTLI, name: coding, limit: limit)
-        default: throw Failure.unsupported(coding)
-        }
-    }
-
-    private static func gzipStart(_ data: Data) -> Int? {
-        let b = [UInt8](data)
-        guard b.count >= 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { return nil }
-        let f = b[3]
-        var pos = 10
-        if f & 0x04 != 0 {
-            guard pos + 2 <= b.count else { return nil }
-            pos += 2 + Int(b[pos]) + (Int(b[pos + 1]) << 8)
-        }
-        for bit: UInt8 in [0x08, 0x10] where f & bit != 0 {
-            guard let z = b[min(pos, b.count)...].firstIndex(of: 0) else { return nil }
-            pos = z + 1
-        }
-        if f & 0x02 != 0 { pos += 2 }
-        return pos < b.count ? pos : nil
-    }
-
-    private static func inflate(_ input: Data.SubSequence, algorithm: compression_algorithm, name: String, limit: Int) throws -> Data {
-        guard !input.isEmpty else { throw Failure.corrupt(name) }
-        let chunk = 65_536
-        return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: chunk) { dstBuf in
-            let dst = dstBuf.baseAddress!
-            var s = compression_stream(dst_ptr: dst, dst_size: 0, src_ptr: UnsafePointer(dst), src_size: 0, state: nil)
-            guard compression_stream_init(&s, COMPRESSION_STREAM_DECODE, algorithm) == COMPRESSION_STATUS_OK else { throw Failure.corrupt(name) }
-            defer { compression_stream_destroy(&s) }
-            var out = Data()
-            try input.withUnsafeBytes { raw in
-                (s.src_ptr, s.src_size) = (raw.bindMemory(to: UInt8.self).baseAddress!, raw.count)
-                while true {
-                    (s.dst_ptr, s.dst_size) = (dst, chunk)
-                    let before = s.src_size, status = compression_stream_process(&s, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)), produced = chunk - s.dst_size
-                    if produced > 0 {
-                        guard out.count + produced <= limit else { throw Failure.tooLarge }
-                        out.append(dst, count: produced)
-                    }
-                    if status == COMPRESSION_STATUS_END { return }
-                    guard status == COMPRESSION_STATUS_OK, produced > 0 || s.src_size != before else { throw Failure.corrupt(name) }
-                }
-            }
-            return out
-        }
-    }
+enum TextDecoding {
+  static let gbk: Set<String> = ["gbk", "gb2312", "gb_2312", "x-gbk", "gb_2312-80"]
+  static func string(from d: Data, contentType: String?) -> String? { if d.isEmpty { return "" }
+    for p in (contentType ?? "").split(separator: ";").dropFirst() { let kv = p.split(separator: "=", maxSplits: 1)
+      if kv.count == 2, String(kv[0]).trm.lowercased() == "charset", let name = kv[1].trimmingCharacters(in: CharacterSet.whitespaces.union(.init(charactersIn: "\"'"))).nilIfEmpty {
+        let cf = gbk.contains(name.lowercased()) ? CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue) : CFStringConvertIANACharSetNameToEncoding(name as CFString)
+        if cf != kCFStringEncodingInvalidId { let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
+          if enc != .utf8, let s = String(data: d, encoding: enc) { return s } }
+        break } }
+    return String(data: d.starts(with: [0xef, 0xbb, 0xbf]) ? d.dropFirst(3) : d[...], encoding: .utf8) }
 }
-
-public enum TextDecoding {
-    private static let gbkAliases: Set<String> = ["gbk", "gb2312", "gb_2312", "x-gbk", "gb_2312-80"]
-    private static let quoteTrim = CharacterSet.whitespaces.union(CharacterSet(charactersIn: "\"'"))
-
-    public static func string(from data: Data, contentType: String?) -> String? {
-        if data.isEmpty { return "" }
-        if let name = (contentType ?? "").split(separator: ";").dropFirst().compactMap({ part -> String? in
-            let kv = part.split(separator: "=", maxSplits: 1)
-            guard kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "charset" else { return nil }
-            let v = kv[1].trimmingCharacters(in: quoteTrim)
-            return v.isEmpty ? nil : v
-        }).first {
-            let cf = gbkAliases.contains(name.lowercased()) ? CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue) : CFStringConvertIANACharSetNameToEncoding(name as CFString)
-            if cf != kCFStringEncodingInvalidId {
-                let enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cf))
-                if enc != .utf8, let s = String(data: data, encoding: enc) { return s }
-            }
-        }
-        return String(data: data.starts(with: [0xef, 0xbb, 0xbf]) ? data.dropFirst(3) : data[...], encoding: .utf8)
-    }
+enum HexDump {
+  static let hex = Array("0123456789abcdef")
+  static func format(_ d: Data, bytesPerLine: Int = 16, maxBytes: Int = 1_048_576, localizer: Localizer = l10n) -> String { guard !d.isEmpty else { return "" }
+    let n = max(1, bytesPerLine), bs = [UInt8](d.prefix(max(0, maxBytes))), w = n * 3 - 1
+    var out = stride(from: 0, to: bs.count, by: n).map { o -> String in let c = bs[o..<min(o + n, bs.count)], hx = c.map { "\(hex[Int($0 >> 4)])\(hex[Int($0 & 15)])" }.join(" ")
+      return String(format: "%08x  ", o) + hx + String(repeating: " ", count: w - hx.count) + "  |" + String(c.map { (32...126).contains($0) ? Character(UnicodeScalar($0)) : "." }) + "|" }
+    if d.count > bs.count { out.append(localizer.format("hexDump.truncated", arguments: [d.count])) }
+    return out.join("\n") }
 }
-
-public enum HexDump {
-    private static let digits = Array("0123456789abcdef")
-
-    public static func format(_ data: Data, bytesPerLine: Int = 16, maxBytes: Int = 1_048_576, localizer: Localizer = L10n.localizer) -> String {
-        guard !data.isEmpty else { return "" }
-        let n = max(1, bytesPerLine), bytes = Array(data.prefix(max(0, maxBytes))), hexW = n * 3 - 1
-        var lines = stride(from: 0, to: bytes.count, by: n).map { off -> String in
-            let chunk = bytes[off..<min(off + n, bytes.count)], addr = String(off, radix: 16)
-            let hex = chunk.map { "\(digits[Int($0 >> 4)])\(digits[Int($0 & 0x0f)])" }.joined(separator: " ")
-            let ascii = String(chunk.map { (0x20...0x7e).contains($0) ? Character(UnicodeScalar($0)) : "." })
-            return String(repeating: "0", count: max(0, 8 - addr.count)) + addr + "  " + hex + String(repeating: " ", count: hexW - hex.count) + "  |" + ascii + "|"
-        }
-        if data.count > bytes.count { lines.append(localizer.format("hexDump.truncated", arguments: [data.count])) }
-        return lines.joined(separator: "\n")
-    }
+struct DecodedJWT: Equatable, Sendable, Identifiable {
+  var source, token, header, payload: String, algorithm: String?, issuedAt, notBefore, expiresAt: Date?
+  var id: String { source + "\0" + token }
+  func isExpired(now: Date = Date()) -> Bool { expiresAt.map { $0 <= now } ?? false }
 }
-
-public struct DecodedJWT: Equatable, Sendable, Identifiable {
-    public var source, token, header, payload: String
-    public var algorithm: String?
-    public var issuedAt, notBefore, expiresAt: Date?
-    public var id: String { source + "\u{0}" + token }
-    public func isExpired(now: Date = Date()) -> Bool { expiresAt.map { $0 <= now } ?? false }
+enum JWTDecoder {
+  nonisolated(unsafe) static let rx = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/
+  static func decode(_ token: String, source: String) -> DecodedJWT? { let p = token.split(separator: ".", omittingEmptySubsequences: false)
+    func b64(_ s: Substring) -> [String: Any]? { let n = String(s.map { $0 == "-" ? "+" : $0 == "_" ? "/" : $0 })
+      return Data(base64Encoded: n + String(repeating: "=", count: (4 - n.count % 4) % 4)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+    guard p.count == 3, let h = b64(p[0]), let pl = b64(p[1]) else { return nil }
+    let dt: (Any?) -> Date? = { ($0 as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } }
+    let fmt: ([String: Any]) -> String = { (try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
+    return .init(source: source, token: token, header: fmt(h), payload: fmt(pl), algorithm: h["alg"] as? String, issuedAt: dt(pl["iat"]), notBefore: dt(pl["nbf"]), expiresAt: dt(pl["exp"])) }
+  static func find(in values: [(source: String, value: String)]) -> [DecodedJWT] { var seen = Set<String>()
+    return values.flatMap { s, v in v.matches(of: rx).compactMap { let t = String($0.output)
+      return seen.insert(t).inserted ? decode(t, source: s) : nil } } }
 }
-
-public enum JWTDecoder {
-    nonisolated(unsafe) private static let candidate = /eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/
-
-    public static func decode(_ token: String, source: String) -> DecodedJWT? {
-        let p = token.split(separator: ".", omittingEmptySubsequences: false)
-        func b64(_ part: Substring) -> [String: Any]? {
-            let s = part.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-            return Data(base64Encoded: s + String(repeating: "=", count: (4 - s.count % 4) % 4)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        }
-        guard p.count == 3, let h = b64(p[0]), let pl = b64(p[1]) else { return nil }
-        let date: (Any?) -> Date? = { ($0 as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } }
-        let pretty: ([String: Any]) -> String = { (try? JSONSerialization.data(withJSONObject: $0, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])).map { String(decoding: $0, as: UTF8.self) } ?? "{}" }
-        return DecodedJWT(source: source, token: token, header: pretty(h), payload: pretty(pl), algorithm: h["alg"] as? String,
-                          issuedAt: date(pl["iat"]), notBefore: date(pl["nbf"]), expiresAt: date(pl["exp"]))
-    }
-
-    public static func find(in values: [(source: String, value: String)]) -> [DecodedJWT] {
-        var seen = Set<String>()
-        return values.flatMap { src, val in
-            val.matches(of: candidate).compactMap { m in
-                let t = String(m.output)
-                return seen.insert(t).inserted ? decode(t, source: src) : nil
-            }
-        }
-    }
-}
-
 public indirect enum JSONNode: Sendable, Equatable {
-    case object([(key: String, value: JSONNode)]), array([JSONNode]), string(String), number(String), bool(Bool), null
-    private static let escapedChars: [Unicode.Scalar: String] = ["\"": "\\\"", "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\u{08}": "\\b", "\u{0C}": "\\f"]
-
-    public static func == (lhs: JSONNode, rhs: JSONNode) -> Bool {
-        var q = [(lhs, rhs)]
-        while let (l, r) = q.popLast() {
-            switch (l, r) {
-            case (.object(let lm), .object(let rm)) where lm.count == rm.count:
-                for (a, b) in zip(lm, rm) {
-                    guard a.key == b.key else { return false }
-                    q.append((a.value, b.value))
-                }
-            case (.array(let la), .array(let ra)) where la.count == ra.count: q.append(contentsOf: zip(la, ra))
-            case (.string(let a), .string(let b)) where a == b: break
-            case (.number(let a), .number(let b)) where a == b: break
-            case (.bool(let a), .bool(let b)) where a == b: break
-            case (.null, .null): break
-            default: return false
-            }
-        }
-        return true
-    }
-
-    func prettyPrinted(indent: Int = 2) -> String {
-        let step = max(indent, 0), pad: (Int) -> String = { String(repeating: " ", count: step * $0) }
-        var out = "", stack: [(node: JSONNode, next: Int)] = []
-        func open(_ n: JSONNode) {
-            switch n {
-            case .null: out += "null"
-            case .bool(let b): out += b ? "true" : "false"
-            case .number(let raw): out += raw
-            case .string(let s): Self.writeEscaped(s, to: &out)
-            case .array(let a):
-                out += a.isEmpty ? "[]" : "["
-                if !a.isEmpty { stack.append((n, 0)) }
-            case .object(let m):
-                out += m.isEmpty ? "{}" : "{"
-                if !m.isEmpty { stack.append((n, 0)) }
-            }
-        }
-        open(self)
-        while let top = stack.last {
-            let i = top.next
-            switch top.node {
-            case .array(let a) where i < a.count:
-                stack[stack.count - 1].next += 1
-                out += (i == 0 ? "\n" : ",\n") + pad(stack.count)
-                open(a[i])
-            case .object(let m) where i < m.count:
-                stack[stack.count - 1].next += 1
-                out += (i == 0 ? "\n" : ",\n") + pad(stack.count)
-                Self.writeEscaped(m[i].key, to: &out)
-                out += ": "
-                open(m[i].value)
-            case .array:
-                stack.removeLast()
-                out += "\n" + pad(stack.count) + "]"
-            case .object:
-                stack.removeLast()
-                out += "\n" + pad(stack.count) + "}"
-            default: stack.removeLast()
-            }
-        }
-        return out
-    }
-
-    private static func writeEscaped(_ s: String, to out: inout String) {
-        out += "\""
-        for sc in s.unicodeScalars {
-            if let m = escapedChars[sc] { out += m }
-            else if sc.value < 0x20 {
-                let h = String(sc.value, radix: 16)
-                out += "\\u" + String(repeating: "0", count: 4 - h.count) + h
-            } else { out.unicodeScalars.append(sc) }
-        }
-        out += "\""
-    }
+  case object([(key: String, value: JSONNode)]), array([JSONNode]), string(String), number(String), bool(Bool), null
+  static let esc: [Unicode.Scalar: String] = ["\"": "\\\"", "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\u{08}": "\\b", "\u{0C}": "\\f"]
+  public static func == (l: JSONNode, r: JSONNode) -> Bool { var q = [(l, r)]
+    while let (a, b) = q.popLast() {
+      switch (a, b) {
+      case (.object(let x), .object(let y)) where x.count == y.count: for (p, t) in zip(x, y) { guard p.key == t.key else { return false }
+          q.append((p.value, t.value)) }
+      case (.array(let x), .array(let y)) where x.count == y.count: q.append(contentsOf: zip(x, y))
+      case (.string(let x), .string(let y)) where x == y, (.number(let x), .number(let y)) where x == y: break
+      case (.bool(let x), .bool(let y)) where x == y: break
+      case (.null, .null): break
+      default: return false } }
+    return true }
+  func prettyPrinted(indent: Int = 2) -> String { let step = max(indent, 0), pad: (Int) -> String = { String(repeating: " ", count: step * $0) }
+    var out = "", st: [(JSONNode, Int)] = []
+    func escStr(_ s: String) { out += "\""
+      for c in s.unicodeScalars { out += Self.esc[c] ?? (c.value < 32 ? String(format: "\\u%04x", c.value) : String(c)) }
+      out += "\"" }
+    func emit(_ n: JSONNode) {
+      switch n {
+      case .null: out += "null" case .bool(let b): out += b ? "true" : "false"
+      case .number(let r): out += r case .string(let s): escStr(s)
+      case .array(let a): out += a.isEmpty ? "[]" : "["
+        if !a.isEmpty { st.append((n, 0)) }
+      case .object(let m): out += m.isEmpty ? "{}" : "{"
+        if !m.isEmpty { st.append((n, 0)) } } }
+    emit(self)
+    while let (n, i) = st.last { let sep = (i == 0 ? "\n" : ",\n") + pad(st.count)
+      switch n {
+      case .array(let a) where i < a.count: st[st.count - 1].1 += 1
+        out += sep
+        emit(a[i])
+      case .object(let m) where i < m.count: st[st.count - 1].1 += 1
+        out += sep
+        escStr(m[i].key)
+        out += ": "
+        emit(m[i].value)
+      default: st.removeLast()
+        out += "\n" + pad(st.count) + ({ if case .array = n { "]" } else { "}" } }()) } }
+    return out }
 }
-
-struct JSONParseError: Error, Equatable {
-    var offset: Int
-    var message: String
-}
-
+struct JSONParseError: Error, Equatable { var offset: Int, message: String }
 enum JSONParser {
-    static let maxDepth = 512
-    static func parse(_ data: Data) throws(JSONParseError) -> JSONNode {
-        var p = Parser(bytes: [UInt8](data))
-        return try p.parseDocument()
-    }
+  static let maxDepth = 512
+  static func parse(_ data: Data) throws(JSONParseError) -> JSONNode { var p = Parser(b: [UInt8](data))
+    return try p.doc() }
 }
-
-private struct Parser {
-    private static let escapes: [UInt8: UInt8] = [0x22: 0x22, 0x5C: 0x5C, 0x2F: 0x2F, 0x62: 0x08, 0x66: 0x0C, 0x6E: 0x0A, 0x72: 0x0D, 0x74: 0x09]
-    private struct Frame {
-        var isObject: Bool
-        var items: [JSONNode] = []
-        var members: [(key: String, value: JSONNode)] = []
-        var key = ""
-    }
-    let bytes: [UInt8]
-    var pos = 0
-
-    mutating func parseDocument() throws(JSONParseError) -> JSONNode {
-        if bytes.starts(with: [0xEF, 0xBB, 0xBF]) { pos = 3 }
-        let value = try parseValue()
-        skipWS()
-        if pos < bytes.count { throw fail("Unexpected trailing content") }
-        return value
-    }
-
-    private func fail(_ msg: String, at offset: Int? = nil) -> JSONParseError { .init(offset: offset ?? pos, message: msg) }
-    private func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
-    private mutating func skipWS() { while pos < bytes.count, [0x20, 0x09, 0x0A, 0x0D].contains(bytes[pos]) { pos += 1 } }
-    private mutating func consumeDigits() throws(JSONParseError) {
-        guard pos < bytes.count, isDigit(bytes[pos]) else { throw fail("Invalid number") }
-        while pos < bytes.count, isDigit(bytes[pos]) { pos += 1 }
-    }
-
-    private mutating func parseValue() throws(JSONParseError) -> JSONNode {
-        var stack: [Frame] = []
-        while true {
-            skipWS()
-            guard pos < bytes.count else { throw fail("Unexpected end of input") }
-            var completed: JSONNode
-            switch bytes[pos] {
-            case 0x7B, 0x5B:
-                let isObj = bytes[pos] == 0x7B
-                if stack.count >= JSONParser.maxDepth { throw fail("Exceeds maximum nesting depth of \(JSONParser.maxDepth)") }
-                pos += 1
-                skipWS()
-                guard pos < bytes.count else { throw fail("Unexpected end of input") }
-                if bytes[pos] == (isObj ? 0x7D : 0x5D) {
-                    pos += 1
-                    completed = isObj ? .object([]) : .array([])
-                } else {
-                    stack.append(Frame(isObject: isObj, key: isObj ? try parseKeyAndColon() : ""))
-                    continue
-                }
-            case 0x22: completed = .string(try parseString())
-            case 0x74: completed = try expect([0x74, 0x72, 0x75, 0x65], .bool(true))
-            case 0x66: completed = try expect([0x66, 0x61, 0x6C, 0x73, 0x65], .bool(false))
-            case 0x6E: completed = try expect([0x6E, 0x75, 0x6C, 0x6C], .null)
-            case 0x2D, 0x30...0x39: completed = .number(try parseNumber())
-            default: throw fail("Unexpected character")
-            }
-            attach: while !stack.isEmpty {
-                let last = stack.count - 1, isObj = stack[last].isObject
-                if isObj { stack[last].members.append((stack[last].key, completed)) } else { stack[last].items.append(completed) }
-                skipWS()
-                guard pos < bytes.count else { throw fail("Unexpected end of input") }
-                if bytes[pos] == 0x2C {
-                    pos += 1
-                    if isObj {
-                        skipWS()
-                        stack[last].key = try parseKeyAndColon()
-                    }
-                    break attach
-                }
-                guard bytes[pos] == (isObj ? 0x7D : 0x5D) else { throw fail("Expected ',' or closing delimiter") }
-                pos += 1
-                let frame = stack.removeLast()
-                completed = isObj ? .object(frame.members) : .array(frame.items)
-            }
-            if stack.isEmpty { return completed }
-        }
-    }
-
-    private mutating func parseKeyAndColon() throws(JSONParseError) -> String {
-        guard pos < bytes.count, bytes[pos] == 0x22 else { throw fail("Expected string key") }
-        let key = try parseString()
-        skipWS()
-        guard pos < bytes.count, bytes[pos] == 0x3A else { throw fail("Expected ':' after key") }
-        pos += 1
-        return key
-    }
-
-    private mutating func expect(_ lit: [UInt8], _ node: JSONNode) throws(JSONParseError) -> JSONNode {
-        let start = pos
-        for b in lit {
-            guard pos < bytes.count, bytes[pos] == b else { throw fail("Invalid literal", at: pos < bytes.count ? pos : start) }
-            pos += 1
-        }
-        return node
-    }
-
-    private mutating func parseNumber() throws(JSONParseError) -> String {
-        let start = pos
-        if bytes[pos] == 0x2D { pos += 1 }
-        guard pos < bytes.count, isDigit(bytes[pos]) else { throw fail("Invalid number") }
-        if bytes[pos] == 0x30 { pos += 1 } else { try consumeDigits() }
-        if pos < bytes.count, bytes[pos] == 0x2E {
-            pos += 1
-            try consumeDigits()
-        }
-        if pos < bytes.count, bytes[pos] == 0x65 || bytes[pos] == 0x45 {
-            pos += 1
-            if pos < bytes.count, bytes[pos] == 0x2B || bytes[pos] == 0x2D { pos += 1 }
-            try consumeDigits()
-        }
-        return String(decoding: bytes[start..<pos], as: UTF8.self)
-    }
-
-    private mutating func parseString() throws(JSONParseError) -> String {
-        let start = pos
-        pos += 1
-        var buf: [UInt8] = []
-        while pos < bytes.count {
-            let b = bytes[pos]
-            if b == 0x22 {
-                pos += 1
-                guard let s = String(bytes: buf, encoding: .utf8) else { throw fail("Invalid UTF-8", at: start) }
-                return s
-            } else if b == 0x5C { try parseEscape(into: &buf) }
-            else if b < 0x20 { throw fail("Unescaped control character") }
-            else {
-                buf.append(b)
-                pos += 1
-            }
-        }
-        throw fail("Unterminated string", at: start)
-    }
-
-    private mutating func parseEscape(into buf: inout [UInt8]) throws(JSONParseError) {
-        let escStart = pos
-        pos += 1
-        guard pos < bytes.count else { throw fail("Unterminated string") }
-        let c = bytes[pos]
-        pos += 1
-        if let mapped = Self.escapes[c] {
-            buf.append(mapped)
-            return
-        }
-        guard c == 0x75 else { throw fail("Invalid escape", at: escStart) }
-        var code = try parseHex4()
-        if (0xD800...0xDBFF).contains(code) {
-            guard pos + 1 < bytes.count, bytes[pos] == 0x5C, bytes[pos + 1] == 0x75 else { throw fail("Unpaired high surrogate", at: escStart) }
-            pos += 2
-            let low = try parseHex4()
-            guard (0xDC00...0xDFFF).contains(low) else { throw fail("Invalid low surrogate", at: escStart) }
-            code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
-        } else if (0xDC00...0xDFFF).contains(code) { throw fail("Unpaired low surrogate", at: escStart) }
-        buf.append(contentsOf: String(Unicode.Scalar(code)!).utf8)
-    }
-
-    private mutating func parseHex4() throws(JSONParseError) -> UInt32 {
-        guard pos + 4 <= bytes.count, let s = String(bytes: bytes[pos..<(pos + 4)], encoding: .ascii),
-              s.allSatisfy(\.isHexDigit), let v = UInt32(s, radix: 16) else { throw fail("Invalid \\u escape") }
-        pos += 4
-        return v
-    }
+struct Parser {
+  typealias E = JSONParseError
+  static let esc: [UInt8: UInt8] = [34: 34, 92: 92, 47: 47, 98: 8, 102: 12, 110: 10, 114: 13, 116: 9]
+  struct F { var obj: Bool, arr: [JSONNode] = [], mem: [(key: String, value: JSONNode)] = [], key = "" }
+  let b: [UInt8]
+  var i = 0
+  var cur: UInt8? { i < b.count ? b[i] : nil }
+  func e(_ m: String, _ at: Int? = nil) -> E { .init(offset: at ?? i, message: m) }
+  mutating func ws() { while let c = cur, [32, 9, 10, 13].contains(c) { i += 1 } }
+  mutating func digs() throws(E) { guard let c = cur, (48...57).contains(c) else { throw e("N") }
+    while let c = cur, (48...57).contains(c) { i += 1 } }
+  mutating func doc() throws(E) -> JSONNode { if b.starts(with: [0xEF, 0xBB, 0xBF]) { i = 3 }
+    let v = try val()
+    ws()
+    if cur != nil { throw e("T") }
+    return v }
+  mutating func val() throws(E) -> JSONNode { var st: [F] = []
+    while true { ws()
+      guard let c = cur else { throw e("E") }
+      var done: JSONNode
+      switch c {
+      case 123, 91: let obj = c == 123
+        if st.count >= JSONParser.maxDepth { throw e("D") }
+        i += 1
+        ws()
+        guard let nx = cur else { throw e("E") }
+        if nx == (obj ? 125 : 93) { i += 1
+          done = obj ? .object([]) : .array([]) }
+        else { st.append(F(obj: obj, key: obj ? try key() : ""))
+          continue }
+      case 34: done = .string(try str())
+      case 116: done = try lit("true", .bool(true))
+      case 102: done = try lit("false", .bool(false))
+      case 110: done = try lit("null", .null)
+      case 45, 48...57: done = .number(try num())
+      default: throw e("U") }
+      loop: while !st.isEmpty { let k = st.count - 1, obj = st[k].obj
+        if obj { st[k].mem.append((st[k].key, done)) } else { st[k].arr.append(done) }
+        ws()
+        guard let nx = cur else { throw e("E") }
+        if nx == 44 { i += 1
+          if obj { ws()
+            st[k].key = try key() }
+          break loop }
+        guard nx == (obj ? 125 : 93) else { throw e("X") }
+        i += 1
+        let f = st.removeLast()
+        done = obj ? .object(f.mem) : .array(f.arr) }
+      if st.isEmpty { return done } } }
+  mutating func key() throws(E) -> String { guard cur == 34 else { throw e("K") }
+    let k = try str()
+    ws()
+    guard cur == 58 else { throw e(":") }
+    i += 1
+    return k }
+  mutating func lit(_ s: StaticString, _ n: JSONNode) throws(E) -> JSONNode { let at = i
+    for c in s.description.utf8 { guard cur == c else { throw e("L", cur != nil ? i : at) }
+      i += 1 }
+    return n }
+  mutating func num() throws(E) -> String { let s = i
+    if cur == 45 { i += 1 }
+    guard let c = cur, (48...57).contains(c) else { throw e("N") }
+    if c == 48 { i += 1 } else { try digs() }
+    if cur == 46 { i += 1
+      try digs() }
+    if cur == 101 || cur == 69 { i += 1
+      if cur == 43 || cur == 45 { i += 1 }
+      try digs() }
+    return String(decoding: b[s..<i], as: UTF8.self) }
+  mutating func str() throws(E) -> String { let s = i
+    i += 1
+    var buf: [UInt8] = []
+    while let c = cur {
+      if c == 34 { i += 1
+        guard let v = String(bytes: buf, encoding: .utf8) else { throw e("U8", s) }
+        return v }
+      if c == 92 { try escSeq(&buf) } else if c < 32 { throw e("C") } else { buf.append(c)
+        i += 1 } }
+    throw e("S", s) }
+  mutating func escSeq(_ buf: inout [UInt8]) throws(E) { let s = i
+    i += 1
+    guard let c = cur else { throw e("E") }
+    i += 1
+    if let m = Self.esc[c] { buf.append(m)
+      return }
+    guard c == 117 else { throw e("E", s) }
+    var u = try hex4()
+    if (0xD800...0xDBFF).contains(u) { guard i + 1 < b.count, b[i] == 92, b[i + 1] == 117 else { throw e("SR", s) }
+      i += 2
+      let lo = try hex4()
+      guard (0xDC00...0xDFFF).contains(lo) else { throw e("SR", s) }
+      u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+    } else if (0xDC00...0xDFFF).contains(u) { throw e("SR", s) }
+    buf.append(contentsOf: String(Unicode.Scalar(u)!).utf8) }
+  mutating func hex4() throws(E) -> UInt32 { guard i + 4 <= b.count, let s = String(bytes: b[i..<(i + 4)], encoding: .ascii), s.allSatisfy(\.isHexDigit), let v = UInt32(s, radix: 16) else { throw e("H") }
+    i += 4
+    return v }
 }
-
 struct JSONTreeItem: Identifiable, Sendable {
-    static let summaryLimit = 1000
-    let id: String
-    let key: String?
-    let index: Int?
-    let value: JSONNode
-    var label: String? { key ?? index.map { "[\($0)]" } }
-    var copyText: String { if case .string(let s) = value { s } else { value.prettyPrinted() } }
-    static func roots(for node: JSONNode) -> JSONChildren {
-        let root = JSONTreeItem(id: "", key: nil, index: nil, value: node)
-        return root.children ?? JSONChildren(storage: .single(root))
-    }
-    var children: JSONChildren? {
-        switch value {
-        case .object(let m) where !m.isEmpty: JSONChildren(storage: .members(m, idPrefix: id + "."))
-        case .array(let a) where !a.isEmpty: JSONChildren(storage: .items(a, idPrefix: id + "."))
-        default: nil
-        }
-    }
-    var summary: String {
-        switch value {
-        case .object(let m): m.isEmpty ? "{}" : "{\(m.count)}"
-        case .array(let a): a.isEmpty ? "[]" : "[\(a.count)]"
-        case .string(let s):
-            s.utf8.count > Self.summaryLimit && s.count > Self.summaryLimit
-                ? String(JSONNode.string(String(s.prefix(Self.summaryLimit))).prettyPrinted().dropLast()) + "…"
-                : value.prettyPrinted()
-        case .number(let raw): raw.count > Self.summaryLimit ? String(raw.prefix(Self.summaryLimit)) + "…" : raw
-        case .bool, .null: value.prettyPrinted()
-        }
-    }
+  static let summaryLimit = 1000
+  let id: String, key: String?, index: Int?, value: JSONNode
+  var label: String? { key ?? index.map { "[\($0)]" } }
+  var copyText: String { if case .string(let s) = value { s } else { value.prettyPrinted() } }
+  static func roots(for n: JSONNode) -> JSONKids { let r = Self(id: "", key: nil, index: nil, value: n)
+    return r.children ?? JSONKids(s: .one(r)) }
+  var children: JSONKids? { switch value { case .object(let m) where !m.isEmpty: JSONKids(s: .obj(m, id + ".")) case .array(let a) where !a.isEmpty: JSONKids(s: .arr(a, id + ".")) default: nil } }
+  var summary: String { let n = Self.summaryLimit
+    return switch value {
+    case .object(let m): m.isEmpty ? "{}" : "{\(m.count)}"
+    case .array(let a): a.isEmpty ? "[]" : "[\(a.count)]"
+    case .string(let s): s.utf8.count > n && s.count > n ? String(JSONNode.string(String(s.prefix(n))).prettyPrinted().dropLast()) + "…" : value.prettyPrinted()
+    case .number(let r): r.count > n ? String(r.prefix(n)) + "…" : r
+    case .bool, .null: value.prettyPrinted() } }
 }
-
-struct JSONChildren: RandomAccessCollection, Sendable {
-    enum Storage: Sendable {
-        case members([(key: String, value: JSONNode)], idPrefix: String), items([JSONNode], idPrefix: String), single(JSONTreeItem)
-    }
-    let storage: Storage
-    var startIndex: Int { 0 }
-    var endIndex: Int { switch storage { case .members(let m, _): m.count case .items(let a, _): a.count case .single: 1 } }
-    subscript(position: Int) -> JSONTreeItem {
-        switch storage {
-        case .members(let m, let p): return JSONTreeItem(id: p + "\(position)", key: m[position].key, index: nil, value: m[position].value)
-        case .items(let a, let p): return JSONTreeItem(id: p + "\(position)", key: nil, index: position, value: a[position])
-        case .single(let item):
-            precondition(position == 0, "index out of range")
-            return item
-        }
-    }
+struct JSONKids: RandomAccessCollection, Sendable {
+  enum S: Sendable { case obj([(key: String, value: JSONNode)], String), arr([JSONNode], String), one(JSONTreeItem) }
+  let s: S
+  var startIndex: Int { 0 }
+  var endIndex: Int { switch s { case .obj(let m, _): m.count case .arr(let a, _): a.count case .one: 1 } }
+  subscript(i: Int) -> JSONTreeItem {
+    switch s {
+    case .obj(let m, let p): .init(id: p + "\(i)", key: m[i].key, index: nil, value: m[i].value)
+    case .arr(let a, let p): .init(id: p + "\(i)", key: nil, index: i, value: a[i])
+    case .one(let x): x } }
 }
-
 struct JSONTreeView: View {
-    let roots: JSONChildren
-    var style = ViewerStyle()
-    var body: some View {
-        List(roots, children: \.children) { item in
-            let color: Color = switch item.value {
-            case .string: .green case .number: .blue case .bool: .orange case .null: .secondary case .object, .array: .primary
-            }
-            HStack(spacing: 4) {
-                if let label = item.label { Text(label + ":").foregroundStyle(.secondary) }
-                Text(item.summary).foregroundStyle(color).lineLimit(1)
-            }
-            .font(style.font)
-            .contextMenu {
-                Button(L10n.string("common.copyValue")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(item.copyText, forType: .string)
-                }
-            }
-        }
-        .listStyle(.inset)
-    }
+  let roots: JSONKids
+  var style = ViewerStyle()
+  var body: some View { List(roots, children: \.children) { it in
+      let c: Color = switch it.value { case .string: .green case .number: .blue case .bool: .orange case .null: .secondary case .object, .array: .primary }
+      hBox(4) { if let l = it.label { Text(l + ":").sec }
+        Text(it.summary).col(c).line1 }.font(style.font).contextMenu { lBtn("common.copyValue") { pbCopy(it.copyText) } } }.listStyle(.inset) }
 }

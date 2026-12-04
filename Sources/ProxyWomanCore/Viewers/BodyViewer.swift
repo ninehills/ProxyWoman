@@ -1,358 +1,160 @@
 import AppKit
-import Foundation
 import ImageIO
 import Localization
 import SwiftUI
-
-public struct ViewerStyle: Equatable, Sendable {
-    public var fontSize: Double
-    public var monospaced, wrapsLines, showsInvisibles: Bool
-    public init(fontSize: Double = 12, monospaced: Bool = true, wrapsLines: Bool = true, showsInvisibles: Bool = false) {
-        (self.fontSize, self.monospaced, self.wrapsLines, self.showsInvisibles) = (fontSize, monospaced, wrapsLines, showsInvisibles)
-    }
-    var font: Font { .system(size: fontSize, design: monospaced ? .monospaced : .default) }
-    var nsFont: NSFont { monospaced ? .monospacedSystemFont(ofSize: fontSize, weight: .regular) : .systemFont(ofSize: fontSize) }
+private func fmtBytes(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
+struct ViewerStyle: Equatable, Sendable {
+  var fontSize: Double = 12, monospaced = true, wrapsLines = true, showsInvisibles = false
+  var font: Font { .system(size: fontSize, design: monospaced ? .monospaced : .default) }
+  var nsFont: NSFont { monospaced ? .monospacedSystemFont(ofSize: fontSize, weight: .regular) : .systemFont(ofSize: fontSize) }
 }
-
 enum ViewerBodyMode: String, CaseIterable, Identifiable, Sendable {
-    case json, text, hex, image
-    var id: Self { self }
-    var title: String {
-        switch self {
-        case .json: L10n.string("bodyContent.jsonMode")
-        case .text: L10n.string("common.raw")
-        case .hex: L10n.string("bodyContent.hexMode")
-        case .image: L10n.string("bodyContent.image")
-        }
-    }
+  case json, text, hex, image
+  var id: Self { self }
+  var title: String { let k = switch self { case .json: "bodyContent.jsonMode" case .text: "common.raw" case .hex: "bodyContent.hexMode" case .image: "bodyContent.image" }
+    return L(k) }
 }
-
-struct PreviewImage: Sendable {
-    var cgImage: CGImage
-    var pixelWidth, pixelHeight: Int
-    func dimensionsDescription(localizer: Localizer = L10n.localizer) -> String {
-        localizer.format("imagePreview.pixelDimensions", arguments: [pixelWidth, pixelHeight])
-    }
-}
-
-struct BodyKey: Equatable, Sendable {
-    var count: Int
-    var contentType, contentEncoding: String?
-    var isTruncated, isCaptureTruncated: Bool
-}
-
+struct BodyKey: Equatable, Sendable { var count: Int, ct, enc: String?, tr, capTr: Bool }
 struct BodyContent: Sendable {
-    static let textLimit = 2 * 1024 * 1024, jsonLimit = 10 * 1024 * 1024, imageMaxPixelSize = 4096
-    var data: Data
-    var isTruncated = false, isTextTruncated = false
-    var decodeError, text: String?
-    var json: JSONNode?
-    var jsonRoots: JSONChildren?
-    var image: PreviewImage?
-    var modes: [ViewerBodyMode] { (json != nil ? [.json] : []) + [.text, .hex] + (image != nil ? [.image] : []) }
-    var defaultMode: ViewerBodyMode { image != nil ? .image : json != nil ? .json : text != nil ? .text : .hex }
-
-    static func truncationNotice(displayTruncated: Bool, captureTruncated: Bool, recordedBytes: Int, isEncoded: Bool, localizer: Localizer = L10n.localizer) -> String? {
-        if displayTruncated {
-            return localizer.format(isEncoded ? "bodyContent.encodedDisplayLimit" : "bodyContent.displayLimit", arguments: [BodyView.displayLimit / 1024 / 1024])
-        }
-        guard captureTruncated else { return nil }
-        return localizer.format(isEncoded ? "bodyContent.encodedCaptureLimit" : "bodyContent.captureLimit",
-                                arguments: [recordedBytes, ByteCountFormatter.string(fromByteCount: Int64(recordedBytes), countStyle: .file)])
-    }
-
-    static func make(data raw: Data, contentType: String?, contentEncoding: String?, isTruncated: Bool = false) -> BodyContent {
-        guard !Task.isCancelled else { return BodyContent(data: raw) }
-        guard !raw.isEmpty else { return BodyContent(data: raw, text: "") }
-        guard !isTruncated else {
-            var c = BodyContent(data: raw, isTruncated: true)
-            (c.text, c.isTextTruncated) = decodeText(raw, contentType: contentType)
-            return c
-        }
-        let dec = BodyDecoder.decode(raw, contentEncoding: contentEncoding)
-        var c = BodyContent(data: dec.data, decodeError: dec.error)
-        guard !Task.isCancelled else { return c }
-        if dec.data.count <= jsonLimit, let node = try? JSONParser.parse(dec.data) {
-            guard !Task.isCancelled else { return c }
-            c.jsonRoots = JSONTreeItem.roots(for: node)
-            if case .object = node { c.json = node } else if case .array = node { c.json = node }
-        }
-        guard !Task.isCancelled else { return c }
-        (c.text, c.isTextTruncated) = c.json.map { truncateUTF8($0.prettyPrinted()) } ?? decodeText(dec.data, contentType: contentType)
-        guard !Task.isCancelled else { return c }
-        c.image = previewImage(from: dec.data)
-        return c
-    }
-
-    private static func decodeText(_ data: Data, contentType: String?) -> (String?, Bool) {
-        guard data.count > textLimit else { return (TextDecoding.string(from: data, contentType: contentType), false) }
-        for b in 0..<4 { if let t = TextDecoding.string(from: data.prefix(textLimit - b), contentType: contentType) { return (t, true) } }
-        return (nil, false)
-    }
-
-    private static func truncateUTF8(_ text: String) -> (String, Bool) {
-        let u = text.utf8
-        guard u.count > textLimit else { return (text, false) }
-        var end = u.index(u.startIndex, offsetBy: textLimit)
-        while end > u.startIndex, UTF8.isContinuation(u[end]) { end = u.index(before: end) }
-        return (String(text[..<end]), true)
-    }
-
-    private static func previewImage(from data: Data) -> PreviewImage? {
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(src) > 0,
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let w = props[kCGImagePropertyPixelWidth] as? Int, let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
-        let opts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: min(imageMaxPixelSize, max(w, h)),
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary).map { PreviewImage(cgImage: $0, pixelWidth: w, pixelHeight: h) }
-    }
+  static let textLimit = 2 * 1024 * 1024, jsonLimit = 10 * 1024 * 1024, imageMaxPixelSize = 4096
+  var data: Data, isTruncated = false, isTextTruncated = false, decodeError: String? = nil, text: String? = nil, json: JSONNode? = nil, jsonRoots: JSONKids? = nil, image: (cg: CGImage, pixelWidth: Int, h: Int)? = nil
+  var modes: [ViewerBodyMode] { (json != nil ? [.json] : []) + [.text, .hex] + (image != nil ? [.image] : []) }
+  var defaultMode: ViewerBodyMode { image != nil ? .image : json != nil ? .json : text != nil ? .text : .hex }
+  static func truncationNotice(displayTruncated: Bool, captureTruncated: Bool, recordedBytes: Int, isEncoded: Bool, localizer: Localizer = l10n) -> String? {
+    if displayTruncated { return localizer.format(isEncoded ? "bodyContent.encodedDisplayLimit" : "bodyContent.displayLimit", arguments: [BodyView.displayLimit / 1024 / 1024]) }
+    return captureTruncated ? localizer.format(isEncoded ? "bodyContent.encodedCaptureLimit" : "bodyContent.captureLimit", arguments: [recordedBytes, fmtBytes(recordedBytes)]) : nil }
+  static func make(data raw: Data, contentType: String?, contentEncoding: String?, isTruncated: Bool = false) -> BodyContent {
+    guard !cancelled else { return Self(data: raw) }
+    guard !raw.isEmpty else { return Self(data: raw, text: "") }
+    if isTruncated { var c = Self(data: raw, isTruncated: true)
+      (c.text, c.isTextTruncated) = decText(raw, contentType)
+      return c }
+    let dec = BodyDecoder.decode(raw, contentEncoding: contentEncoding)
+    var c = Self(data: dec.data, decodeError: dec.error)
+    guard !cancelled else { return c }
+    if dec.data.count <= jsonLimit, let n = try? JSONParser.parse(dec.data) { guard !cancelled else { return c }
+      c.jsonRoots = JSONTreeItem.roots(for: n)
+      if case .object = n { c.json = n } else if case .array = n { c.json = n } }
+    guard !cancelled else { return c }
+    (c.text, c.isTextTruncated) = c.json.map { trimUTF8($0.prettyPrinted()) } ?? decText(dec.data, contentType)
+    if !cancelled { c.image = mkImage(dec.data) }
+    return c }
+  static func decText(_ d: Data, _ ct: String?) -> (String?, Bool) { guard d.count > textLimit else { return (TextDecoding.string(from: d, contentType: ct), false) }
+    for b in 0..<4 { if let t = TextDecoding.string(from: d.prefix(textLimit - b), contentType: ct) { return (t, true) } }
+    return (nil, false) }
+  static func trimUTF8(_ t: String) -> (String, Bool) { let u = t.utf8
+    guard u.count > textLimit else { return (t, false) }
+    var e = u.index(u.startIndex, offsetBy: textLimit)
+    while e > u.startIndex, UTF8.isContinuation(u[e]) { e = u.index(before: e) }
+    return (String(t[..<e]), true) }
+  static func mkImage(_ d: Data) -> (CGImage, Int, Int)? {
+    guard let s = CGImageSourceCreateWithData(d as CFData, nil), CGImageSourceGetCount(s) > 0, let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any],
+      let w = p[kCGImagePropertyPixelWidth] as? Int, let h = p[kCGImagePropertyPixelHeight] as? Int else { return nil }
+    let o: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: min(imageMaxPixelSize, max(w, h))]
+    return CGImageSourceCreateThumbnailAtIndex(s, 0, o as CFDictionary).map { ($0, w, h) } }
 }
-
-public struct PreparedBody: Sendable {
-    let content: BodyContent
-    let key: BodyKey
-    public var hasJSONTree: Bool { content.decodeError == nil && content.jsonRoots != nil }
-    public static func prepare(data: Data, contentType: String?, contentEncoding: String?, isTruncated: Bool = false, isCaptureTruncated: Bool = false) throws -> PreparedBody {
-        try Task.checkCancellation()
-        let content = BodyContent.make(data: data, contentType: contentType, contentEncoding: contentEncoding, isTruncated: isTruncated || isCaptureTruncated)
-        try Task.checkCancellation()
-        return PreparedBody(content: content, key: BodyKey(count: data.count, contentType: contentType, contentEncoding: contentEncoding,
-                                                           isTruncated: isTruncated, isCaptureTruncated: isCaptureTruncated))
-    }
+struct PreparedBody: Sendable {
+  let content: BodyContent, key: BodyKey
+  var hasJSONTree: Bool { content.decodeError == nil && content.jsonRoots != nil }
+  static func prepare(data: Data, contentType: String?, contentEncoding: String?, isTruncated: Bool = false, isCaptureTruncated: Bool = false) throws -> PreparedBody {
+    try Task.checkCancellation()
+    let c = BodyContent.make(data: data, contentType: contentType, contentEncoding: contentEncoding, isTruncated: isTruncated || isCaptureTruncated)
+    try Task.checkCancellation()
+    return Self(content: c, key: .init(count: data.count, ct: contentType, enc: contentEncoding, tr: isTruncated, capTr: isCaptureTruncated)) }
 }
-
-public struct BodyView: View, Equatable {
-    nonisolated public static let displayLimit = 100 * 1024 * 1024
-    private let data: Data
-    private let key: BodyKey
-    private let style: ViewerStyle
-    private let treeOnly: Bool
-    private let prepared: PreparedBody?
-    @State private var content: BodyContent?
-    @State private var mode: ViewerBodyMode = .text
-    @State private var generation = 0
-
-    public init(data: Data, contentType: String?, contentEncoding: String?, isTruncated: Bool = false,
-                isCaptureTruncated: Bool = false, style: ViewerStyle = .init(), treeOnly: Bool = false) {
-        (self.data, self.prepared, self.style, self.treeOnly) = (data, nil, style, treeOnly)
-        self.key = BodyKey(count: data.count, contentType: contentType, contentEncoding: contentEncoding, isTruncated: isTruncated, isCaptureTruncated: isCaptureTruncated)
-    }
-
-    public init(prepared: PreparedBody, style: ViewerStyle = .init(), treeOnly: Bool = false) {
-        (self.data, self.prepared, self.style, self.treeOnly, self.key) = (Data(), prepared, style, treeOnly, prepared.key)
-    }
-
-    nonisolated public static func == (lhs: BodyView, rhs: BodyView) -> Bool { lhs.key == rhs.key && lhs.style == rhs.style && lhs.treeOnly == rhs.treeOnly }
-
-    public var body: some View {
-        Group {
-            if key.count == 0 { placeholder(L10n.string("common.empty")) }
-            else if let c = prepared?.content ?? content {
-                VStack(spacing: 0) {
-                    if let t = BodyContent.truncationNotice(displayTruncated: key.isTruncated, captureTruncated: key.isCaptureTruncated,
-                                                            recordedBytes: key.count, isEncoded: key.contentEncoding != nil) { notice(t) }
-                    if let e = c.decodeError { notice(e) }
-                    if !treeOnly {
-                        HStack {
-                            Picker(L10n.string("bodyView.mode"), selection: $mode) { ForEach(c.modes) { Text($0.title).tag($0) } }
-                                .pickerStyle(.segmented).labelsHidden().fixedSize()
-                            Spacer()
-                            Text(ByteCountFormatter.string(fromByteCount: Int64(c.data.count), countStyle: .file)).font(.callout).foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        Divider()
-                    }
-                    modeView(c).id(generation).frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            } else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-        }
-        .task(id: key) {
-            content = nil
-            if let prepared {
-                mode = prepared.content.defaultMode
-                return
-            }
-            guard key.count > 0 else { return }
-            let d = data, k = key
-            let w = Task.detached(priority: .userInitiated) {
-                try? PreparedBody.prepare(data: d, contentType: k.contentType, contentEncoding: k.contentEncoding,
-                                          isTruncated: k.isTruncated, isCaptureTruncated: k.isCaptureTruncated).content
-            }
-            guard let res = await withTaskCancellationHandler(operation: { await w.value }, onCancel: { w.cancel() }), !Task.isCancelled else { return }
-            (mode, content) = (res.defaultMode, res)
-            generation &+= 1
-        }
-    }
-
-    @ViewBuilder private func modeView(_ c: BodyContent) -> some View {
-        switch treeOnly ? .json : mode {
-        case .json:
-            if let roots = c.jsonRoots { JSONTreeView(roots: roots, style: style) } else { placeholder(L10n.string("bodyView.invalidJSON")) }
-        case .text:
-            if let t = c.text { RawTextView(text: t, isTruncated: c.isTextTruncated, style: style) } else { placeholder(L10n.string("bodyView.undecodableText")) }
-        case .hex: HexView(data: c.data, style: style)
-        case .image:
-            if let img = c.image {
-                VStack(spacing: 6) {
-                    Image(decorative: img.cgImage, scale: 1).resizable().aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: CGFloat(img.cgImage.width), maxHeight: CGFloat(img.cgImage.height))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Text(img.dimensionsDescription()).font(.callout).foregroundStyle(.secondary)
-                }
-                .padding(8)
-            }
-        }
-    }
-
-    @ViewBuilder private func notice(_ text: String) -> some View {
-        Label(text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 4)
-        Divider()
-    }
-    private func placeholder(_ text: String) -> some View { Text(text).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
+struct BodyView: View, Equatable {
+  nonisolated static let displayLimit = 100 * 1024 * 1024
+  let data: Data, key: BodyKey, style: ViewerStyle, treeOnly: Bool, prepared: PreparedBody?
+  @State var ui = (c: BodyContent?.none, mode: ViewerBodyMode.text, gen: 0)
+  init(data: Data, contentType: String?, contentEncoding: String?, isTruncated: Bool = false, isCaptureTruncated: Bool = false, style: ViewerStyle = .init(), treeOnly: Bool = false) {
+    (self.data, prepared, self.style, self.treeOnly, key) = (data, nil, style, treeOnly, .init(count: data.count, ct: contentType, enc: contentEncoding, tr: isTruncated, capTr: isCaptureTruncated)) }
+  init(prepared: PreparedBody, style: ViewerStyle = .init(), treeOnly: Bool = false) { (data, self.prepared, self.style, self.treeOnly, key) = (Data(), prepared, style, treeOnly, prepared.key) }
+  nonisolated static func == (l: Self, r: Self) -> Bool { l.key == r.key && l.style == r.style && l.treeOnly == r.treeOnly }
+  var body: some View { Group { if key.count == 0 { lTxt("common.empty").sec.fill }
+      else if let c = prepared?.content ?? ui.c { vBox {
+          if let t = BodyContent.truncationNotice(displayTruncated: key.tr, captureTruncated: key.capTr, recordedBytes: key.count, isEncoded: key.enc != nil) { notice(t) }
+          if let e = c.decodeError { notice(e) }
+          if !treeOnly { HStack { pick("bodyView.mode", $ui.mode, c.modes.map { ($0, $0.title) }, hide: true).pSeg.fix
+              sp
+              Text(fmtBytes(c.data.count)).fCall.sec }.pad(8, 4)
+            div }
+          modeView(c).id(ui.gen).fill }
+      } else { ProgressView().fill }
+    }.task(id: key) { ui.c = nil
+      if let prepared { ui.mode = prepared.content.defaultMode
+        return }
+      guard key.count > 0 else { return }
+      let d = data, k = key
+      guard let res = await bgCancel({ try? PreparedBody.prepare(data: d, contentType: k.ct, contentEncoding: k.enc, isTruncated: k.tr, isCaptureTruncated: k.capTr).content }), !cancelled else { return }
+      (ui.mode, ui.c) = (res.defaultMode, res)
+      ui.gen &+= 1 } }
+  @ViewBuilder func modeView(_ c: BodyContent) -> some View {
+    switch treeOnly ? .json : ui.mode {
+    case .json: if let r = c.jsonRoots { JSONTreeView(roots: r, style: style) } else { lTxt("bodyView.invalidJSON").sec.fill }
+    case .text: if let t = c.text { RawTextView(text: t, isTruncated: c.isTextTruncated, style: style) } else { lTxt("bodyView.undecodableText").sec.fill }
+    case .hex: HexView(data: c.data, style: style)
+    case .image: if let im = c.image { vBox(6) { Image(decorative: im.cg, scale: 1).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: CG(im.cg.width), maxHeight: CG(im.cg.height)).fill
+        lTxt("imagePreview.pixelDimensions", im.pixelWidth, im.h).fCall.sec }.pad(8) } } }
+  @ViewBuilder func notice(_ t: String) -> some View { Label(t, systemImage: Sym.warn).col(.orange).wide.pad(8, 4)
+    div }
 }
-
-public struct HexView: View {
-    private let data: Data
-    private let style: ViewerStyle
-    @State private var dump: String?
-    public init(data: Data, style: ViewerStyle = .init()) { (self.data, self.style) = (data, style) }
-    public var body: some View {
-        Group {
-            if let dump { RawTextView(text: dump, wrapsLines: false, style: style) }
-            else { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
-        }
-        .task(id: data.count) {
-            let d = data
-            let formatted = await Task.detached(priority: .userInitiated) { HexDump.format(d) }.value
-            if !Task.isCancelled { dump = formatted }
-        }
-    }
+struct HexView: View {
+  let data: Data
+  var style = ViewerStyle()
+  @State var dump: String?
+  var body: some View { var st = style
+    st.wrapsLines = false
+    return Group { if let dump { RawTextView(text: dump, style: st) } else { ProgressView().fill } }.task(id: data.count) { let d = data, f = await bgTask { HexDump.format(d) }
+      if !cancelled { dump = f } } }
 }
-
-public struct RawTextView: View {
-    private let text: String
-    private let isTruncated: Bool
-    private let style: ViewerStyle
-    public init(text: String, isTruncated: Bool = false, wrapsLines: Bool? = nil, style: ViewerStyle = .init()) {
-        (self.text, self.isTruncated) = (text, isTruncated)
-        var s = style
-        if let wrapsLines { s.wrapsLines = wrapsLines }
-        self.style = s
-    }
-    public var body: some View {
-        VStack(spacing: 0) {
-            if isTruncated {
-                Text(L10n.string("rawTextView.textTruncated")).font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 8).padding(.vertical, 4)
-                Divider()
-            }
-            MonospacedTextView(text: text, style: style)
-        }
-    }
+struct RawTextView: View {
+  let text: String
+  var isTruncated = false, style = ViewerStyle()
+  var body: some View { vBox { if isTruncated { lTxt("rawTextView.textTruncated").fCall.sec.wide.pad(8, 4)
+        div }
+      MonoTextView(text: text, style: style) } }
 }
-
-private struct MonospacedTextView: NSViewRepresentable {
-    let text: String
-    let style: ViewerStyle
-    final class Coordinator {
-        var text: String?
-        var style: ViewerStyle?
-    }
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSScrollView(), tv = NSTextView(usingTextLayoutManager: false)
-        (scroll.hasVerticalScroller, scroll.autohidesScrollers, scroll.documentView) = (true, true, tv)
-        (tv.isVerticallyResizable, tv.autoresizingMask, tv.isEditable, tv.isSelectable, tv.isRichText) = (true, [.width], false, true, false)
-        (tv.usesFindBar, tv.isIncrementalSearchingEnabled, tv.textColor, tv.backgroundColor, tv.textContainerInset) = (true, true, .textColor, .textBackgroundColor, NSSize(width: 4, height: 4))
-        applyStyle(to: tv, in: scroll)
-        tv.string = text
-        (context.coordinator.text, context.coordinator.style) = (text, style)
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let tv = scroll.documentView as? NSTextView else { return }
-        if context.coordinator.style != style {
-            applyStyle(to: tv, in: scroll)
-            context.coordinator.style = style
-        }
-        if context.coordinator.text != text {
-            (tv.string, context.coordinator.text) = (text, text)
-            tv.scroll(.zero)
-        }
-    }
-
-    private func applyStyle(to tv: NSTextView, in scroll: NSScrollView) {
-        tv.font = style.nsFont
-        tv.layoutManager?.showsInvisibleCharacters = style.showsInvisibles
-        (scroll.hasHorizontalScroller, tv.isHorizontallyResizable) = (!style.wrapsLines, !style.wrapsLines)
-        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        tv.textContainer?.widthTracksTextView = style.wrapsLines
-        tv.textContainer?.containerSize = NSSize(width: style.wrapsLines ? max(scroll.contentSize.width, 1) : .greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-        if style.wrapsLines, scroll.contentSize.width > 0 { tv.setFrameSize(NSSize(width: scroll.contentSize.width, height: tv.frame.height)) }
-    }
+struct MonoTextView: NSViewRepresentable {
+  let text: String, style: ViewerStyle
+  final class C { var t: String?, s: ViewerStyle? }
+  func makeCoordinator() -> C { C() }
+  func makeNSView(context c: Context) -> NSScrollView { let sc = NSScrollView(), tv = NSTextView(usingTextLayoutManager: false)
+    (sc.hasVerticalScroller, sc.autohidesScrollers, sc.documentView) = (true, true, tv)
+    (tv.isVerticallyResizable, tv.autoresizingMask, tv.isEditable, tv.isSelectable, tv.isRichText) = (true, [.width], false, true, false)
+    (tv.usesFindBar, tv.isIncrementalSearchingEnabled, tv.textColor, tv.backgroundColor, tv.textContainerInset) = (true, true, .textColor, .textBackgroundColor, NSSize(width: 4, height: 4))
+    apply(tv, sc)
+    (tv.string, c.coordinator.t, c.coordinator.s) = (text, text, style)
+    return sc }
+  func updateNSView(_ sc: NSScrollView, context c: Context) { guard let tv = sc.documentView as? NSTextView else { return }
+    let co = c.coordinator
+    if co.s != style { apply(tv, sc)
+      co.s = style }
+    if co.t != text { (tv.string, co.t) = (text, text)
+      tv.scroll(.zero) } }
+  func apply(_ tv: NSTextView, _ sc: NSScrollView) { let w = style.wrapsLines, big = CG.greatestFiniteMagnitude
+    (tv.font, sc.hasHorizontalScroller, tv.isHorizontallyResizable, tv.maxSize) = (style.nsFont, !w, !w, NSSize(width: big, height: big))
+    tv.layoutManager?.showsInvisibleCharacters = style.showsInvisibles
+    tv.textContainer?.widthTracksTextView = w
+    tv.textContainer?.containerSize = NSSize(width: w ? max(sc.contentSize.width, 1) : big, height: big)
+    if w, sc.contentSize.width > 0 { tv.setFrameSize(NSSize(width: sc.contentSize.width, height: tv.frame.height)) } }
 }
-
 public enum WebSocketPreparedStatus: String, Sendable { case available, invalid, incomplete, truncated, opaque }
 public enum WebSocketPayloadDisplayMode: String, CaseIterable, Sendable { case text, hex, json }
-
 public struct WebSocketPreparedPayload: Sendable, Equatable {
-    public let bytes: Data
-    public let text: String?
-    public let json: JSONNode?
-    public let status: WebSocketPreparedStatus
-    public let displayTruncated: Bool
-
-    public static func prepare(snapshot: WebSocketPayloadSnapshot, event: WebSocketEventMetadata, kind: WebSocketPayloadKind = .application, attemptBinaryUTF8: Bool) async -> Self {
-        let w = Task.detached(priority: .userInitiated) {
-            let bytes = Data(snapshot.bytes.prefix(262_144))
-            let displayTruncated = snapshot.offset != 0 || snapshot.totalRetainedBytes > bytes.count
-            let truncated = snapshot.truncated || event.integrity == .captureTruncated || displayTruncated
-            let incomplete = event.completedAt == nil || event.captureAbandoned || !snapshot.complete
-                || [.incompleteTransport, .partialPaused, .observationStopped].contains(event.integrity)
-            let opaque = event.kind == .opaqueFrame || event.integrity == .opaque
-            var status: WebSocketPreparedStatus = opaque ? .opaque
-                : event.integrity == .invalid || (kind == .application && event.utf8 == .invalid) ? .invalid
-                : incomplete ? .incomplete : truncated ? .truncated : .available
-            var text: String?
-            if (kind == .wirePayload && attemptBinaryUTF8) || (!opaque && kind == .application && (event.kind == .text || attemptBinaryUTF8)) {
-                text = String(data: bytes, encoding: .utf8)
-                if text == nil, truncated || incomplete {
-                    for dropped in 1...min(3, bytes.count) {
-                        let tail = bytes.suffix(dropped)
-                        guard let first = tail.first, (0xC2...0xF4).contains(first), tail.dropFirst().allSatisfy({ (0x80...0xBF).contains($0) }) else { continue }
-                        if dropped < (first < 0xE0 ? 2 : first < 0xF0 ? 3 : 4), let valid = String(data: bytes.dropLast(dropped), encoding: .utf8) {
-                            text = valid
-                            break
-                        }
-                    }
-                }
-                if text == nil, !truncated, !incomplete { status = .invalid }
-            }
-            let eligible = kind == .application && event.kind == .text && event.utf8 == .valid
-                && event.integrity == .transportComplete && !incomplete && !truncated && !event.lowerBound
-                && snapshot.offset == 0 && event.decodedBytes == UInt64(bytes.count) && text != nil && !Task.isCancelled
-            return Self(bytes: bytes, text: text, json: eligible ? try? JSONParser.parse(bytes) : nil, status: status, displayTruncated: displayTruncated)
-        }
-        return await withTaskCancellationHandler { await w.value } onCancel: { w.cancel() }
-    }
-}
-
-public struct WebSocketPayloadView: View {
-    private let prepared: WebSocketPreparedPayload
-    private let mode: WebSocketPayloadDisplayMode
-    public init(prepared: WebSocketPreparedPayload, mode: WebSocketPayloadDisplayMode) { (self.prepared, self.mode) = (prepared, mode) }
-    public var body: some View {
-        switch mode {
-        case .text:
-            if let t = prepared.text { RawTextView(text: t, isTruncated: prepared.displayTruncated) } else { Text(L10n.string("webSocket.noText")) }
-        case .hex: HexView(data: prepared.bytes).id(prepared.bytes)
-        case .json:
-            if let j = prepared.json { JSONTreeView(roots: JSONTreeItem.roots(for: j)) } else { Text(L10n.string("webSocket.noJSON")) }
-        }
-    }
+  let bytes: Data, text: String?, json: JSONNode?, status: WebSocketPreparedStatus, displayTruncated: Bool
+  static func prepare(snapshot sn: WebSocketPayloadSnapshot, event ev: WebSocketEventMetadata, kind: WebSocketPayloadKind = .application, attemptBinaryUTF8: Bool) async -> Self {
+    await bgCancel { let bs = Data(sn.bytes.prefix(262_144)), dTr = sn.offset != 0 || sn.totalRetainedBytes > bs.count, int = ev.integrity
+      let tr = sn.truncated || int == .captureTruncated || dTr, opq = ev.kind == .opaqueFrame || int == .opaque
+      let inc = ev.completedAt == nil || ev.captureAbandoned || !sn.complete || [.incompleteTransport, .partialPaused, .observationStopped].contains(int)
+      var st: WebSocketPreparedStatus = opq ? .opaque : int == .invalid || (kind == .application && ev.utf8 == .invalid) ? .invalid : inc ? .incomplete : tr ? .truncated : .available
+      var txt: String?
+      if (kind == .wirePayload && attemptBinaryUTF8) || (!opq && kind == .application && (ev.kind == .text || attemptBinaryUTF8)) { txt = String(data: bs, encoding: .utf8)
+        if txt == nil, tr || inc { for d in 1...min(3, bs.count) { let tail = bs.suffix(d)
+            guard let f = tail.first, (0xC2...0xF4).contains(f), tail.dropFirst().allSatisfy({ (0x80...0xBF).contains($0) }) else { continue }
+            if d < (f < 0xE0 ? 2 : f < 0xF0 ? 3 : 4), let v = String(data: bs.dropLast(d), encoding: .utf8) { txt = v
+              break } } }
+        if txt == nil, !tr, !inc { st = .invalid } }
+      let ok = kind == .application && ev.kind == .text && ev.utf8 == .valid && int == .transportComplete && !inc && !tr && !ev.lowerBound && sn.offset == 0 && ev.decodedBytes == UInt64(bs.count) && txt != nil && !cancelled
+      return Self(bytes: bs, text: txt, json: ok ? try? JSONParser.parse(bs) : nil, status: st, displayTruncated: dTr) } }
 }
