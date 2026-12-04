@@ -72,8 +72,8 @@ $locs</array>
 <key>CFBundleIdentifier</key><string>dev.pwapp.mac</string><key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleName</key><string>$N</string><key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key>
-<string>0.1.4</string>
-<key>CFBundleVersion</key><string>5</string><key>LSMinimumSystemVersion</key><string>14.0</string><key>NSHighResolutionCapable</key><true/>
+<string>0.1.5</string>
+<key>CFBundleVersion</key><string>6</string><key>LSMinimumSystemVersion</key><string>14.0</string><key>NSHighResolutionCapable</key><true/>
 <key>UTExportedTypeDeclarations</key><array><dict><key>UTTypeIdentifier</key><string>com.proxywoman.rules.action-card</string><key>UTTypeDescription</key><string>Rule action card</string><key>UTTypeConformsTo</key><array><string>public.data</string></array></dict></array>
 </dict></plist>
 PLIST
