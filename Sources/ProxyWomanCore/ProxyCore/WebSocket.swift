@@ -4,1075 +4,886 @@ import Darwin
 import Foundation
 import NIOCore
 import NIOHTTP1
-import os
 
-struct WebSocketCompressionParameters: Sendable, Equatable { var windowBits = 15, noContextTakeover = false }
-struct WebSocketCompression: Sendable, Equatable {
-    var client = WebSocketCompressionParameters(), server = WebSocketCompressionParameters()
-    func parameters(for direction: WebSocketDirection) -> WebSocketCompressionParameters { direction == .clientToServer ? client : server }
+typealias WSD = WebSocketDirection
+typealias WSTok = WebSocketSessionToken
+typealias WSB = WebSocketMemoryBudget
+typealias WSL = WebSocketLimits
+typealias WSTs = WebSocketCaptureStamp
+typealias WSDg = WebSocketDiagnostic
+typealias WSM = WebSocketEventMetadata
+typealias WSA = WebSocketPayloadAccumulator
+typealias WSEnd = WebSocketTransportEnd
+struct WSCompressionParams: Sendable, Equatable { var windowBits = 15, noContextTakeover = false }
+struct WSCompression: Sendable, Equatable {
+  var client = WSCompressionParams(), server = WSCompressionParams()
+  func params(_ d: WSD) -> WSCompressionParams { d == .clientToServer ? client : server }
 }
-enum WebSocketObservationMode: Sendable, Equatable { case messages(WebSocketCompression?), opaqueFrames, disabled }
-struct WebSocketObservationClock: Sendable {
-    let wallNow: @Sendable () -> Date, monotonicNow: @Sendable () -> UInt64
-    static let live = Self(wallNow: { Date() }, monotonicNow: { DispatchTime.now().uptimeNanoseconds })
+enum WSMode: Sendable, Equatable { case messages(WSCompression?), opaqueFrames, disabled }
+struct WSClock: Sendable {
+  let wallNow: @Sendable () -> Date, monotonicNow: @Sendable () -> UInt64
+  static let live = Self(wallNow: { Date() }, monotonicNow: { DispatchTime.now().uptimeNanoseconds })
 }
-
-enum WebSocketExtensionParser {
-    enum ParseError: Error { case invalidSyntax }
-    typealias Offer = (name: String, params: [(name: String, value: String?)])
-    static func parse(_ fields: [String]) throws -> [Offer] {
-        var result: [Offer] = []
-        for field in fields {
-            let bytes = Array(field.utf8)
-            var i = 0
-            func ows() { while i < bytes.count && (bytes[i] == 32 || bytes[i] == 9) { i += 1 } }
-            func take(_ b: UInt8) -> Bool {
-                guard i < bytes.count, bytes[i] == b else { return false }
-                i += 1
-                return true
-            }
-            func token() throws -> String {
-                let s = i
-                while i < bytes.count && isTokenByte(bytes[i]) { i += 1 }
-                guard i > s else { throw ParseError.invalidSyntax }
-                return String(decoding: bytes[s..<i], as: UTF8.self)
-            }
-            func value() throws -> String {
-                guard take(34) else { return try token() }
-                var out: [UInt8] = []
-                while i < bytes.count {
-                    if take(34) {
-                        guard !out.isEmpty, out.allSatisfy(isTokenByte) else { throw ParseError.invalidSyntax }
-                        return String(decoding: out, as: UTF8.self)
-                    }
-                    let esc = take(92)
-                    guard i < bytes.count else { throw ParseError.invalidSyntax }
-                    let b = bytes[i]
-                    i += 1
-                    guard esc ? (b == 9 || (b >= 32 && b != 127)) : (b == 9 || b == 32 || b == 33 || (b >= 35 && b != 92 && b != 127)) else { throw ParseError.invalidSyntax }
-                    out.append(b)
-                }
-                throw ParseError.invalidSyntax
-            }
-            ows()
-            guard i < bytes.count else { throw ParseError.invalidSyntax }
-            while true {
-                let name = try token()
-                var params: [(String, String?)] = []
-                ows()
-                while take(59) {
-                    ows()
-                    let p = try token()
-                    ows()
-                    var v: String?
-                    if take(61) {
-                        ows()
-                        v = try value()
-                        ows()
-                    }
-                    params.append((p, v))
-                }
-                result.append((name, params))
-                if i == bytes.count { break }
-                guard take(44) else { throw ParseError.invalidSyntax }
-                ows()
-                guard i < bytes.count else { throw ParseError.invalidSyntax }
-            }
-        }
-        return result
-    }
-    static func isTokenByte(_ b: UInt8) -> Bool {
-        (48...57).contains(b) || (65...90).contains(b) || (97...122).contains(b) || [33, 35, 36, 37, 38, 39, 42, 43, 45, 46, 94, 95, 96, 124, 126].contains(b)
-    }
-}
-
-struct WebSocketHandshakeAssessment: Sendable, Equatable {
-    let handshake: WebSocketHandshake, mode: WebSocketObservationMode
-    static func evaluate(request: HTTPRequestHead, response: HTTPResponseHead) -> Self {
-        let offeredExt = request.headers["Sec-WebSocket-Extensions"], selectedExt = response.headers["Sec-WebSocket-Extensions"]
-        let protos = tokenList(request.headers["Sec-WebSocket-Protocol"]), selProtos = tokenList(response.headers["Sec-WebSocket-Protocol"])
-        var handshake = WebSocketHandshake(
-            requestMethod: request.method.rawValue, version: "HTTP/\(request.version.major).\(request.version.minor)",
-            requestHeaders: request.headers.fields, responseHeaders: response.headers.fields, responseStatus: Int(response.status.code),
-            offeredProtocols: protos ?? [], selectedProtocol: selProtos?.first, offeredExtensions: offeredExt, selectedExtensions: selectedExt, requestURI: request.uri)
-        func finish(_ status: WebSocketHandshakeStatus, _ mode: WebSocketObservationMode, _ code: String? = nil) -> Self {
-            (handshake.assessment, handshake.diagnostics) = (status, code.map { [WebSocketDiagnostic(code: $0)] } ?? [])
-            return Self(handshake: handshake, mode: mode)
-        }
-        guard request.method == .GET, request.version == .http1_1, response.version == .http1_1,
-              let host = single(request.headers, "Host"), !host.isEmpty, single(request.headers, "Sec-WebSocket-Version") == "13",
-              let key = single(request.headers, "Sec-WebSocket-Key"), Data(base64Encoded: key)?.count == 16,
-              hasToken(request.headers, "Connection", "upgrade"), hasToken(request.headers, "Upgrade", "websocket"),
-              response.status.code == 101, hasToken(response.headers, "Connection", "upgrade"), hasToken(response.headers, "Upgrade", "websocket")
-        else { return finish(.invalid, .disabled, "invalidHandshake") }
-        let expected = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
-        guard single(response.headers, "Sec-WebSocket-Accept") == expected, let protos, Set(protos).count == protos.count,
-              let selProtos, selProtos.count <= 1, response.headers["Sec-WebSocket-Protocol"].count <= 1, selProtos.allSatisfy(protos.contains)
-        else { return finish(.invalid, .disabled, "invalidAcceptOrProtocol") }
-        guard let offered = try? WebSocketExtensionParser.parse(offeredExt), let selected = try? WebSocketExtensionParser.parse(selectedExt)
-        else { return finish(.negotiationUnverified, .disabled, "invalidExtensionGrammar") }
-        if selected.isEmpty { return finish(.verified, .messages(nil)) }
-        var compression: WebSocketCompression?
-        for sel in selected {
-            let candidates = offered.filter { $0.name == sel.name }
-            guard !candidates.isEmpty else { return finish(.negotiationUnverified, .disabled, "unofferedExtension") }
-            if sel.name == "permessage-deflate" {
-                guard compression == nil, let resp = DeflateParameters(sel, response: true),
-                      candidates.contains(where: { DeflateParameters($0, response: false).map(resp.matches) == true })
-                else { return finish(.negotiationUnverified, .disabled, "invalidDeflateNegotiation") }
-                compression = resp.compression
-            }
-        }
-        guard selected.count == 1, selected[0].name == "permessage-deflate" else { return finish(.opaqueExtension, .opaqueFrames, "opaqueExtension") }
-        return finish(.verified, .messages(compression))
-    }
-    private static let ows = CharacterSet(charactersIn: " \t")
-    private static func single(_ headers: HTTPHeaders, _ name: String) -> String? {
-        let v = headers[name]
-        return v.count == 1 ? v[0].trimmingCharacters(in: ows) : nil
-    }
-    private static func tokenList(_ fields: [String]) -> [String]? {
-        var out: [String] = []
-        for field in fields {
-            for part in field.split(separator: ",", omittingEmptySubsequences: false) {
-                let t = part.trimmingCharacters(in: ows)
-                guard !t.isEmpty, t.utf8.allSatisfy(WebSocketExtensionParser.isTokenByte) else { return nil }
-                out.append(t)
-            }
-        }
-        return out
-    }
-    private static func hasToken(_ headers: HTTPHeaders, _ name: String, _ token: String) -> Bool { tokenList(headers[name])?.contains { $0.lowercased() == token } == true }
-    private struct DeflateParameters {
-        var serverNo = false, clientNo = false, hasClientWindow = false, serverWindow: Int?, clientWindow: Int?
-        init?(_ offer: WebSocketExtensionParser.Offer, response: Bool) {
-            var seen: Set<String> = []
-            for (name, value) in offer.params {
-                guard seen.insert(name).inserted else { return nil }
-                switch name {
-                case "server_no_context_takeover":
-                    guard value == nil else { return nil }
-                    serverNo = true
-                case "client_no_context_takeover":
-                    guard value == nil else { return nil }
-                    clientNo = true
-                case "server_max_window_bits", "client_max_window_bits":
-                    let isClient = name == "client_max_window_bits"
-                    if isClient { hasClientWindow = true }
-                    if let value {
-                        guard let bits = Int(value), (8...15).contains(bits), String(bits) == value else { return nil }
-                        if isClient { clientWindow = bits } else { serverWindow = bits }
-                    } else if response || !isClient { return nil }
-                default: return nil
-                }
-            }
-        }
-        func matches(_ offer: Self) -> Bool {
-            (!offer.serverNo || serverNo) && (offer.serverWindow.map { b in serverWindow.map { $0 <= b } ?? false } ?? true) && (!hasClientWindow || offer.hasClientWindow)
-        }
-        var compression: WebSocketCompression {
-            .init(client: .init(windowBits: clientWindow ?? 15, noContextTakeover: clientNo), server: .init(windowBits: serverWindow ?? 15, noContextTakeover: serverNo))
-        }
-    }
-}
-
-struct WebSocketUTF8Validator {
-    private var remaining = 0, lower: UInt8 = 0x80, upper: UInt8 = 0xBF, valid = true
-    mutating func feed(_ bytes: Data) -> Bool {
-        for b in bytes {
-            guard valid else { return false }
-            if remaining > 0 {
-                guard b >= lower && b <= upper else {
-                    valid = false
-                    return false
-                }
-                (remaining, lower, upper) = (remaining - 1, 0x80, 0xBF)
-            } else {
-                switch b {
-                case 0...0x7F: break
-                case 0xC2...0xDF: remaining = 1
-                case 0xE0: (remaining, lower) = (2, 0xA0)
-                case 0xE1...0xEC, 0xEE...0xEF: remaining = 2
-                case 0xED: (remaining, upper) = (2, 0x9F)
-                case 0xF0: (remaining, lower) = (3, 0x90)
-                case 0xF1...0xF3: remaining = 3
-                case 0xF4: (remaining, upper) = (3, 0x8F)
-                default: valid = false
-                }
-            }
-        }
-        return valid
-    }
-    func finish() -> Bool { valid && remaining == 0 }
-}
-
-struct WebSocketPendingHandshake: ~Copyable {
-    private let request: HTTPRequestHead, requestCharge: WebSocketReservation, budget: WebSocketMemoryBudget
-    private var response: HTTPResponseHead?, responseCharge: WebSocketReservation?
-    init?(request: HTTPRequestHead, budget: WebSocketMemoryBudget) {
-        guard request.headers.contains(name: "upgrade"),
-              let charge = Self.reserve(request: request, response: nil, budget: budget, staging: false) else { return nil }
-        self.init(request: request, budget: budget, charge: charge)
-    }
-    private init(request: HTTPRequestHead, budget: WebSocketMemoryBudget, charge: consuming WebSocketReservation) {
-        self.request = request
-        self.response = nil
-        self.requestCharge = charge
-        self.responseCharge = nil
-        self.budget = budget
-    }
-    mutating func captureResponse(_ response: HTTPResponseHead) {
-        guard self.response == nil, response.status == .switchingProtocols,
-              let charge = Self.reserve(request: nil, response: response, budget: budget, staging: false) else { return }
-        responseCharge = consume charge
-        self.response = response
-    }
-    consuming func begin(flowID: Int, coordinator: WebSocketCaptureCoordinator, eventLoop: EventLoop) -> ObservationHandle? {
-        response.flatMap { coordinator.begin(flowID: flowID, request: request, response: $0, eventLoop: eventLoop) }
-    }
-    static func reserve(request: HTTPRequestHead?, response: HTTPResponseHead?, budget: WebSocketMemoryBudget, staging: Bool) -> WebSocketReservation? {
-        var bytes = 0, fields = 0, neg = 0
-        func scan(_ headers: HTTPHeaders) {
-            for (k, v) in headers {
-                (fields, bytes) = (fields + 1, bytes + k.utf8.count + v.utf8.count)
-                let l = k.lowercased()
-                if l == "sec-websocket-extensions" || l == "sec-websocket-protocol" { neg += v.utf8.count }
-            }
-        }
-        if let request {
-            bytes += request.uri.utf8.count + request.method.rawValue.utf8.count + 32
-            scan(request.headers)
-        }
-        if let response {
-            bytes += 32
-            scan(response.headers)
-        }
-        return staging
-            ? budget.reserveHandshakeMetadata(headCount: 2, headerFieldCount: fields, scalarStringCount: neg * 8 + 16, containerCount: neg * 4 + 8, utf8Bytes: bytes * 4 + 4096)
-            : budget.reserveHandshakeMetadata(headCount: 1, headerFieldCount: fields, scalarStringCount: 4, containerCount: 2, utf8Bytes: bytes)
-    }
-}
-
-enum WebSocketWorkDecision: Sendable, Equatable { case allowed, stopSession, stopDirection }
-
-final class WebSocketWorkLimiter: Sendable {
-    let limits: WebSocketLimits
-    private let budget: WebSocketMemoryBudget, now: @Sendable () -> UInt64, state: OSAllocatedUnfairLock<State>
-    private struct Bucket: Sendable {
-        let rate: Int
-        var tokens: Int, last: UInt64, rem: UInt64 = 0
-        init(_ rate: Int, _ t: UInt64) { (self.rate, self.tokens, self.last) = (max(0, rate), max(0, rate), t) }
-        mutating func refill(_ t: UInt64) {
-            guard t > last else { return }
-            let dt = t - last
-            last = t
-            if dt >= 1_000_000_000 {
-                (tokens, rem) = (rate, 0)
-                return
-            }
-            let q = UInt64(1_000_000_000).dividingFullWidth(UInt64(rate).multipliedFullWidth(by: dt)), total = q.remainder + rem
-            let added = Int(q.quotient + total / 1_000_000_000)
-            rem = total % 1_000_000_000
-            if added >= rate - tokens { (tokens, rem) = (rate, 0) } else { tokens += added }
-        }
-    }
-    private final class Entry: @unchecked Sendable {
-        let metadata: WebSocketReservation
-        var frames: Bucket, expanded: Bucket, native: Bucket
-        init(_ r: consuming WebSocketReservation, _ limits: WebSocketLimits, _ t: UInt64) {
-            self.metadata = r
-            (frames, expanded, native) = (Bucket(limits.sessionFramesPerSecond, t), Bucket(limits.sessionExpandedPerSecond, t), Bucket(limits.sessionNativePerSecond, t))
-        }
-    }
-    private struct State: Sendable { var entries: [UUID: Entry] = [:], expanded: Bucket, native: Bucket }
-    init(limits: WebSocketLimits, budget: WebSocketMemoryBudget, now: @escaping @Sendable () -> UInt64) {
-        (self.limits, self.budget, self.now) = (limits, budget, now)
-        let t = now()
-        state = .init(initialState: State(expanded: Bucket(limits.storeExpandedPerSecond, t), native: Bucket(limits.storeNativePerSecond, t)))
-    }
-    func admit(session: UUID, frames: Int, expandedBytes: Int, nativeOperations: Int) -> WebSocketWorkDecision {
-        guard frames >= 0, expandedBytes >= 0, nativeOperations >= 0 else { return .stopSession }
-        let t = now()
-        let candidate: Entry? = if state.withLock({ $0.entries[session] == nil }), let res = budget.reserve(category: .metadata, bytes: 512) { Entry(res, limits, t) } else { nil }
-        return withExtendedLifetime(candidate) {
-            state.withLock { s in
-                if s.entries[session] == nil {
-                    guard s.entries.count < max(0, limits.observingSessions), let candidate else { return .stopSession }
-                    s.entries[session] = candidate
-                }
-                let e = s.entries[session]!
-                e.frames.refill(t)
-                e.expanded.refill(t)
-                e.native.refill(t)
-                s.expanded.refill(t)
-                s.native.refill(t)
-                guard frames <= e.frames.tokens else { return .stopSession }
-                guard expandedBytes <= e.expanded.tokens, expandedBytes <= s.expanded.tokens,
-                      nativeOperations <= e.native.tokens, nativeOperations <= s.native.tokens else { return .stopDirection }
-                (e.frames.tokens, e.expanded.tokens, e.native.tokens) = (e.frames.tokens - frames, e.expanded.tokens - expandedBytes, e.native.tokens - nativeOperations)
-                (s.expanded.tokens, s.native.tokens) = (s.expanded.tokens - expandedBytes, s.native.tokens - nativeOperations)
-                return .allowed
-            }
-        }
-    }
-    func remove(session: UUID) { withExtendedLifetime(state.withLock { $0.entries.removeValue(forKey: session) }) {} }
-}
-
-enum WebSocketInflateStatus: Sendable, Equatable { case needsInput, yield, messageComplete, opaqueCompression, stopped(WebSocketDiagnostic) }
-
-final class WebSocketInflater {
-    enum InitializationError: Error { case nativeMemory, workLimit, nativeFailure }
-    private final class AllocBox {
-        let reservation: WebSocketReservation
-        init(_ r: consuming WebSocketReservation) { reservation = r }
-    }
-    private final class Allocator {
-        let budget: WebSocketMemoryBudget
-        var blocks: [UnsafeMutableRawPointer: AllocBox] = [:]
-        init(_ b: WebSocketMemoryBudget) { budget = b }
-        func allocate(_ n: Int) -> UnsafeMutableRawPointer? {
-            guard let res = budget.reserve(category: .native, bytes: n), let ptr = malloc(n) else { return nil }
-            blocks[ptr] = AllocBox(res)
-            return ptr
-        }
-        func release(_ ptr: UnsafeMutableRawPointer, _ n: Int) {
-            let box = blocks.removeValue(forKey: ptr)
-            precondition(box != nil && box!.reservation.bytes == n)
-            free(ptr)
-            withExtendedLifetime(box) {}
-        }
-    }
-    private let parameters: WebSocketCompressionParameters, budget: WebSocketMemoryBudget, limiter: WebSocketWorkLimiter, sessionID: UUID, allocator: Allocator
-    private var native: OpaquePointer?, terminal: WebSocketInflateStatus?
-    private var recovery = false, finishing = false, feeding = false, tailOffset = 0, messageExpanded = 0
-    private static let tail = Data([0, 0, 255, 255])
-    init(parameters: WebSocketCompressionParameters, budget: WebSocketMemoryBudget, limiter: WebSocketWorkLimiter, sessionID: UUID) throws {
-        (self.parameters, self.budget, self.limiter, self.sessionID, self.allocator) = (parameters, budget, limiter, sessionID, Allocator(budget))
-        guard (8...15).contains(parameters.windowBits) else {
-            terminal = .opaqueCompression
-            return
-        }
-        guard limiter.admit(session: sessionID, frames: 0, expandedBytes: 0, nativeOperations: 1) == .allowed else { throw InitializationError.workLimit }
-        var result: Int32 = Z_OK
-        native = pwws_create(
-            Int32(parameters.windowBits), Unmanaged.passUnretained(allocator).toOpaque(),
-            { ctx, count in ctx.flatMap { count >= 0 ? Unmanaged<Allocator>.fromOpaque($0).takeUnretainedValue().allocate(count) : nil } },
-            { ctx, ptr, count in if let ctx, let ptr { Unmanaged<Allocator>.fromOpaque(ctx).takeUnretainedValue().release(ptr, count) } }, &result)
-        if native == nil {
-            if result == Z_MEM_ERROR { throw InitializationError.nativeMemory }
-            if result == Z_STREAM_ERROR || result == Z_VERSION_ERROR { terminal = .opaqueCompression } else { throw InitializationError.nativeFailure }
-        }
-    }
-    func feed(_ input: Data, final: Bool, scratch: UnsafeMutableRawBufferPointer?, emit: (Data) -> Void) -> (consumed: Int, produced: Int, status: WebSocketInflateStatus) {
-        var consumed = 0, produced = 0, ops = 0, inWork = 0
-        func res(_ s: WebSocketInflateStatus) -> (Int, Int, WebSocketInflateStatus) { (consumed, produced, s) }
-        func charge(_ n: Int) -> Bool { limiter.admit(session: sessionID, frames: 0, expandedBytes: 0, nativeOperations: n) == .allowed }
-        if let terminal { return res(terminal) }
-        guard !feeding else { return res(stop("inflateReentered")) }
-        feeding = true
-        defer { feeding = false }
-        let limits = limiter.limits
-        guard limits.quantumBytes > 0, limits.quantumNativeOperations > 0, limits.messageExpandedBytes >= 0 else { return res(stop("invalidInflateLimits")) }
-        guard !finishing || input.isEmpty else { return res(stop("inflateInputAfterFinal")) }
-        while true {
-            if let terminal { return res(terminal) }
-            guard let native else { return res(stop("inflateClosed")) }
-            if recovery {
-                guard limits.quantumNativeOperations >= 4 else { return res(stop("invalidRecoveryQuantum")) }
-                guard ops <= limits.quantumNativeOperations - 4 else { return res(.yield) }
-                guard charge(4) else { return res(stop("inflateWorkLimit")) }
-                ops += 4
-                guard let base = scratch?.baseAddress else { return res(stop("inflateClosed")) }
-                var count = 0
-                let ptr = base.assumingMemoryBound(to: UInt8.self)
-                guard pwws_get_dictionary(native, ptr, scratch!.count, &count) == Z_OK, pwws_reset(native) == Z_OK,
-                      pwws_set_dictionary(native, ptr, count) == Z_OK else { return res(stop("inflateRecoveryFailed")) }
-                recovery = false
-            }
-            if consumed == input.count, final, !finishing { (finishing, tailOffset) = (true, 0) }
-            if finishing && tailOffset == Self.tail.count {
-                guard pwws_at_block_boundary(native) != 0 else { return res(stop("inflateIncompleteFinal")) }
-                if parameters.noContextTakeover {
-                    guard ops < limits.quantumNativeOperations else { return res(.yield) }
-                    guard charge(1) else { return res(stop("inflateWorkLimit")) }
-                    ops += 1
-                    guard pwws_reset(native) == Z_OK else { return res(stop("inflateResetFailed")) }
-                }
-                (finishing, tailOffset, messageExpanded) = (false, 0, 0)
-                return res(.messageComplete)
-            }
-            guard inWork < limits.quantumBytes, produced < limits.quantumBytes, ops < limits.quantumNativeOperations else { return res(.yield) }
-            let src = finishing ? Self.tail : input, off = finishing ? tailOffset : consumed
-            let count = min(src.count - off, limits.quantumBytes - inWork)
-            let cap = min(32_768, limits.quantumBytes - produced, messageExpanded < limits.messageExpandedBytes ? limits.messageExpandedBytes - messageExpanded : 1)
-            guard let reservation = budget.reserve(category: .working, bytes: cap), let ptr = malloc(cap) else { return res(stop("inflateWorkingMemory")) }
-            var output = Data(bytesNoCopy: ptr, count: cap, deallocator: .free), read = 0, written = 0
-            guard charge(1) else { return res(stop("inflateWorkLimit")) }
-            ops += 1
-            let status = src.withUnsafeBytes { s in
-                output.withUnsafeMutableBytes { d in
-                    pwws_inflate(native, s.baseAddress?.advanced(by: off).assumingMemoryBound(to: UInt8.self), count, &read,
-                                 d.baseAddress!.assumingMemoryBound(to: UInt8.self), cap, &written)
-                }
-            }
-            inWork += read
-            if finishing { tailOffset += read } else { consumed += read }
-            produced += written
-            guard written <= limits.messageExpandedBytes - messageExpanded else { return res(stop("inflateExpandedLimit")) }
-            guard limiter.admit(session: sessionID, frames: 0, expandedBytes: written, nativeOperations: 0) == .allowed else { return res(stop("inflateWorkLimit")) }
-            messageExpanded += written
-            guard status == Z_OK || status == Z_STREAM_END || status == Z_BUF_ERROR else {
-                return res(stop(status == Z_MEM_ERROR ? "inflateNativeMemory" : "inflateInvalidData"))
-            }
-            output.count = written
-            if written > 0 { emit(output) }
-            withExtendedLifetime(reservation) {}
-            if let terminal { return res(terminal) }
-            if status == Z_STREAM_END {
-                recovery = true
-                continue
-            }
-            if read == 0 && written == 0 { return finishing ? res(stop("inflateIncompleteFinal")) : res(.needsInput) }
-        }
-    }
-    private func destroyNative() {
-        if let native {
-            pwws_destroy(native)
-            self.native = nil
-        }
-    }
-    @discardableResult private func stop(_ code: String) -> WebSocketInflateStatus {
-        let s = WebSocketInflateStatus.stopped(WebSocketDiagnostic(code: code))
-        terminal = s
-        destroyNative()
-        return s
-    }
-    func close() {
-        if terminal == nil { terminal = .stopped(WebSocketDiagnostic(code: "inflateClosed")) }
-        destroyNative()
-    }
-    deinit { destroyNative() }
-}
-
-final class WebSocketRecordingController: Sendable {
-    private struct Weak: @unchecked Sendable { weak var value: ObservationHandle? }
-    private let state = OSAllocatedUnfairLock(initialState: (revision: UInt64(0), handles: [UUID: Weak]()))
-    private let store: FlowStore
-    init(store: FlowStore) { self.store = store }
-    func setEnabled(_ enabled: Bool, revision: UInt64) {
-        guard state.withLock({ s -> Bool in
-            guard revision > s.revision else { return false }
-            s.revision = revision
-            return true
-        }) else { return }
-        store.setWebSocketRecording(enabled: enabled, revision: revision)
-        let handles = state.withLock { Array($0.handles.values) }, epoch = store.webSocketRecordingState().epoch
-        handles.forEach { $0.value?.recordingChanged(epoch: epoch) }
-    }
-    func register(_ handle: ObservationHandle) {
-        state.withLock { $0.handles[handle.token.sessionID] = Weak(value: handle) }
-        handle.recordingChanged(epoch: store.webSocketRecordingState().epoch)
-    }
-    func unregister(_ token: WebSocketSessionToken) { _ = state.withLock { $0.handles.removeValue(forKey: token.sessionID) } }
-}
-
-final class ObservationHandle: Sendable {
-    final class Chunk: Sendable {
-        let bytes: Data, payload: WebSocketReservation, metadata: WebSocketReservation
-        let stamp: WebSocketCaptureStamp, direction: WebSocketDirection, observedAt: Date, monotonic: UInt64
-        init(bytes: Data, payload: consuming WebSocketReservation, metadata: consuming WebSocketReservation,
-             stamp: WebSocketCaptureStamp, direction: WebSocketDirection, observedAt: Date, monotonic: UInt64) {
-            (self.bytes, self.stamp, self.direction, self.observedAt, self.monotonic) = (bytes, stamp, direction, observedAt, monotonic)
-            self.payload = payload
-            self.metadata = metadata
-        }
-    }
-    enum Input: Sendable { case chunk(Chunk), eof(WebSocketTransportEnd), recordingChanged }
-    private struct State: Sendable {
-        var active: Bool, cancelled = false, bytes = 0, clientEnded = false, serverEnded = false, pendingEnds: [WebSocketTransportEnd] = []
-    }
-    let token: WebSocketSessionToken, stream: AsyncStream<Input>?
-    private let continuation: AsyncStream<Input>.Continuation?, store: FlowStore, limit: Int
-    private let state: OSAllocatedUnfairLock<State>, charge: WebSocketReservation, envelope: WebSocketReservation?
-    private let clock: WebSocketObservationClock, opaque: Bool
-    init(token: WebSocketSessionToken, store: FlowStore, observed: Bool, charge: consuming WebSocketReservation,
-         envelope: consuming WebSocketReservation?, clock: WebSocketObservationClock, opaque: Bool) {
-        (self.token, self.store, self.clock, self.opaque, self.limit) = (token, store, clock, opaque, max(0, store.webSocketLimits.sessionMailboxBytes))
-        self.charge = charge
-        self.envelope = envelope
-        self.state = .init(initialState: State(active: observed))
-        if observed {
-            let (s, c) = AsyncStream<Input>.makeStream(bufferingPolicy: .unbounded)
-            (stream, continuation) = (s, c)
-        } else { (stream, continuation) = (nil, nil) }
-    }
-    var isCancelled: Bool { state.withLock { $0.cancelled } }
-    func offer(_ buffer: ByteBuffer, direction: WebSocketDirection) {
-        let count = buffer.readableBytes
-        guard count > 0 else { return }
-        let d: (ended: Bool, queueable: Bool, overflow: Bool) = state.withLock { s in
-            if direction == .clientToServer ? s.clientEnded : s.serverEnded { return (true, false, false) }
-            guard s.active, !s.cancelled else { return (false, false, false) }
-            guard UInt32(exactly: count) != nil, count <= limit - s.bytes else {
-                s.cancelled = true
-                return (false, false, true)
-            }
-            s.bytes += count
-            return (false, true, false)
-        }
-        guard !d.ended else { return }
-        store.recordWebSocketState(.observedBytes(direction: direction, wire: UInt64(count), application: 0, lowerBound: opaque || !d.queueable), token: token)
-        if d.overflow { return cancel() }
-        guard d.queueable else { return }
-        guard let meta = store.webSocketBudget.reserve(category: .metadata, bytes: 512),
-              let payload = store.webSocketBudget.reserve(category: .mailbox, bytes: count),
-              let stamp = store.webSocketCaptureStamp(token: token) else {
-            state.withLock { $0.bytes -= count }
-            return cancel()
-        }
-        let chunk = Chunk(bytes: Data(buffer.readableBytesView), payload: payload, metadata: meta,
-                          stamp: stamp, direction: direction, observedAt: clock.wallNow(), monotonic: clock.monotonicNow())
-        if case .terminated = continuation?.yield(.chunk(chunk)) { state.withLock { $0.bytes -= count } }
-    }
-    func finishChunk(bytes: Int) { state.withLock { $0.bytes = max(0, $0.bytes - bytes) } }
-    func markEndDelivered(_ direction: WebSocketDirection) { state.withLock { $0.pendingEnds.removeAll { $0.direction == direction } } }
-    func recordingChanged(epoch: UInt64) { _ = continuation?.yield(.recordingChanged) }
-    func transportEnded(direction: WebSocketDirection) {
-        let end = WebSocketTransportEnd(direction: direction, at: clock.wallNow(), monotonic: clock.monotonicNow())
-        let mode: (recorded: Bool, active: Bool) = state.withLock { s in
-            if direction == .clientToServer {
-                guard !s.clientEnded else { return (false, false) }
-                s.clientEnded = true
-            } else {
-                guard !s.serverEnded else { return (false, false) }
-                s.serverEnded = true
-            }
-            if s.active { s.pendingEnds.append(end) }
-            return (true, s.active)
-        }
-        guard mode.recorded else { return }
-        if mode.active { continuation?.yield(.eof(end)) } else { store.endWebSocket(token: token, transport: end) }
-    }
-    func cancel() {
-        let markLower = state.withLock { s -> Bool in
-            s.cancelled = true
-            return !(s.clientEnded && s.serverEnded && s.pendingEnds.isEmpty)
-        }
-        continuation?.finish()
-        guard markLower else { return }
-        for dir in [WebSocketDirection.clientToServer, .serverToClient] {
-            store.recordWebSocketState(.observedBytes(direction: dir, wire: 0, application: 0, lowerBound: true), token: token)
-        }
-    }
-    func relayFailed() {
-        for dir in [WebSocketDirection.clientToServer, .serverToClient] {
-            store.recordWebSocketState(.capture(direction: dir, state: .contentStoppedUntilReconnect,
-                                                diagnostic: dir == .clientToServer ? WebSocketDiagnostic(code: "relayNotAttached") : nil), token: token)
-            transportEnded(direction: dir)
-        }
-        cancel()
-    }
-    func joined() {
-        let remaining = state.withLock { s -> [WebSocketTransportEnd] in
-            s.active = false
-            defer { s.pendingEnds.removeAll() }
-            return s.pendingEnds
-        }
-        continuation?.finish()
-        remaining.forEach { store.endWebSocket(token: token, transport: $0) }
-    }
-}
-
-actor WebSocketObservation {
-    private final class Message {
-        var metadata: WebSocketEventMetadata
-        let stamp: WebSocketCaptureStamp
-        var capturing: Bool, isData: Bool, final = false, compressed = false
-        var application: WebSocketPayloadAccumulator?, wire: WebSocketPayloadAccumulator?
-        var utf8 = WebSocketUTF8Validator(), closeUTF8 = WebSocketUTF8Validator(), closeCount = 0, code: UInt16 = 0
-        var charge: WebSocketReservation?
-        init(metadata: WebSocketEventMetadata, stamp: WebSocketCaptureStamp, capturing: Bool, isData: Bool, charge: consuming WebSocketReservation?) {
-            (self.metadata, self.stamp, self.capturing, self.isData) = (metadata, stamp, capturing, isData)
-            self.charge = charge
-        }
-    }
-    private final class Direction {
-        let value: WebSocketDirection
-        var header: [UInt8] = [], mask: [UInt8] = []
-        var firstByte: UInt8 = 0, firstStamp: WebSocketCaptureStamp?, firstOrder: WebSocketOrder?, firstAt = Date()
-        var firstMono: UInt64 = 0, remaining: UInt64 = 0, messageBytes: UInt64 = 0
-        var inPayload = false, activeMessage = false, messageCompressed = false, stopped = false, ended = false
-        var maskOffset = 0, messageFrames = 0
-        var inflater: WebSocketInflater?, data: Message?, current: Message?
-        init(_ value: WebSocketDirection) { self.value = value }
-        func resetFrame() {
-            header.removeAll(keepingCapacity: true)
-            mask.removeAll(keepingCapacity: true)
-            firstStamp = nil
-        }
-        func closeState() {
-            stopped = true
-            resetFrame()
-            (remaining, inPayload, activeMessage, current, data) = (0, false, false, nil, nil)
-            inflater?.close()
-            inflater = nil
-        }
-        var uniqueMessages: [Message] {
-            if let data, let current, data === current { return [data] }
-            return [data, current].compactMap { $0 }
-        }
-    }
-    private final class Scratch {
-        let ptr: UnsafeMutableRawPointer, reservation: WebSocketReservation
-        init?(reservation: consuming WebSocketReservation) {
-            guard reservation.category == .working, reservation.bytes == 32_768, let ptr = malloc(32_768) else { return nil }
-            self.ptr = ptr
-            self.reservation = reservation
-        }
-        var buffer: UnsafeMutableRawBufferPointer { UnsafeMutableRawBufferPointer(start: ptr, count: 32_768) }
-        deinit { free(ptr) }
-    }
-    private let token: WebSocketSessionToken, store: FlowStore, mode: WebSocketObservationMode, handle: ObservationHandle
-    private let limiter: WebSocketWorkLimiter, limits: WebSocketLimits
-    private var scratch: Scratch?, nextID: UInt64 = 0
-    private let client = Direction(.clientToServer), server = Direction(.serverToClient)
-    private func side(_ d: WebSocketDirection) -> Direction { d == .clientToServer ? client : server }
-    init(token: WebSocketSessionToken, store: FlowStore, assessment: WebSocketHandshakeAssessment, handle: ObservationHandle, limiter: WebSocketWorkLimiter) {
-        (self.token, self.store, self.mode, self.handle, self.limiter) = (token, store, assessment.mode, handle, limiter)
-        var l = store.webSocketLimits
-        (l.quantumBytes, l.quantumFrames) = (min(l.quantumBytes, 32_768), min(l.quantumFrames, 64))
-        limits = l
-    }
-    func drain() async {
-        if let res = store.takeWebSocketScratchReservation(token: token) { scratch = Scratch(reservation: res) }
-        if scratch == nil { handle.cancel() }
-        if case .messages(let compression?) = mode, scratch != nil {
-            for dir in [client, server] {
-                do { dir.inflater = try WebSocketInflater(parameters: compression.parameters(for: dir.value), budget: store.webSocketBudget, limiter: limiter, sessionID: token.sessionID) }
-                catch { stop(dir, code: "inflateInitialization") }
-            }
-        }
-        if let stream = handle.stream {
-            for await input in stream {
-                refreshEpoch()
-                if handle.isCancelled || store.webSocketSummary(token: token) == nil { break }
-                switch input {
-                case .chunk(let chunk):
-                    await process(chunk)
-                    handle.finishChunk(bytes: chunk.bytes.count)
-                case .eof(let end): transportEnded(end)
-                case .recordingChanged: break
-                }
-                if handle.isCancelled || (client.ended && server.ended) { break }
-            }
-        }
-        if !client.ended { stop(client, code: "observationStopped") }
-        if !server.ended { stop(server, code: "observationStopped") }
-        handle.cancel()
-        scratch = nil
-    }
-    private func process(_ chunk: ObservationHandle.Chunk) async {
-        let dir = side(chunk.direction)
-        guard !dir.stopped, !handle.isCancelled else { return }
-        guard limits.quantumBytes > 0, limits.quantumFrames > 0 else { return stop(dir, code: "invalidParserQuantum") }
-        let bytes = chunk.bytes
-        var cursor = 0
-        while cursor < bytes.count && !dir.stopped && !handle.isCancelled {
-            refreshEpoch()
-            guard let payloadCharge = store.webSocketBudget.reserve(category: .working, bytes: 65_536),
-                  let eventCharge = store.webSocketBudget.reserve(category: .metadata, bytes: 132_096) else { return stop(dir, code: "observationWorkingMemory") }
-            var consumed = 0, frames = 0
-            let byteBudget = min(bytes.count - cursor, limits.quantumBytes)
-            while !dir.stopped && !handle.isCancelled && consumed < byteBudget && frames < limits.quantumFrames {
-                if dir.inPayload {
-                    let count = Int(min(dir.remaining, UInt64(min(32_768, byteBudget - consumed))))
-                    let start = bytes.index(bytes.startIndex, offsetBy: cursor + consumed)
-                    var part = Data(bytes[start..<bytes.index(start, offsetBy: count)])
-                    if !dir.mask.isEmpty {
-                        for idx in part.indices {
-                            part[idx] ^= dir.mask[dir.maskOffset]
-                            dir.maskOffset = (dir.maskOffset + 1) & 3
-                        }
-                    }
-                    (consumed, dir.remaining) = (consumed + count, dir.remaining - UInt64(count))
-                    await handlePayload(part, dir: dir, at: chunk.observedAt, mono: chunk.monotonic)
-                    guard !dir.stopped && !handle.isCancelled else { break }
-                    if dir.remaining == 0 {
-                        (dir.inPayload, frames) = (false, frames + 1)
-                        await handleFrameEnd(dir: dir, at: chunk.observedAt, mono: chunk.monotonic)
-                        dir.resetFrame()
-                    }
-                    continue
-                }
-                let byte = bytes[bytes.index(bytes.startIndex, offsetBy: cursor + consumed)]
-                if dir.header.isEmpty {
-                    guard let offset = UInt32(exactly: cursor + consumed) else {
-                        failParse(dir, code: "orderOffsetOverflow")
-                        break
-                    }
-                    (dir.firstByte, dir.firstStamp, dir.firstOrder, dir.firstAt, dir.firstMono) = (
-                        byte, chunk.stamp, WebSocketOrder(ingressSequence: chunk.stamp.ingressSequence, offset: offset), chunk.observedAt, chunk.monotonic)
-                    dir.header.append(byte)
-                    consumed += 1
-                    handleHeaderStart(dir: dir, at: chunk.observedAt, mono: chunk.monotonic)
-                    continue
-                }
-                dir.header.append(byte)
-                consumed += 1
-                guard dir.header.count >= 2 else { continue }
-                let lenCode = dir.header[1] & 0x7F, ext = lenCode == 126 ? 2 : (lenCode == 127 ? 8 : 0), masked = dir.header[1] & 0x80 != 0
-                guard dir.header.count == 2 + ext + (masked ? 4 : 0) else { continue }
-                guard validateAndStartFrame(dir: dir, extended: ext, masked: masked, at: chunk.observedAt, mono: chunk.monotonic) else { break }
-                if dir.remaining == 0 {
-                    frames += 1
-                    await handleFrameEnd(dir: dir, at: chunk.observedAt, mono: chunk.monotonic)
-                    dir.resetFrame()
-                } else { dir.inPayload = true }
-            }
-            if consumed > 0, let msg = dir.current { (msg.metadata.lastObservedAt, msg.metadata.monotonicEnd) = (chunk.observedAt, chunk.monotonic) }
-            payloadCharge.release()
-            eventCharge.release()
-            cursor += consumed
-            if dir.stopped || consumed == 0 { break }
-            await Task.yield()
-        }
-    }
-    private func handleHeaderStart(dir: Direction, at: Date, mono: UInt64) {
-        let opcode = dir.firstByte & 15
-        if mode != .opaqueFrames && opcode == 0, let active = dir.data {
-            dir.current = active
-            (active.metadata.lastObservedAt, active.metadata.monotonicEnd) = (at, mono)
-            return
-        }
-        guard let stamp = dir.firstStamp, let order = dir.firstOrder else { return }
-        guard nextID < .max else { return stop(dir, code: "eventIDExhausted") }
-        nextID += 1
-        let kind: WebSocketEventKind = mode == .opaqueFrames ? .opaqueFrame : ([1: .text, 2: .binary, 8: .close, 9: .ping, 10: .pong][Int(opcode)] ?? .diagnostic)
-        var metadata = WebSocketEventMetadata(id: nextID, order: order, direction: dir.value, kind: kind)
-        (metadata.opcode, metadata.firstObservedAt, metadata.lastObservedAt, metadata.monotonicStart, metadata.monotonicEnd) = (
-            opcode, dir.firstAt, dir.firstAt, dir.firstMono, dir.firstMono)
-        if mode == .opaqueFrames { (metadata.integrity, metadata.lowerBound) = (.opaque, true) }
-        let rec = store.webSocketRecordingState()
-        let capState = store.webSocketSummary(token: token).map { dir.value == .clientToServer ? $0.clientToServer.capture : $0.serverToClient.capture }
-        var capturing = stamp.enabled && rec.enabled && rec.epoch == stamp.epoch && capState != .opaquePausedUntilReconnect
-        let descLimit = max(0, min(64, store.webSocketLimits.fragmentDescriptors))
-        guard let charge = store.webSocketBudget.reserve(category: .metadata, bytes: 1152 + (capturing ? 64 * descLimit : 0)) else { return stop(dir, code: "eventMetadataLimit") }
-        if capturing {
-            let result = store.publishWebSocket(.init(metadata: metadata, stamp: stamp), token: token, captureEpoch: stamp.epoch)
-            capturing = result == .accepted
-            if result == .captureBudgetExhausted { return stop(dir, code: "eventAdmissionLimit") }
-        } else { store.recordWebSocketState(.droppedEvents(direction: dir.value, count: 1), token: token) }
-        dir.current = Message(metadata: metadata, stamp: stamp, capturing: capturing, isData: mode != .opaqueFrames && (opcode == 1 || opcode == 2), charge: charge)
-    }
-    private func validateAndStartFrame(dir: Direction, extended: Int, masked: Bool, at: Date, mono: UInt64) -> Bool {
-        guard masked == (dir.value == .clientToServer) else { return failParse(dir, code: "invalidMask") }
-        var length = UInt64(dir.header[1] & 0x7F)
-        if extended > 0 {
-            if extended == 8 && dir.header[2] & 0x80 != 0 { return failParse(dir, code: "invalidLengthHighBit") }
-            length = dir.header[2..<(2 + extended)].reduce(0) { ($0 << 8) | UInt64($1) }
-            if (extended == 2 && length < 126) || (extended == 8 && length < 65_536) { return failParse(dir, code: "nonMinimalLength") }
-        }
-        let opcode = dir.header[0] & 0x0F, fin = dir.header[0] & 0x80 != 0, rsv = (dir.header[0] >> 4) & 7
-        let wireLimit = UInt64(max(0, limits.messageWireBytes))
-        var messageStart = false, messageEnd = false, compressed = false
-        guard length <= wireLimit else { return failParse(dir, code: "messageWireLimit") }
-        if case .messages(let compression) = mode {
-            guard [UInt8(0), 1, 2, 8, 9, 10].contains(opcode) else { return failParse(dir, code: "invalidOpcode") }
-            guard rsv & 3 == 0, rsv & 4 == 0 || (compression != nil && (opcode == 1 || opcode == 2)) else { return failParse(dir, code: "invalidRSV") }
-            if opcode >= 8 { guard fin, length <= 125 else { return failParse(dir, code: "invalidControlFrame") } }
-            else {
-                if opcode == 0 { guard dir.activeMessage else { return failParse(dir, code: "unexpectedContinuation") } }
-                else {
-                    guard !dir.activeMessage else { return failParse(dir, code: "overlappingDataMessage") }
-                    (messageStart, dir.messageBytes, dir.messageFrames, dir.messageCompressed) = (true, 0, 0, rsv & 4 != 0)
-                }
-                guard dir.messageFrames < max(0, limits.messageFrames), length <= wireLimit - dir.messageBytes else { return failParse(dir, code: "messageLimit") }
-                (dir.messageFrames, dir.messageBytes) = (dir.messageFrames + 1, dir.messageBytes + length)
-                (compressed, messageEnd, dir.activeMessage) = (dir.messageCompressed, fin, !fin)
-            }
-        }
-        switch limiter.admit(session: token.sessionID, frames: 1, expandedBytes: 0, nativeOperations: 0) {
-        case .allowed: break
-        case .stopSession:
-            handle.cancel()
-            return false
-        case .stopDirection:
-            stop(dir, code: "frameWorkLimit")
-            return false
-        }
-        guard let message = dir.current else {
-            stop(dir, code: "missingFrameStart")
-            return false
-        }
-        (message.metadata.lastObservedAt, message.metadata.monotonicEnd) = (at, mono)
-        if messageStart { dir.data = message }
-        message.metadata.fragmentCount += 1
-        let limit = max(0, min(64, store.webSocketLimits.fragmentDescriptors))
-        if message.capturing && message.metadata.fragments.count < limit {
-            message.metadata.fragments.append(.init(opcode: opcode, fin: fin, rsv: rsv, masked: masked, length: length, observedAt: dir.firstAt))
-        } else if message.metadata.fragmentCount > UInt64(limit) { message.metadata.descriptorTruncated = true }
-        (message.metadata.compressed, message.compressed, message.final) = (compressed, compressed, mode == .opaqueFrames || opcode >= 8 || messageEnd)
-        (dir.remaining, dir.mask, dir.maskOffset) = (length, masked ? Array(dir.header.suffix(4)) : [], 0)
+enum WSExtParser {
+  enum ParseError: Error { case invalidSyntax }
+  typealias Offer = (name: String, params: [(name: String, value: String?)])
+  static func parse(_ fields: [String]) throws -> [Offer] {
+    var out: [Offer] = []
+    for f in fields {
+      let bs = Array(f.utf8)
+      var i = 0
+      func ows() { while i < bs.count && (bs[i] == 32 || bs[i] == 9) { i += 1 } }
+      func eat(_ b: UInt8) -> Bool {
+        guard i < bs.count, bs[i] == b else { return false }
+        i += 1
+        ows()
         return true
-    }
-    private func handlePayload(_ bytes: Data, dir: Direction, at: Date, mono: UInt64) async {
-        guard let message = dir.current else { return }
-        (message.metadata.lastObservedAt, message.metadata.monotonicEnd) = (at, mono)
-        message.metadata.wirePayloadBytes += UInt64(bytes.count)
-        append(bytes, to: message, kind: .wirePayload, dir: dir)
-        if mode == .opaqueFrames { return }
-        if message.compressed { return await inflate(bytes, final: false, message: message, dir: dir) }
-        if message.isData {
-            guard limiter.admit(session: token.sessionID, frames: 0, expandedBytes: bytes.count, nativeOperations: 0) == .allowed else { return stop(dir, code: "expandedWorkLimit") }
-            store.recordWebSocketState(.observedBytes(direction: dir.value, wire: 0, application: UInt64(bytes.count), lowerBound: false), token: token)
+      }
+      func tok() throws -> String {
+        let s = i
+        while i < bs.count && bs[i].isToken { i += 1 }
+        guard i > s else { throw ParseError.invalidSyntax }
+        return String(decoding: bs[s..<i], as: UTF8.self)
+      }
+      func val() throws -> String {
+        guard i < bs.count, bs[i] == 34 else { return try tok() }
+        i += 1
+        var buf: [UInt8] = []
+        while i < bs.count {
+          let c = bs[i]
+          i += 1
+          if c == 34 {
+            guard !buf.isEmpty, buf.allSatisfy(\.isToken) else { throw ParseError.invalidSyntax }
+            return String(decoding: buf, as: UTF8.self)
+          }
+          let esc = c == 92, b = esc && i < bs.count ? bs[i] : c
+          guard (!esc || i < bs.count), esc ? (b == 9 || (b >= 32 && b != 127)) : (b == 9 || b == 32 || b == 33 || (b >= 35 && b != 92 && b != 127)) else { throw ParseError.invalidSyntax }
+          buf.append(b)
+          if esc { i += 1 }
         }
-        decoded(bytes, message: message, dir: dir)
-    }
-    private func handleFrameEnd(dir: Direction, at: Date, mono: UInt64) async {
-        guard let message = dir.current else { return }
-        (message.metadata.lastObservedAt, message.metadata.monotonicEnd) = (at, mono)
-        if message.final {
-            if message.compressed { await inflate(Data(), final: true, message: message, dir: dir) }
-            guard !dir.stopped else { return }
-            if message.metadata.kind == .text {
-                message.metadata.utf8 = message.utf8.finish() ? .valid : .invalid
-                if message.metadata.utf8 == .invalid { return failMessage(message, dir: dir, code: "invalidTextUTF8") }
-            }
-            if message.metadata.kind == .close {
-                let okCode = message.closeCount == 0 || ((1000...1014).contains(message.code) && ![1004, 1005, 1006].contains(message.code)) || (3000...4999).contains(message.code)
-                guard message.closeCount != 1, okCode, message.closeUTF8.finish() else { return failMessage(message, dir: dir, code: "invalidClosePayload") }
-                message.metadata.closeCode = message.closeCount == 0 ? nil : message.code
-                store.recordWebSocketState(.closeFrame(direction: dir.value, code: message.metadata.closeCode), token: token)
-            }
-            finish(message, completed: true)
-            if message.isData { dir.data = nil }
+        throw ParseError.invalidSyntax
+      }
+      ows()
+      guard i < bs.count else { throw ParseError.invalidSyntax }
+      repeat {
+        let name = try tok()
+        var ps: [(String, String?)] = []
+        ows()
+        while eat(59) {
+          let p = try tok()
+          ows()
+          ps.append((p, eat(61) ? try val() : nil))
+          ows()
         }
-        dir.current = nil
+        out.append((name, ps))
+        guard i == bs.count || (eat(44) && i < bs.count) else { throw ParseError.invalidSyntax }
+      } while i < bs.count
     }
-    @discardableResult private func failParse(_ dir: Direction, code: String) -> Bool {
-        dir.uniqueMessages.forEach { $0.metadata.integrity = .invalid }
-        stop(dir, code: code)
-        return false
-    }
-    private func failMessage(_ message: Message, dir: Direction, code: String) {
-        (message.metadata.integrity, message.metadata.diagnostics) = (.invalid, [.init(code: code)])
-        finish(message, completed: true)
-        stop(dir, code: code)
-    }
-    private func refreshEpoch() {
-        let rec = store.webSocketRecordingState()
-        for dir in [client, server] {
-            for m in dir.uniqueMessages where !rec.enabled || rec.epoch != m.stamp.epoch {
-                m.capturing = false
-                m.application?.revoke()
-                m.wire?.revoke()
-                (m.application, m.wire) = (nil, nil)
-            }
-        }
-    }
-    private func append(_ bytes: Data, to message: Message, kind: WebSocketPayloadKind, dir: Direction) {
-        guard message.capturing else { return }
-        if (kind == .application ? message.application : message.wire) == nil {
-            let acc = store.makeWebSocketAccumulator(token: token, eventID: message.metadata.id, epoch: message.stamp.epoch, kind: kind)
-            if kind == .application { message.application = acc } else { message.wire = acc }
-        }
-        if (kind == .application ? message.application : message.wire)?.append(bytes, expectedEpoch: message.stamp.epoch) != true {
-            let rec = store.webSocketRecordingState()
-            if !rec.enabled || rec.epoch != message.stamp.epoch { message.capturing = false } else { stop(dir, code: "prefixWorkingLimit") }
-        }
-    }
-    private func decoded(_ bytes: Data, message: Message, dir: Direction) {
-        message.metadata.decodedBytes += UInt64(bytes.count)
-        if message.isData && message.metadata.decodedBytes > UInt64(max(0, store.webSocketLimits.messageExpandedBytes)) { return stop(dir, code: "messageExpandedLimit") }
-        if message.metadata.kind == .text { _ = message.utf8.feed(bytes) }
-        if message.metadata.kind == .close {
-            var idx = bytes.startIndex
-            for b in bytes where message.closeCount < 2 { (message.code, message.closeCount, idx) = ((message.code << 8) | UInt16(b), message.closeCount + 1, idx + 1) }
-            if idx < bytes.endIndex {
-                _ = message.closeUTF8.feed(Data(bytes[idx...]))
-                message.closeCount += bytes.endIndex - idx
-            }
-        }
-        append(bytes, to: message, kind: .application, dir: dir)
-    }
-    private func inflate(_ bytes: Data, final: Bool, message: Message, dir: Direction) async {
-        guard let inflater = dir.inflater else { return stop(dir, code: "inflateUnavailable") }
-        var cursor = 0
-        while !handle.isCancelled && !dir.stopped {
-            refreshEpoch()
-            guard let outputCharge = store.webSocketBudget.reserve(category: .working, bytes: 65_536) else { return stop(dir, code: "inflateOutputWorkingMemory") }
-            var output = Data(count: 32_768), count = 0
-            let progress = inflater.feed(Data(bytes.dropFirst(cursor)), final: final, scratch: scratch?.buffer) { part in
-                precondition(part.count <= 32_768 - count)
-                output.withUnsafeMutableBytes { dst in
-                    part.withUnsafeBytes { dst.baseAddress!.advanced(by: count).copyMemory(from: $0.baseAddress!, byteCount: part.count) }
-                }
-                count += part.count
-            }
-            output.count = count
-            refreshEpoch()
-            if !handle.isCancelled && !dir.stopped { decoded(output, message: message, dir: dir) }
-            outputCharge.release()
-            store.recordWebSocketState(.observedBytes(direction: dir.value, wire: 0, application: UInt64(progress.produced), lowerBound: false), token: token)
-            cursor += progress.consumed
-            switch progress.status {
-            case .yield: await Task.yield()
-            case .needsInput, .messageComplete: return
-            case .stopped(let diagnostic): return stop(dir, diagnostic: diagnostic)
-            case .opaqueCompression: return stop(dir, code: "opaqueCompression")
-            }
-        }
-    }
-    private func finish(_ message: Message, completed: Bool) {
-        guard message.capturing else {
-            message.application?.revoke()
-            return message.wire?.revoke() ?? ()
-        }
-        let dir = side(message.metadata.direction)
-        if mode != .opaqueFrames && message.application == nil { append(Data(), to: message, kind: .application, dir: dir) }
-        if message.wire == nil { append(Data(), to: message, kind: .wirePayload, dir: dir) }
-        guard message.capturing else { return }
-        message.metadata.completedAt = completed ? message.metadata.lastObservedAt : nil
-        let appTrunc = message.metadata.decodedBytes > UInt64(max(0, store.webSocketLimits.decodedPrefixBytes))
-        let wireTrunc = message.metadata.wirePayloadBytes > UInt64(max(0, store.webSocketLimits.wirePrefixBytes))
-        if (appTrunc || wireTrunc) && message.metadata.integrity == .transportComplete { message.metadata.integrity = .captureTruncated }
-        let app = message.application?.take(kind: .application, complete: completed, truncated: appTrunc)
-        let wire = message.wire?.take(kind: .wirePayload, complete: completed, truncated: wireTrunc)
-        let result = store.publishWebSocket(.init(metadata: message.metadata, stamp: message.stamp, application: app, wirePayload: wire), token: token, captureEpoch: message.stamp.epoch)
-        (message.capturing, message.application, message.wire) = (false, nil, nil)
-        if result == .captureBudgetExhausted { stop(dir, code: "eventPublishLimit") }
-    }
-    private func stop(_ dir: Direction, code: String) { stop(dir, diagnostic: .init(code: code)) }
-    private func stop(_ dir: Direction, diagnostic: WebSocketDiagnostic) {
-        guard !dir.stopped else { return }
-        for m in dir.uniqueMessages {
-            if m.metadata.integrity == .transportComplete || m.metadata.integrity == .captureTruncated { m.metadata.integrity = .observationStopped }
-            m.metadata.captureAbandoned = true
-            if m.metadata.diagnostics.isEmpty { m.metadata.diagnostics = [diagnostic] }
-            finish(m, completed: false)
-        }
-        dir.closeState()
-        store.recordWebSocketState(.capture(direction: dir.value, state: .contentStoppedUntilReconnect, diagnostic: diagnostic), token: token)
-        store.recordWebSocketState(.observedBytes(direction: dir.value, wire: 0, application: 0, lowerBound: true), token: token)
-        if client.stopped && server.stopped { handle.cancel() }
-    }
-    private func transportEnded(_ end: WebSocketTransportEnd) {
-        let dir = side(end.direction)
-        guard !dir.ended else { return }
-        dir.ended = true
-        if !dir.stopped && (!dir.header.isEmpty || dir.inPayload || dir.activeMessage) {
-            for m in dir.uniqueMessages {
-                (m.metadata.integrity, m.metadata.captureAbandoned) = (.incompleteTransport, true)
-                finish(m, completed: false)
-            }
-        }
-        dir.closeState()
-        handle.markEndDelivered(end.direction)
-        store.endWebSocket(token: token, transport: end)
-    }
+    return out
+  }
 }
-
-final class WebSocketCaptureCoordinator: Sendable {
-    private struct Slot: Sendable { var handle: ObservationHandle? = nil, task: Task<Void, Never>? = nil, done = false }
-    private struct State: Sendable {
-        var accepting = true, begins = 0, slots: [UUID: Slot] = [:], waiters: [CheckedContinuation<Void, Never>] = []
-        mutating func drainWaiters() -> [CheckedContinuation<Void, Never>] {
-            guard begins == 0 && slots.isEmpty else { return [] }
-            defer { waiters.removeAll() }
-            return waiters
-        }
+struct WSHandshakeCheck: Sendable, Equatable {
+  let handshake: WebSocketHandshake, mode: WSMode
+  private static let ows = CharacterSet(charactersIn: " \t")
+  static func evaluate(request req: ReqHead, response res: ResHead) -> Self {
+    let offExt = req.headers["Sec-WebSocket-Extensions"], selExt = res.headers["Sec-WebSocket-Extensions"]
+    let protos = tokens(req.headers["Sec-WebSocket-Protocol"]), selProtos = tokens(res.headers["Sec-WebSocket-Protocol"])
+    var hs = WebSocketHandshake(
+      requestMethod: req.method.rawValue, version: "HTTP/\(req.version.major).\(req.version.minor)",
+      requestHeaders: req.headers.fields, responseHeaders: res.headers.fields, responseStatus: Int(res.status.code),
+      offeredProtocols: protos ?? [], selectedProtocol: selProtos?.first,
+      offeredExtensions: offExt, selectedExtensions: selExt, requestURI: req.uri)
+    func done(_ st: WebSocketHandshakeStatus, _ m: WSMode, _ code: String? = nil) -> Self {
+      (hs.assessment, hs.diagnostics) = (st, code.map { [.init(code: $0)] } ?? [])
+      return Self(handshake: hs, mode: m)
     }
-    private let store: FlowStore, clock: WebSocketObservationClock, limiter: WebSocketWorkLimiter, controller: WebSocketRecordingController?
-    private let state = OSAllocatedUnfairLock(initialState: State())
-    init(store: FlowStore, clock: WebSocketObservationClock = .live, controller: WebSocketRecordingController? = nil) {
-        (self.store, self.clock, self.controller) = (store, clock, controller)
-        var limits = store.webSocketLimits
-        (limits.quantumBytes, limits.quantumNativeOperations) = (min(limits.quantumBytes, 32_768), min(limits.quantumNativeOperations, 64))
-        self.limiter = WebSocketWorkLimiter(limits: limits, budget: store.webSocketBudget, now: clock.monotonicNow)
+    func one(_ h: Hdrs, _ k: String) -> String? { h[k].count == 1 ? h[k][0].trimmingCharacters(in: ows) : nil }
+    func has(_ h: Hdrs, _ k: String, _ t: String) -> Bool { tokens(h[k])?.contains { $0.lwr == t } == true }
+    guard req.method == .GET, req.version == .http1_1, res.version == .http1_1, res.status.code == 101,
+      let host = one(req.headers, "Host"), !host.isEmpty, one(req.headers, "Sec-WebSocket-Version") == "13",
+      let key = one(req.headers, "Sec-WebSocket-Key"), Data(base64Encoded: key)?.count == 16,
+      has(req.headers, "Connection", "upgrade"), has(req.headers, "Upgrade", "websocket"),
+      has(res.headers, "Connection", "upgrade"), has(res.headers, "Upgrade", "websocket") else {
+      return done(.invalid, .disabled, "invalidHandshake")
     }
-    func begin(flowID: Int, request: HTTPRequestHead, response: HTTPResponseHead, eventLoop: EventLoop) -> ObservationHandle? {
-        guard state.withLock({ s -> Bool in
-            guard s.accepting else { return false }
-            s.begins += 1
-            return true
-        }) else { return nil }
-        defer {
-            state.withLock { s in
-                s.begins -= 1
-                return s.drainWaiters()
-            }.forEach { $0.resume() }
-        }
-        guard let staging = WebSocketPendingHandshake.reserve(request: request, response: response, budget: store.webSocketBudget, staging: true),
-              let handleCharge = store.webSocketBudget.reserve(category: .metadata, bytes: 512) else { return nil }
-        defer { _ = staging.bytes }
-        guard request.headers[canonicalForm: "upgrade"].contains(where: { $0.lowercased() == "websocket" })
-            || response.headers[canonicalForm: "upgrade"].contains(where: { $0.lowercased() == "websocket" }) else { return nil }
-        let assessment = WebSocketHandshakeAssessment.evaluate(request: request, response: response), slotID = UUID()
-        let hasSlot = state.withLock { s -> Bool in
-            guard s.accepting, assessment.mode != .disabled, s.slots.count < max(0, store.webSocketLimits.observingSessions) else { return false }
-            s.slots[slotID] = Slot()
-            return true
-        }
-        var published = false
-        defer { if hasSlot && !published { withExtendedLifetime(state.withLock { $0.slots.removeValue(forKey: slotID) }) {} } }
-        guard let token = store.beginWebSocket(flowID: flowID, handshake: assessment.handshake, contentAllowed: hasSlot) else { return nil }
-        guard hasSlot, let summary = store.webSocketSummary(token: token), summary.clientToServer.capture != .metadataOnly,
-              let jobCharge = store.webSocketBudget.reserve(category: .metadata, bytes: 2048) else {
-            store.releaseWebSocketObservation(token: token)
-            store.recordWebSocketState(.observedBytes(direction: .clientToServer, wire: 0, application: 0, lowerBound: true), token: token)
-            return ObservationHandle(token: token, store: store, observed: false, charge: handleCharge, envelope: nil, clock: clock, opaque: true)
-        }
-        let handle = ObservationHandle(token: token, store: store, observed: true, charge: handleCharge, envelope: jobCharge, clock: clock, opaque: assessment.mode == .opaqueFrames)
-        let observer = WebSocketObservation(token: token, store: store, assessment: assessment, handle: handle, limiter: limiter)
-        _ = store.registerWebSocketCancellation(token: token) { [weak handle] in handle?.cancel() }
-        controller?.register(handle)
-        let stateBox = state, storeRef = store, limiterRef = limiter, controllerRef = controller
-        let worker = Task {
-            await observer.drain()
-            handle.joined()
-            storeRef.releaseWebSocketObservation(token: token)
-            limiterRef.remove(session: token.sessionID)
-            controllerRef?.unregister(token)
-            let (removed, waiters) = stateBox.withLock { s -> (Slot?, [CheckedContinuation<Void, Never>]) in
-                let removed: Slot?
-                if s.slots[slotID]?.task != nil { removed = s.slots.removeValue(forKey: slotID) }
-                else {
-                    s.slots[slotID]?.done = true
-                    removed = nil
-                }
-                return (removed, s.drainWaiters())
-            }
-            withExtendedLifetime(removed) {}
-            waiters.forEach { $0.resume() }
-        }
-        let stopping = state.withLock { s -> Bool in
-            if s.slots[slotID]?.done == true { s.slots.removeValue(forKey: slotID) } else { s.slots[slotID] = Slot(handle: handle, task: worker) }
-            return !s.accepting
-        }
-        published = true
-        if stopping { handle.cancel() }
-        return handle
+    let exp = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
+    guard one(res.headers, "Sec-WebSocket-Accept") == exp, let protos, Set(protos).count == protos.count,
+      let selProtos, selProtos.count <= 1, res.headers["Sec-WebSocket-Protocol"].count <= 1,
+      selProtos.allSatisfy(protos.contains) else { return done(.invalid, .disabled, "invalidAcceptOrProtocol") }
+    guard let offered = try? WSExtParser.parse(offExt), let selected = try? WSExtParser.parse(selExt) else { return done(.negotiationUnverified, .disabled, "invalidExtensionGrammar") }
+    if selected.isEmpty { return done(.verified, .messages(nil)) }
+    var comp: WSCompression?
+    for sel in selected {
+      let cands = offered.filter { $0.name == sel.name }
+      guard !cands.isEmpty else { return done(.negotiationUnverified, .disabled, "unofferedExtension") }
+      if sel.name == "permessage-deflate" {
+        guard comp == nil, let rp = Deflate(sel, res: true), cands.contains(where: { Deflate($0, res: false).map(rp.matches) == true }) else { return done(.negotiationUnverified, .disabled, "invalidDeflateNegotiation") }
+        comp = rp.comp
+      }
     }
-    func stopAdmission() { state.withLock { $0.accepting = false } }
-    func shutdown() async {
-        while true {
-            let (handles, tasks, done) = state.withLock { s -> ([ObservationHandle], [Task<Void, Never>], Bool) in
-                s.accepting = false
-                return (s.slots.values.compactMap(\.handle), s.slots.values.compactMap(\.task), s.begins == 0 && s.slots.isEmpty)
-            }
-            handles.forEach { $0.cancel() }
-            if done { return }
-            if !tasks.isEmpty { for task in tasks { await task.value } }
-            else {
-                await withCheckedContinuation { cont in
-                    let ready = state.withLock { s -> Bool in
-                        if s.begins == 0 && s.slots.isEmpty { return true }
-                        s.waiters.append(cont)
-                        return false
-                    }
-                    if ready { cont.resume() }
-                }
-            }
+    return selected.count == 1 && selected[0].name == "permessage-deflate" ? done(.verified, .messages(comp)) : done(.opaqueExtension, .opaqueFrames, "opaqueExtension")
+  }
+  private static func tokens(_ fs: [String]) -> [String]? {
+    let ts = fs.flatMap { $0.splitAll(",") }.map { $0.trimmingCharacters(in: ows) }
+    return ts.allSatisfy { !$0.isEmpty && $0.utf8.allSatisfy(\.isToken) } ? ts : nil
+  }
+  private struct Deflate {
+    var sNo = false, cNo = false, hasCW = false, sW: Int?, cW: Int?
+    init?(_ o: WSExtParser.Offer, res: Bool) {
+      var seen: Set<String> = []
+      for (k, v) in o.params {
+        guard seen.insert(k).inserted else { return nil }
+        switch (k, v) {
+        case ("server_no_context_takeover", nil): sNo = true
+        case ("client_no_context_takeover", nil): cNo = true
+        case ("client_max_window_bits", nil) where !res: hasCW = true
+        case ("server_max_window_bits", let v?), ("client_max_window_bits", let v?):
+          guard let b = Int(v), (8...15).contains(b), String(b) == v else { return nil }
+          if k == "client_max_window_bits" { (hasCW, cW) = (true, b) } else { sW = b }
+        default: return nil
         }
+      }
     }
+    func matches(_ o: Self) -> Bool { (!o.sNo || sNo) && (o.sW.map { b in sW.map { $0 <= b } ?? false } ?? true) && (!hasCW || o.hasCW) }
+    var comp: WSCompression { .init(client: .init(windowBits: cW ?? 15, noContextTakeover: cNo), server: .init(windowBits: sW ?? 15, noContextTakeover: sNo)) }
+  }
+}
+struct WSUTF8 {
+  private var rem = 0, lo: UInt8 = 0x80, hi: UInt8 = 0xBF, ok = true
+  mutating func feed(_ bytes: Data) -> Bool {
+    for b in bytes where ok {
+      if rem > 0 { if b >= lo && b <= hi { (rem, lo, hi) = (rem - 1, 0x80, 0xBF) } else { ok = false } }
+      else {
+        switch b {
+        case 0...0x7F: break
+        case 0xC2...0xDF: rem = 1
+        case 0xE0...0xEF: (rem, lo, hi) = (2, b == 0xE0 ? 0xA0 : 0x80, b == 0xED ? 0x9F : 0xBF)
+        case 0xF0...0xF4: (rem, lo, hi) = (3, b == 0xF0 ? 0x90 : 0x80, b == 0xF4 ? 0x8F : 0xBF)
+        default: ok = false
+        }
+      }
+    }
+    return ok
+  }
+  func finish() -> Bool { ok && rem == 0 }
+}
+struct WSPendingHandshake: ~Copyable {
+  private let req: ReqHead, reqChg: WSR, budget: WSB
+  private var res: ResHead?, resChg: WSR?
+  init?(request: ReqHead, budget: WSB) {
+    guard request.headers.contains(name: "upgrade"), let c = Self.reserve(request, nil, budget, false) else { return nil }
+    (req, res, self.budget) = (request, nil, budget)
+    reqChg = c
+    resChg = nil
+  }
+  mutating func captureResponse(_ r: ResHead) {
+    guard res == nil, r.status == .switchingProtocols, let c = Self.reserve(nil, r, budget, false) else { return }
+    resChg = consume c
+    res = r
+  }
+  consuming func begin(flowID: Int, coordinator: WSCoord, eventLoop: EL) -> WSHandle? { res.flatMap { coordinator.begin(flowID: flowID, request: req, response: $0, eventLoop: eventLoop) } }
+  static func reserve(_ req: ReqHead?, _ res: ResHead?, _ budget: WSB, _ staging: Bool) -> WSR? {
+    var bytes = (req.map { $0.uri.utf8.count + $0.method.rawValue.utf8.count + 32 } ?? 0) + (res == nil ? 0 : 32), fields = 0, neg = 0
+    for (k, v) in [req?.headers, res?.headers].compactMap({ $0 }).flatMap({ $0 }) {
+      (fields, bytes) = (fields + 1, bytes + k.utf8.count + v.utf8.count)
+      if ["sec-websocket-extensions", "sec-websocket-protocol"].contains(k.lwr) { neg += v.utf8.count }
+    }
+    return budget.reserveHandshakeMetadata(
+      headCount: staging ? 2 : 1, headerFieldCount: fields,
+      scalarStringCount: staging ? neg * 8 + 16 : 4, containerCount: staging ? neg * 4 + 8 : 2,
+      utf8Bytes: staging ? bytes * 4 + 4096 : bytes)
+  }
+}
+enum WSWorkDecision: Sendable, Equatable { case allowed, stopSession, stopDirection }
+final class WSWorkLimiter: Sendable {
+  let limits: WSL
+  private let budget: WSB, now: @Sendable () -> UInt64, state: PLock<(es: [UUID: Entry], exp: Bucket, nat: Bucket)>
+  private struct Bucket: Sendable {
+    let rate: Int
+    var tok: Int, last: UInt64, rem: UInt64 = 0
+    init(_ r: Int, _ t: UInt64) { (rate, tok, last) = (max(0, r), max(0, r), t) }
+    mutating func refill(_ t: UInt64) -> Int {
+      guard t > last else { return tok }
+      let dt = t - last
+      last = t
+      if dt >= 1_000_000_000 {
+        (tok, rem) = (rate, 0)
+        return tok
+      }
+      let q = UInt64(1_000_000_000).dividingFullWidth(UInt64(rate).multipliedFullWidth(by: dt)), tot = q.remainder + rem, add = Int(q.quotient + tot / 1_000_000_000)
+      (tok, rem) = add >= rate - tok ? (rate, 0) : (tok + add, tot % 1_000_000_000)
+      return tok
+    }
+  }
+  private final class Entry: @unchecked Sendable {
+    let meta: WSR
+    var f: Bucket, e: Bucket, n: Bucket
+    init(_ r: consuming WSR, _ l: WSL, _ t: UInt64) {
+      meta = r
+      (f, e, n) = (.init(l.sessionFramesPerSecond, t), .init(l.sessionExpandedPerSecond, t), .init(l.sessionNativePerSecond, t))
+    }
+  }
+  init(limits: WSL, budget: WSB, now: @escaping @Sendable () -> UInt64) {
+    let t = now()
+    (self.limits, self.budget, self.now, state) = (limits, budget, now, .init(initialState: ([:], .init(limits.storeExpandedPerSecond, t), .init(limits.storeNativePerSecond, t))))
+  }
+  func admit(_ sid: UUID, f: Int = 0, exp: Int = 0, ops: Int = 0) -> WSWorkDecision {
+    guard f >= 0, exp >= 0, ops >= 0 else { return .stopSession }
+    let t = now(), cand: Entry? = if state.withLock({ $0.es[sid] == nil }), let r = budget.reserve(category: .metadata, bytes: 512) { Entry(r, limits, t) } else { nil }
+    return withExtendedLifetime(cand) {
+      state.withLock { s in
+        if s.es[sid] == nil {
+          guard s.es.count < max(0, limits.observingSessions), let cand else { return .stopSession }
+          s.es[sid] = cand
+        }
+        let e = s.es[sid]!
+        guard f <= e.f.refill(t) else { return .stopSession }
+        guard exp <= min(e.e.refill(t), s.exp.refill(t)), ops <= min(e.n.refill(t), s.nat.refill(t)) else { return .stopDirection }
+        (e.f.tok, e.e.tok, e.n.tok, s.exp.tok, s.nat.tok) = (e.f.tok - f, e.e.tok - exp, e.n.tok - ops, s.exp.tok - exp, s.nat.tok - ops)
+        return .allowed
+      }
+    }
+  }
+  func remove(_ sid: UUID) { withExtendedLifetime(state.withLock { $0.es.pop(sid) }) {} }
+}
+enum WSInflateStatus: Sendable, Equatable { case needsInput, yield, messageComplete, opaqueCompression, stopped(WSDg) }
+final class WSInflater {
+  enum InitializationError: Error { case nativeMemory, workLimit, nativeFailure }
+  private final class Alloc {
+    final class Box {
+      let r: WSR
+      init(_ r: consuming WSR) { self.r = r }
+    }
+    let budget: WSB
+    var blocks: [UnsafeMutableRawPointer: Box] = [:]
+    init(_ b: WSB) { budget = b }
+    func alloc(_ n: Int) -> UnsafeMutableRawPointer? {
+      guard let r = budget.reserve(category: .native, bytes: n), let p = malloc(n) else { return nil }
+      blocks[p] = Box(r)
+      return p
+    }
+    func freePtr(_ p: UnsafeMutableRawPointer, _ n: Int) {
+      let b = blocks.pop(p)
+      precondition(b != nil && b!.r.bytes == n)
+      free(p)
+      withExtendedLifetime(b) {}
+    }
+  }
+  private let params: WSCompressionParams, budget: WSB, lim: WSWorkLimiter, sid: UUID, alloc: Alloc
+  private var nat: OpaquePointer?, term: WSInflateStatus?, recov = false, fin = false, feeding = false, tailOff = 0, msgExp = 0
+  private static let tail = Data([0, 0, 255, 255])
+  init(_ params: WSCompressionParams, _ budget: WSB, _ lim: WSWorkLimiter, _ sid: UUID) throws {
+    (self.params, self.budget, self.lim, self.sid, alloc) = (params, budget, lim, sid, Alloc(budget))
+    guard (8...15).contains(params.windowBits) else {
+      term = .opaqueCompression
+      return
+    }
+    guard lim.admit(sid, ops: 1) == .allowed else { throw InitializationError.workLimit }
+    var res: Int32 = Z_OK
+    nat = pwws_create(
+      Int32(params.windowBits), Unmanaged.passUnretained(alloc).toOpaque(),
+      { c, n in c.flatMap { n >= 0 ? Unmanaged<Alloc>.fromOpaque($0).takeUnretainedValue().alloc(n) : nil } },
+      { c, p, n in if let c, let p { Unmanaged<Alloc>.fromOpaque(c).takeUnretainedValue().freePtr(p, n) } }, &res)
+    if nat == nil {
+      if res == Z_MEM_ERROR { throw InitializationError.nativeMemory }
+      if res == Z_STREAM_ERROR || res == Z_VERSION_ERROR { term = .opaqueCompression } else { throw InitializationError.nativeFailure }
+    }
+  }
+  func feed(_ input: Data, final: Bool, scratch: UnsafeMutableRawBufferPointer?, emit: (Data) -> Void) -> (consumed: Int, produced: Int, status: WSInflateStatus) {
+    var c = 0, p = 0, ops = 0, iw = 0
+    let l = lim.limits
+    func fail(_ code: String) -> (Int, Int, WSInflateStatus) {
+      term = .stopped(.init(code: code))
+      destroy()
+      return (c, p, term!)
+    }
+    func useOps(_ n: Int) -> WSInflateStatus? {
+      guard ops <= l.quantumNativeOperations - n else { return .yield }
+      guard lim.admit(sid, ops: n) == .allowed else { return fail("inflateWorkLimit").2 }
+      ops += n
+      return nil
+    }
+    if let term { return (0, 0, term) }
+    guard !feeding else { return fail("inflateReentered") }
+    feeding = true
+    defer { feeding = false }
+    guard l.quantumBytes > 0, l.quantumNativeOperations > 0, l.messageExpandedBytes >= 0 else { return fail("invalidInflateLimits") }
+    guard !fin || input.isEmpty else { return fail("inflateInputAfterFinal") }
+    while true {
+      guard let nat else { return fail("inflateClosed") }
+      if recov {
+        guard l.quantumNativeOperations >= 4 else { return fail("invalidRecoveryQuantum") }
+        if let st = useOps(4) { return (c, p, st) }
+        var n = 0
+        guard let ptr = scratch?.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return fail("inflateClosed") }
+        guard pwws_get_dictionary(nat, ptr, scratch!.count, &n) == Z_OK, pwws_reset(nat) == Z_OK, pwws_set_dictionary(nat, ptr, n) == Z_OK else { return fail("inflateRecoveryFailed") }
+        recov = false
+      }
+      if c == input.count, final, !fin { (fin, tailOff) = (true, 0) }
+      if fin && tailOff == 4 {
+        guard pwws_at_block_boundary(nat) != 0 else { return fail("inflateIncompleteFinal") }
+        if params.noContextTakeover {
+          if let st = useOps(1) { return (c, p, st) }
+          guard pwws_reset(nat) == Z_OK else { return fail("inflateResetFailed") }
+        }
+        (fin, tailOff, msgExp) = (false, 0, 0)
+        return (c, p, .messageComplete)
+      }
+      guard iw < l.quantumBytes, p < l.quantumBytes, ops < l.quantumNativeOperations else { return (c, p, .yield) }
+      let src = fin ? Self.tail : input, off = fin ? tailOff : c, n = min(src.count - off, l.quantumBytes - iw)
+      let cap = min(32_768, l.quantumBytes - p, msgExp < l.messageExpandedBytes ? l.messageExpandedBytes - msgExp : 1)
+      guard let r = budget.reserve(category: .working, bytes: cap) else { return fail("inflateWorkingMemory") }
+      if let st = useOps(1) { return (c, p, st) }
+      var out = Data(count: cap), rd = 0, wr = 0
+      let st = src.withUnsafeBytes { s in out.withUnsafeMutableBytes { d in pwws_inflate(nat, s.baseAddress?.advanced(by: off).assumingMemoryBound(to: UInt8.self), n, &rd, d.baseAddress!.assumingMemoryBound(to: UInt8.self), cap, &wr) } }
+      (iw, p) = (iw + rd, p + wr)
+      if fin { tailOff += rd } else { c += rd }
+      guard wr <= l.messageExpandedBytes - msgExp else { return fail("inflateExpandedLimit") }
+      guard lim.admit(sid, exp: wr) == .allowed else { return fail("inflateWorkLimit") }
+      msgExp += wr
+      guard st == Z_OK || st == Z_STREAM_END || st == Z_BUF_ERROR else { return fail(st == Z_MEM_ERROR ? "inflateNativeMemory" : "inflateInvalidData") }
+      out.count = wr
+      if wr > 0 { emit(out) }
+      withExtendedLifetime(r) {}
+      if let term { return (c, p, term) }
+      if st == Z_STREAM_END { recov = true } else if rd == 0 && wr == 0 { return fin ? fail("inflateIncompleteFinal") : (c, p, .needsInput) }
+    }
+  }
+  private func destroy() { if let n = nat.pop() { pwws_destroy(n) } }
+  func close() {
+    term = term ?? .stopped(.init(code: "inflateClosed"))
+    destroy()
+  }
+  deinit { destroy() }
+}
+final class WSRecCtrl: Sendable {
+  private let state = PLock(initialState: (rev: UInt64(0), hs: [UUID: WeakRef<WSHandle>]())), store: FlowStore
+  init(store: FlowStore) { self.store = store }
+  func setEnabled(_ on: Bool, revision rev: UInt64) {
+    guard state.withLock({ s -> Bool in
+      guard rev > s.rev else { return false }
+      s.rev = rev
+      return true
+    }) else { return }
+    store.setWebSocketRecording(enabled: on, revision: rev)
+    state.withLock { Array($0.hs.values) }.forEach { $0.value?.recordingChanged() }
+  }
+  func register(_ h: WSHandle) {
+    state.withLock { $0.hs[h.token.sessionID] = WeakRef(value: h) }
+    h.recordingChanged()
+  }
+  func unregister(_ t: WSTok) { _ = state.withLock { $0.hs.pop(t.sessionID) } }
+}
+final class WSHandle: Sendable {
+  final class Chunk: Sendable {
+    let bytes: Data, pay: WSR, meta: WSR, stamp: WSTs, dir: WSD, at: Date, mono: UInt64
+    init(_ b: Data, _ p: consuming WSR, _ m: consuming WSR, _ s: WSTs, _ d: WSD, _ at: Date, _ mono: UInt64) {
+      (bytes, stamp, dir, self.at, self.mono) = (b, s, d, at, mono)
+      pay = p
+      meta = m
+    }
+  }
+  enum Input: Sendable { case chunk(Chunk), eof(WSEnd), recordingChanged }
+  private struct State: Sendable {
+    var active: Bool, cancelled = false, bytes = 0, ended: Set<WSD> = [], ends: [WSEnd] = []
+    mutating func admit(_ d: WSD, _ n: Int, _ lim: Int) -> (ended: Bool, queue: Bool, over: Bool) {
+      if ended.contains(d) { return (true, false, false) }
+      guard active, !cancelled else { return (false, false, false) }
+      guard UInt32(exactly: n) != nil, n <= lim - bytes else {
+        cancelled = true
+        return (false, false, true)
+      }
+      bytes += n
+      return (false, true, false)
+    }
+  }
+  private static let dirs: [WSD] = [.clientToServer, .serverToClient]
+  let token: WSTok, stream: AsyncStream<Input>?
+  private let cont: AsyncStream<Input>.Continuation?, store: FlowStore, limit: Int, state: PLock<State>, charge: WSR, env: WSR?, clock: WSClock, opaque: Bool
+  init(_ token: WSTok, _ store: FlowStore, _ observed: Bool, _ charge: consuming WSR, _ envelope: consuming WSR?, _ clock: WSClock, _ opaque: Bool) {
+    let p = observed ? AsyncStream<Input>.makeStream(bufferingPolicy: .unbounded) : nil
+    (self.token, self.store, self.clock, self.opaque, limit, state, stream, cont) = (token, store, clock, opaque, max(0, store.webSocketLimits.sessionMailboxBytes), .init(initialState: State(active: observed)), p?.stream, p?.continuation)
+    self.charge = charge
+    env = envelope
+  }
+  var isCancelled: Bool { state.withLock { $0.cancelled } }
+  private func obs(_ d: WSD, _ wire: Int = 0, lb: Bool) { store.recordWebSocketState(.observedBytes(direction: d, wire: UInt64(wire), application: 0, lowerBound: lb), token: token) }
+  func offer(_ buf: Buf, direction d: WSD) {
+    let n = buf.len
+    guard n > 0 else { return }
+    let a = state.withLock { $0.admit(d, n, limit) }
+    guard !a.ended else { return }
+    obs(d, n, lb: opaque || !a.queue)
+    if a.over { return cancel() }
+    guard a.queue else { return }
+    guard let meta = store.webSocketBudget.reserve(category: .metadata, bytes: 512), let pay = store.webSocketBudget.reserve(category: .mailbox, bytes: n), let st = store.webSocketCaptureStamp(token: token) else {
+      state.withLock { $0.bytes -= n }
+      return cancel()
+    }
+    if case .terminated = cont?.yield(.chunk(Chunk(Data(buf.view), pay, meta, st, d, clock.wallNow(), clock.monotonicNow()))) { state.withLock { $0.bytes -= n } }
+  }
+  func finishChunk(_ n: Int) { state.withLock { $0.bytes = max(0, $0.bytes - n) } }
+  func markEnd(_ d: WSD) { state.withLock { $0.ends.removeAll { $0.direction == d } } }
+  func recordingChanged() { _ = cont?.yield(.recordingChanged) }
+  func transportEnded(direction d: WSD) {
+    let end = WSEnd(direction: d, at: clock.wallNow(), monotonic: clock.monotonicNow())
+    let m: (Bool, Bool) = state.withLock { s in
+      guard s.ended.insert(d).inserted else { return (false, false) }
+      if s.active { s.ends.append(end) }
+      return (true, s.active)
+    }
+    if m.0 { if m.1 { cont?.yield(.eof(end)) } else { store.endWebSocket(token: token, transport: end) } }
+  }
+  func cancel() {
+    let mark = state.withLock { s -> Bool in
+      s.cancelled = true
+      return !(s.ended.count == 2 && s.ends.isEmpty)
+    }
+    cont?.finish()
+    if mark { Self.dirs.forEach { obs($0, lb: true) } }
+  }
+  func relayFailed() {
+    for d in Self.dirs {
+      store.recordWebSocketState(.capture(direction: d, state: .contentStoppedUntilReconnect, diagnostic: d == .clientToServer ? .init(code: "relayNotAttached") : nil), token: token)
+      transportEnded(direction: d)
+    }
+    cancel()
+  }
+  func joined() {
+    let rem = state.withLock { s -> [WSEnd] in
+      s.active = false
+      return s.ends.popAll()
+    }
+    cont?.finish()
+    rem.forEach { store.endWebSocket(token: token, transport: $0) }
+  }
+}
+actor WSObservation {
+  private final class Msg {
+    var md: WSM, cap: Bool, final = false, app: WSA?, wire: WSA?, chg: WSR?
+    var utf8 = WSUTF8(), closeUTF8 = WSUTF8(), closeN = 0, code: UInt16 = 0
+    let stamp: WSTs
+    var isData: Bool { md.kind == .text || md.kind == .binary }
+    init(_ md: WSM, _ s: WSTs, _ cap: Bool, _ chg: consuming WSR?) {
+      (self.md, stamp, self.cap) = (md, s, cap)
+      self.chg = chg
+    }
+    func touch(_ at: Date, _ mono: UInt64) { (md.lastObservedAt, md.monotonicEnd) = (at, mono) }
+    func dropAcc() {
+      app.pop()?.revoke()
+      wire.pop()?.revoke()
+    }
+  }
+  private final class Dir {
+    let val: WSD
+    var hdr: [UInt8] = [], mask: [UInt8] = [], fStamp: WSTs?, fOrder: WebSocketOrder?, fAt = Date(), fMono: UInt64 = 0
+    var rem: UInt64 = 0, msgBytes: UInt64 = 0, inPay = false, active = false, msgComp = false, stopped = false, ended = false, mOff = 0, msgFrames = 0
+    var inf: WSInflater?, data: Msg?, cur: Msg?
+    init(_ v: WSD) { val = v }
+    func resetFrame() {
+      hdr.removeAll(keepingCapacity: true)
+      mask.removeAll(keepingCapacity: true)
+      fStamp = nil
+    }
+    func closeState() {
+      (stopped, rem, inPay, active, cur, data) = (true, 0, false, false, nil, nil)
+      resetFrame()
+      inf.pop()?.close()
+    }
+    var msgs: [Msg] { if let data, let cur, data === cur { [data] } else { [data, cur].compactMap { $0 } } }
+  }
+  private final class Scratch {
+    var buf = [UInt8](repeating: 0, count: 32_768)
+    let res: WSR
+    init?(_ r: consuming WSR) {
+      guard r.category == .working, r.bytes == 32_768 else { return nil }
+      res = r
+    }
+  }
+  private let tok: WSTok, store: FlowStore, mode: WSMode, handle: WSHandle, lim: WSWorkLimiter, limits: WSL
+  private var scratch: Scratch?, nextID: UInt64 = 0
+  private let cli = Dir(.clientToServer), srv = Dir(.serverToClient)
+  private var budget: WSB { store.webSocketBudget }
+  private var wsLim: WSL { store.webSocketLimits }
+  private func side(_ d: WSD) -> Dir { d == .clientToServer ? cli : srv }
+  private func rec(_ e: WebSocketMetadataOnlyUpdate) { store.recordWebSocketState(e, token: tok) }
+  private func obs(_ d: WSD, app: Int = 0, lb: Bool = false) { rec(.observedBytes(direction: d, wire: 0, application: UInt64(app), lowerBound: lb)) }
+  init(_ tok: WSTok, _ store: FlowStore, _ assess: WSHandshakeCheck, _ handle: WSHandle, _ lim: WSWorkLimiter) {
+    var l = store.webSocketLimits
+    (l.quantumBytes, l.quantumFrames) = (min(l.quantumBytes, 32_768), min(l.quantumFrames, 64))
+    (self.tok, self.store, mode, self.handle, self.lim, limits) = (tok, store, assess.mode, handle, lim, l)
+  }
+  func drain() async {
+    if let r = store.takeWebSocketScratchReservation(token: tok) { scratch = Scratch(r) }
+    if scratch == nil { handle.cancel() }
+    else if case .messages(let comp?) = mode {
+      for d in [cli, srv] { do { d.inf = try WSInflater(comp.params(d.val), budget, lim, tok.sessionID) } catch { stop(d, "inflateInitialization") } }
+    }
+    if let stream = handle.stream {
+      for await input in stream {
+        refreshEpoch()
+        if handle.isCancelled || store.webSocketSummary(token: tok) == nil { break }
+        if case .chunk(let c) = input {
+          await process(c)
+          handle.finishChunk(c.bytes.count)
+        } else if case .eof(let e) = input { transportEnded(e) }
+        if handle.isCancelled || (cli.ended && srv.ended) { break }
+      }
+    }
+    for d in [cli, srv] where !d.ended { stop(d, "observationStopped") }
+    handle.cancel()
+    scratch = nil
+  }
+  private func process(_ c: WSHandle.Chunk) async {
+    let d = side(c.dir), bs = c.bytes, base = bs.startIndex
+    guard !d.stopped, !handle.isCancelled else { return }
+    guard limits.quantumBytes > 0, limits.quantumFrames > 0 else { return stop(d, "invalidParserQuantum") }
+    var cur = 0
+    while cur < bs.count && !d.stopped && !handle.isCancelled {
+      refreshEpoch()
+      guard let pChg = budget.reserve(category: .working, bytes: 65_536), let eChg = budget.reserve(category: .metadata, bytes: 132_096) else { return stop(d, "observationWorkingMemory") }
+      var used = 0, frames = 0
+      let q = min(bs.count - cur, limits.quantumBytes)
+      while !d.stopped && !handle.isCancelled && used < q && frames < limits.quantumFrames {
+        if d.inPay {
+          let n = Int(min(d.rem, UInt64(min(32_768, q - used)))), s = base + cur + used
+          var part = Data(bs[s..<(s + n)])
+          if !d.mask.isEmpty { for i in part.indices { (part[i], d.mOff) = (part[i] ^ d.mask[d.mOff], (d.mOff + 1) & 3) } }
+          (used, d.rem) = (used + n, d.rem - UInt64(n))
+          await handlePayload(part, d, c.at, c.mono)
+          if !d.stopped && !handle.isCancelled && d.rem == 0 {
+            frames += 1
+            await handleFrameEnd(d, c.at, c.mono)
+          }
+          continue
+        }
+        let b = bs[base + cur + used]
+        if d.hdr.isEmpty {
+          guard let off = UInt32(exactly: cur + used) else { return _ = failParse(d, "orderOffsetOverflow") }
+          (d.fStamp, d.fOrder, d.fAt, d.fMono) = (c.stamp, .init(ingressSequence: c.stamp.ingressSequence, offset: off), c.at, c.mono)
+          d.hdr.append(b)
+          used += 1
+          startHeader(d, c.at, c.mono)
+          continue
+        }
+        d.hdr.append(b)
+        used += 1
+        let lc = d.hdr[1] & 0x7F, ext = lc == 126 ? 2 : (lc == 127 ? 8 : 0), masked = d.hdr[1] & 0x80 != 0
+        guard d.hdr.count == 2 + ext + (masked ? 4 : 0) else { continue }
+        guard validateFrame(d, ext, masked, c.at, c.mono) else { break }
+        if d.rem == 0 {
+          frames += 1
+          await handleFrameEnd(d, c.at, c.mono)
+        } else { d.inPay = true }
+      }
+      if used > 0 { d.cur?.touch(c.at, c.mono) }
+      pChg.release()
+      eChg.release()
+      cur += used
+      if d.stopped || used == 0 { break }
+      await Task.yield()
+    }
+  }
+  private func startHeader(_ d: Dir, _ at: Date, _ mono: UInt64) {
+    let op = d.hdr[0] & 15
+    if mode != .opaqueFrames && op == 0, let act = d.data {
+      d.cur = act
+      act.touch(at, mono)
+      return
+    }
+    guard let stamp = d.fStamp, let order = d.fOrder else { return }
+    guard nextID < .max else { return stop(d, "eventIDExhausted") }
+    nextID += 1
+    let kind: WebSocketEventKind = mode == .opaqueFrames ? .opaqueFrame : ([1: .text, 2: .binary, 8: .close, 9: .ping, 10: .pong][Int(op)] ?? .diagnostic)
+    var md = WSM(id: nextID, order: order, direction: d.val, kind: kind)
+    (md.opcode, md.firstObservedAt, md.lastObservedAt, md.monotonicStart, md.monotonicEnd) = (op, d.fAt, d.fAt, d.fMono, d.fMono)
+    if mode == .opaqueFrames { (md.integrity, md.lowerBound) = (.opaque, true) }
+    let st = store.webSocketRecordingState(), capSt = store.webSocketSummary(token: tok).map { d.val == .clientToServer ? $0.clientToServer.capture : $0.serverToClient.capture }
+    var cap = stamp.enabled && st.enabled && st.epoch == stamp.epoch && capSt != .opaquePausedUntilReconnect
+    let fLim = max(0, min(64, wsLim.fragmentDescriptors))
+    guard let chg = budget.reserve(category: .metadata, bytes: 1152 + (cap ? 64 * fLim : 0)) else { return stop(d, "eventMetadataLimit") }
+    if cap {
+      let r = store.publishWebSocket(.init(metadata: md, stamp: stamp), token: tok, captureEpoch: stamp.epoch)
+      cap = r == .accepted
+      if r == .captureBudgetExhausted { return stop(d, "eventAdmissionLimit") }
+    } else { rec(.droppedEvents(direction: d.val, count: 1)) }
+    d.cur = Msg(md, stamp, cap, chg)
+  }
+  private func validateFrame(_ d: Dir, _ ext: Int, _ masked: Bool, _ at: Date, _ mono: UInt64) -> Bool {
+    guard masked == (d.val == .clientToServer) else { return failParse(d, "invalidMask") }
+    var len = UInt64(d.hdr[1] & 0x7F)
+    if ext > 0 {
+      if ext == 8 && d.hdr[2] & 0x80 != 0 { return failParse(d, "invalidLengthHighBit") }
+      len = d.hdr[2..<(2 + ext)].reduce(0) { ($0 << 8) | UInt64($1) }
+      if (ext == 2 && len < 126) || (ext == 8 && len < 65_536) { return failParse(d, "nonMinimalLength") }
+    }
+    let op = d.hdr[0] & 0x0F, fin = d.hdr[0] & 0x80 != 0, rsv = (d.hdr[0] >> 4) & 7, wLim = UInt64(max(0, limits.messageWireBytes))
+    var msgStart = false, msgEnd = false, comp = false
+    guard len <= wLim else { return failParse(d, "messageWireLimit") }
+    if case .messages(let c) = mode {
+      guard [UInt8(0), 1, 2, 8, 9, 10].contains(op) else { return failParse(d, "invalidOpcode") }
+      guard rsv & 3 == 0, rsv & 4 == 0 || (c != nil && (op == 1 || op == 2)) else { return failParse(d, "invalidRSV") }
+      if op >= 8 { guard fin, len <= 125 else { return failParse(d, "invalidControlFrame") } } else {
+        if op == 0 { guard d.active else { return failParse(d, "unexpectedContinuation") } } else {
+          guard !d.active else { return failParse(d, "overlappingDataMessage") }
+          (msgStart, d.msgBytes, d.msgFrames, d.msgComp) = (true, 0, 0, rsv & 4 != 0)
+        }
+        guard d.msgFrames < max(0, limits.messageFrames), len <= wLim - d.msgBytes else { return failParse(d, "messageLimit") }
+        (d.msgFrames, d.msgBytes, comp, msgEnd, d.active) = (d.msgFrames + 1, d.msgBytes + len, d.msgComp, fin, !fin)
+      }
+    }
+    switch lim.admit(tok.sessionID, f: 1) {
+    case .allowed: break
+    case .stopSession:
+      handle.cancel()
+      return false
+    case .stopDirection:
+      stop(d, "frameWorkLimit")
+      return false
+    }
+    guard let m = d.cur else {
+      stop(d, "missingFrameStart")
+      return false
+    }
+    m.touch(at, mono)
+    if msgStart { d.data = m }
+    m.md.fragmentCount += 1
+    let fLim = max(0, min(64, wsLim.fragmentDescriptors))
+    if m.cap && m.md.fragments.count < fLim { m.md.fragments.append(.init(opcode: op, fin: fin, rsv: rsv, masked: masked, length: len, observedAt: d.fAt)) }
+    else if m.md.fragmentCount > UInt64(fLim) { m.md.descriptorTruncated = true }
+    (m.md.compressed, m.final, d.rem, d.mask, d.mOff) = (comp, mode == .opaqueFrames || op >= 8 || msgEnd, len, masked ? Array(d.hdr.suffix(4)) : [], 0)
+    return true
+  }
+  private func handlePayload(_ bs: Data, _ d: Dir, _ at: Date, _ mono: UInt64) async {
+    guard let m = d.cur else { return }
+    m.touch(at, mono)
+    m.md.wirePayloadBytes += UInt64(bs.count)
+    append(bs, m, .wirePayload, d)
+    if mode == .opaqueFrames { return }
+    if m.md.compressed { return await inflate(bs, false, m, d) }
+    if m.isData {
+      guard lim.admit(tok.sessionID, exp: bs.count) == .allowed else { return stop(d, "expandedWorkLimit") }
+      obs(d.val, app: bs.count)
+    }
+    decoded(bs, m, d)
+  }
+  private func handleFrameEnd(_ d: Dir, _ at: Date, _ mono: UInt64) async {
+    d.inPay = false
+    defer { d.resetFrame() }
+    guard let m = d.cur else { return }
+    m.touch(at, mono)
+    if m.final {
+      if m.md.compressed { await inflate(Data(), true, m, d) }
+      guard !d.stopped else { return }
+      if m.md.kind == .text {
+        m.md.utf8 = m.utf8.finish() ? .valid : .invalid
+        if m.md.utf8 == .invalid { return failMsg(m, d, "invalidTextUTF8") }
+      } else if m.md.kind == .close {
+        let ok = m.closeN == 0 || ((1000...1014).contains(m.code) && ![1004, 1005, 1006].contains(m.code)) || (3000...4999).contains(m.code)
+        guard m.closeN != 1, ok, m.closeUTF8.finish() else { return failMsg(m, d, "invalidClosePayload") }
+        m.md.closeCode = m.closeN == 0 ? nil : m.code
+        rec(.closeFrame(direction: d.val, code: m.md.closeCode))
+      }
+      finish(m, true)
+      if m.isData { d.data = nil }
+    }
+    d.cur = nil
+  }
+  @discardableResult private func failParse(_ d: Dir, _ code: String) -> Bool {
+    d.msgs.forEach { $0.md.integrity = .invalid }
+    stop(d, code)
+    return false
+  }
+  private func failMsg(_ m: Msg, _ d: Dir, _ code: String) {
+    let diag = WSDg(code: code)
+    (m.md.integrity, m.md.diagnostics) = (.invalid, [diag])
+    finish(m, true)
+    stop(d, diag)
+  }
+  private func refreshEpoch() {
+    let st = store.webSocketRecordingState()
+    for m in cli.msgs + srv.msgs where !st.enabled || st.epoch != m.stamp.epoch {
+      m.cap = false
+      m.dropAcc()
+    }
+  }
+  private func append(_ bs: Data, _ m: Msg, _ kind: WebSocketPayloadKind, _ d: Dir) {
+    guard m.cap else { return }
+    let kp: ReferenceWritableKeyPath<Msg, WSA?> = kind == .application ? \.app : \.wire
+    if m[keyPath: kp] == nil { m[keyPath: kp] = store.makeWebSocketAccumulator(token: tok, eventID: m.md.id, epoch: m.stamp.epoch, kind: kind) }
+    if m[keyPath: kp]?.append(bs, expectedEpoch: m.stamp.epoch) != true {
+      let st = store.webSocketRecordingState()
+      if !st.enabled || st.epoch != m.stamp.epoch { m.cap = false } else { stop(d, "prefixWorkingLimit") }
+    }
+  }
+  private func decoded(_ bs: Data, _ m: Msg, _ d: Dir) {
+    m.md.decodedBytes += UInt64(bs.count)
+    if m.isData && m.md.decodedBytes > UInt64(max(0, wsLim.messageExpandedBytes)) { return stop(d, "messageExpandedLimit") }
+    if m.md.kind == .text { _ = m.utf8.feed(bs) }
+    else if m.md.kind == .close {
+      var i = bs.startIndex
+      for b in bs where m.closeN < 2 { (m.code, m.closeN, i) = ((m.code << 8) | UInt16(b), m.closeN + 1, i + 1) }
+      if i < bs.endIndex {
+        _ = m.closeUTF8.feed(Data(bs[i...]))
+        m.closeN += bs.endIndex - i
+      }
+    }
+    append(bs, m, .application, d)
+  }
+  private func inflate(_ bs: Data, _ final: Bool, _ m: Msg, _ d: Dir) async {
+    guard let inf = d.inf else { return stop(d, "inflateUnavailable") }
+    var cur = 0
+    while !handle.isCancelled && !d.stopped {
+      refreshEpoch()
+      guard let chg = budget.reserve(category: .working, bytes: 65_536) else { return stop(d, "inflateOutputWorkingMemory") }
+      var out = Data()
+      let slice = Data(bs.dropFirst(cur))
+      let prog = scratch.map { s in s.buf.withUnsafeMutableBytes { inf.feed(slice, final: final, scratch: $0) { out.append($0) } } } ?? inf.feed(slice, final: final, scratch: nil) { out.append($0) }
+      refreshEpoch()
+      if !handle.isCancelled && !d.stopped { decoded(out, m, d) }
+      chg.release()
+      obs(d.val, app: prog.produced)
+      cur += prog.consumed
+      switch prog.status {
+      case .yield: await Task.yield()
+      case .needsInput, .messageComplete: return
+      case .stopped(let diag): return stop(d, diag)
+      case .opaqueCompression: return stop(d, "opaqueCompression")
+      }
+    }
+  }
+  private func finish(_ m: Msg, _ done: Bool) {
+    guard m.cap else { return m.dropAcc() }
+    let d = side(m.md.direction)
+    if mode != .opaqueFrames && m.app == nil { append(Data(), m, .application, d) }
+    if m.wire == nil { append(Data(), m, .wirePayload, d) }
+    guard m.cap else { return }
+    m.md.completedAt = done ? m.md.lastObservedAt : nil
+    let appT = m.md.decodedBytes > UInt64(max(0, wsLim.decodedPrefixBytes)), wireT = m.md.wirePayloadBytes > UInt64(max(0, wsLim.wirePrefixBytes))
+    if (appT || wireT) && m.md.integrity == .transportComplete { m.md.integrity = .captureTruncated }
+    let r = store.publishWebSocket(
+      .init(metadata: m.md, stamp: m.stamp,
+            application: m.app.pop()?.take(kind: .application, complete: done, truncated: appT),
+            wirePayload: m.wire.pop()?.take(kind: .wirePayload, complete: done, truncated: wireT)),
+      token: tok, captureEpoch: m.stamp.epoch)
+    m.cap = false
+    if r == .captureBudgetExhausted { stop(d, "eventPublishLimit") }
+  }
+  private func stop(_ d: Dir, _ code: String) { stop(d, .init(code: code)) }
+  private func stop(_ d: Dir, _ diag: WSDg) {
+    guard !d.stopped else { return }
+    for m in d.msgs {
+      if m.md.integrity == .transportComplete || m.md.integrity == .captureTruncated { m.md.integrity = .observationStopped }
+      m.md.captureAbandoned = true
+      if m.md.diagnostics.isEmpty { m.md.diagnostics = [diag] }
+      finish(m, false)
+    }
+    d.closeState()
+    rec(.capture(direction: d.val, state: .contentStoppedUntilReconnect, diagnostic: diag))
+    obs(d.val, lb: true)
+    if cli.stopped && srv.stopped { handle.cancel() }
+  }
+  private func transportEnded(_ e: WSEnd) {
+    let d = side(e.direction)
+    guard !d.ended else { return }
+    d.ended = true
+    if !d.stopped && (!d.hdr.isEmpty || d.inPay || d.active) {
+      for m in d.msgs {
+        (m.md.integrity, m.md.captureAbandoned) = (.incompleteTransport, true)
+        finish(m, false)
+      }
+    }
+    d.closeState()
+    handle.markEnd(e.direction)
+    store.endWebSocket(token: tok, transport: e)
+  }
+}
+final class WSCoord: Sendable {
+  private struct Slot: Sendable { var handle: WSHandle? = nil, task: Task<Void, Never>? = nil, done = false }
+  private struct State: Sendable {
+    var accepting = true, begins = 0, slots: [UUID: Slot] = [:], waiters: [Waiter<Void>] = []
+    mutating func drainWaiters() -> [Waiter<Void>] { begins == 0 && slots.isEmpty ? waiters.popAll() : [] }
+    mutating func complete(_ id: UUID) -> (Slot?, [Waiter<Void>]) {
+      if slots[id]?.task != nil { return (slots.pop(id), drainWaiters()) }
+      slots[id]?.done = true
+      return (nil, drainWaiters())
+    }
+  }
+  private let store: FlowStore, clock: WSClock, lim: WSWorkLimiter, ctl: WSRecCtrl?, state = PLock(initialState: State())
+  init(store: FlowStore, clock: WSClock = .live, controller: WSRecCtrl? = nil) {
+    var l = store.webSocketLimits
+    (l.quantumBytes, l.quantumNativeOperations) = (min(l.quantumBytes, 32_768), min(l.quantumNativeOperations, 64))
+    (self.store, self.clock, ctl, lim) = (store, clock, controller, WSWorkLimiter(limits: l, budget: store.webSocketBudget, now: clock.monotonicNow))
+  }
+  func begin(flowID: Int, request req: ReqHead, response res: ResHead, eventLoop: EL) -> WSHandle? {
+    guard state.withLock({ s -> Bool in
+      guard s.accepting else { return false }
+      s.begins += 1
+      return true
+    }) else { return nil }
+    defer {
+      state.withLock { s -> [Waiter<Void>] in
+        s.begins -= 1
+        return s.drainWaiters()
+      }.forEach { $0.resume() }
+    }
+    guard let stg = WSPendingHandshake.reserve(req, res, store.webSocketBudget, true), let hChg = store.webSocketBudget.reserve(category: .metadata, bytes: 512) else { return nil }
+    defer { _ = stg.bytes }
+    guard [req.headers, res.headers].contains(where: { $0[canonicalForm: "upgrade"].contains { $0.lwr == "websocket" } }) else { return nil }
+    let assess = WSHandshakeCheck.evaluate(request: req, response: res), sid = UUID()
+    let hasSlot = state.withLock { s -> Bool in
+      guard s.accepting, assess.mode != .disabled, s.slots.count < max(0, store.webSocketLimits.observingSessions) else { return false }
+      s.slots[sid] = Slot()
+      return true
+    }
+    var pub = false
+    defer { if hasSlot && !pub { withExtendedLifetime(state.withLock { $0.slots.pop(sid) }) {} } }
+    guard let tok = store.beginWebSocket(flowID: flowID, handshake: assess.handshake, contentAllowed: hasSlot) else { return nil }
+    guard hasSlot, let sum = store.webSocketSummary(token: tok), sum.clientToServer.capture != .metadataOnly, let jobChg = store.webSocketBudget.reserve(category: .metadata, bytes: 2048) else {
+      store.releaseWebSocketObservation(token: tok)
+      store.recordWebSocketState(.observedBytes(direction: .clientToServer, wire: 0, application: 0, lowerBound: true), token: tok)
+      return WSHandle(tok, store, false, hChg, nil, clock, true)
+    }
+    let handle = WSHandle(tok, store, true, hChg, jobChg, clock, assess.mode == .opaqueFrames), obs = WSObservation(tok, store, assess, handle, lim)
+    _ = store.registerWebSocketCancellation(token: tok) { [weak handle] in handle?.cancel() }
+    ctl?.register(handle)
+    let (sBox, stRef, lRef, cRef) = (state, store, lim, ctl)
+    let task = Task {
+      await obs.drain()
+      handle.joined()
+      stRef.releaseWebSocketObservation(token: tok)
+      lRef.remove(tok.sessionID)
+      cRef?.unregister(tok)
+      let (rem, ws) = sBox.withLock { $0.complete(sid) }
+      withExtendedLifetime(rem) {}
+      ws.forEach { $0.resume() }
+    }
+    let stopping = state.withLock { s -> Bool in
+      if s.slots[sid]?.done == true { s.slots.pop(sid) } else { s.slots[sid] = Slot(handle: handle, task: task) }
+      return !s.accepting
+    }
+    pub = true
+    if stopping { handle.cancel() }
+    return handle
+  }
+  func stopAdmission() { state.withLock { $0.accepting = false } }
+  func shutdown() async {
+    while true {
+      let (hs, ts, done) = state.withLock { s -> ([WSHandle], [Task<Void, Never>], Bool) in
+        s.accepting = false
+        return (s.slots.values.compactMap(\.handle), s.slots.values.compactMap(\.task), s.begins == 0 && s.slots.isEmpty)
+      }
+      hs.forEach { $0.cancel() }
+      if done { return }
+      if !ts.isEmpty {
+        for t in ts { await t.value }
+      } else {
+        await waitDrain(state) { s, c in
+          if s.begins == 0 && s.slots.isEmpty { return true }
+          s.waiters.append(c)
+          return false
+        }
+      }
+    }
+  }
 }
